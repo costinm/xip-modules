@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the runtime image (the C main: an example, and the host for the modules) and the Rust modules.   . ./env.sh && scripts/build.sh [esp32|esp32s3|esp32c6|all] [all|stage2|main|mod_NAME]
+# Build firmware and host tools. . ./env.sh && scripts/build.sh [esp32|esp32s3|esp32c6|all|host] [PART]
 # XIP_FLASH_MB=<4|8|16> selects the partition table (boot/partitions/<n>mb.csv) and the flash size setting
 # of Main and Stage2, for boards with that much flash. Default: the 4 MB table and the per-chip Stage2 size.
 # For the S3 16 MB build it also enables the 8 MB octal PSRAM (XIP_PSRAM=0 opts out).
@@ -11,20 +11,63 @@
 # Nothing is signed or keyed here.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# Building consumes the provisioned SDK and cached crates, never installs them.
+export CARGO_NET_OFFLINE=true
+export RUSTUP_AUTO_INSTALL=0
+export IDF_COMPONENT_MANAGER=0
 if [[ ${1:-} == --help || ${1:-} == -h ]]; then
-    echo "usage: scripts/build.sh CHIP [all|stage2|main|mod_NAME]"
+    echo "usage: scripts/build.sh [CHIP|all] [all|stage2|main|mod_NAME]"
+    echo "       scripts/build.sh host [all|cli|runtime|modules]"
+    echo "default: all firmware, dmesh-cli, native xip-host and host modules"
     exit 0
 fi
 cpus="${1:-all}"
 part="${2:-all}"
-[[ $# -le 2 ]] || { echo "usage: scripts/build.sh CHIP [all|stage2|main|mod_NAME]" >&2; exit 2; }
+[[ $# -le 2 ]] || { echo "usage: scripts/build.sh [CHIP|all|host] [PART]" >&2; exit 2; }
+build_host() {
+    if [[ $1 == all || $1 == cli ]]; then scripts/build-cli.sh; fi
+    if [[ $1 == all || $1 == runtime ]]; then
+        cargo build --locked --manifest-path crates/xip-runtime-host/Cargo.toml --bin xip-host
+    fi
+    if [[ $1 == all || $1 == modules ]]; then scripts/build-host-modules.sh; fi
+}
+if [[ $cpus == host ]]; then
+    case "$part" in all|cli|runtime|modules) ;; *) echo "unknown host target: $part (all, cli, runtime or modules)" >&2; exit 2;; esac
+    build_host "$part"
+    exit 0
+fi
 case "$cpus" in esp32|esp32s3|esp32c6|all) ;; *) echo "unknown chip: $cpus" >&2; exit 2;; esac
 case "$part" in
     all|stage2|main) ;;
     mod_*) [[ -d modules/$part ]] || { echo "unknown module: $part" >&2; exit 2; };;
     *) echo "unknown build target: $part (all, stage2, main or mod_NAME)" >&2; exit 2;;
 esac
-[[ $cpus == all ]] && cpus="esp32 esp32s3 esp32c6"
+if [[ $cpus == all ]]; then
+    # Explicit firmware subsets (all main, all stage2, all mod_NAME) stay firmware-only.
+    [[ $part != all ]] || build_host all
+    cpus="esp32 esp32s3 esp32c6"
+fi
+# ESP-IDF rejects a cached Python path after the SDK has moved (for example,
+# from target/ to the shared install). Recreate only the affected build tree;
+# fullclean itself cannot run past IDF's Python-environment check.
+prepare_idf_build() {
+    python - "$1" <<'PY'
+from pathlib import Path
+import shutil
+import sys
+
+build = Path(sys.argv[1])
+cache = build / "CMakeCache.txt"
+if cache.is_file():
+    for line in cache.read_text().splitlines():
+        if line.startswith("PYTHON:"):
+            cached = line.split("=", 1)[1]
+            if cached != sys.executable:
+                print(f"SDK Python changed; recreating {build}", flush=True)
+                shutil.rmtree(build)
+            break
+PY
+}
 table=4mb; flashsize=""
 case "${XIP_FLASH_MB:-}" in
     "") ;;
@@ -59,6 +102,7 @@ for cpu in $cpus; do
         version=${XIP_RUNTIME_VERSION:-$(( $(date +%s) - 1735689600 ))}
         [[ $version =~ ^[0-9]+$ ]] || { echo "XIP_RUNTIME_VERSION must be a number (got $version)" >&2; exit 2; }
         rm -f "$out/main.sdkconfig"
+        prepare_idf_build "$out/main-build"
         IDF_TARGET=$cpu idf.py -B "$out/main-build" -D SDKCONFIG="$PWD/$out/main.sdkconfig" -D PROJECT_VER="$version" \
             -D SDKCONFIG_DEFAULTS="$defaults;$profile" app
         grep -qxF 'CONFIG_ESPTOOLPY_FLASHMODE_DIO=y' "$out/main.sdkconfig" || { echo "$cpu main: flash driver must be DIO" >&2; exit 1; }
@@ -77,6 +121,7 @@ for cpu in $cpus; do
           fi
         } > $cfg
         rm -f $out/stage2-$table.sdkconfig.gen
+        prepare_idf_build "$out/stage2-build"
         IDF_TARGET=$cpu idf.py -C boot -B $out/stage2-build -D SDKCONFIG=$PWD/$out/stage2-$table.sdkconfig.gen -D SDKCONFIG_DEFAULTS=$PWD/$cfg bootloader partition-table
         cp $out/stage2-build/bootloader/bootloader.bin $out/stage2-$table.bin
         cp $out/stage2-build/partition_table/partition-table.bin $out/partition-table-$table.bin
@@ -94,6 +139,13 @@ for cpu in $cpus; do
         for dir in modules/mod_*/; do
             mod=$(basename $dir)
             [[ $part == all || $part == "$mod" ]] || continue
+            # Removed modules can leave ignored target/ directories behind.
+            # They are not build targets merely because the directory survives.
+            if [[ ! -f $dir/Cargo.toml && ! -f $dir/$mod.c ]]; then
+                [[ $part == all ]] && continue
+                echo "no module sources: $dir" >&2
+                exit 2
+            fi
             # Skip experimental single-layer transport alternatives unless explicitly targeted;
             # mod_quic2 is the combined default QUIC module.
             case "$mod" in mod_qlink|mod_mux) [[ $part == "$mod" ]] || continue ;; esac

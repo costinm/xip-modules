@@ -27,7 +27,7 @@ Build and test against a persistent 4 MiB flash file:
 . ./env.sh
 scripts/build-host-modules.sh flash
 cargo build --manifest-path crates/Cargo.toml -p xip-runtime-host -p dmesh-cli
-scripts/test-flash-standalone.sh
+tests/test-flash-standalone.sh
 ```
 
 Create or inspect an offline flash image:

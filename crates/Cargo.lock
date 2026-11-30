@@ -2763,6 +2763,10 @@ name = "xip-abi"
 version = "0.1.0"
 
 [[package]]
+name = "xip-gpu-abi"
+version = "0.1.0"
+
+[[package]]
 name = "xip-psa"
 version = "0.1.0"
 dependencies = [
@@ -2779,6 +2783,13 @@ dependencies = [
  "esp-idf-sys",
  "libloading",
  "xip-abi",
+]
+
+[[package]]
+name = "xip-runtime-gpu"
+version = "0.1.0"
+dependencies = [
+ "xip-gpu-abi",
 ]
 
 [[package]]

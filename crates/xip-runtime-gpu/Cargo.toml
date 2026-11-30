@@ -1,0 +1,16 @@
+[package]
+name = "xip-runtime-gpu"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[lib]
+name = "xip_runtime_gpu"
+path = "src/lib.rs"
+
+[[bin]]
+name = "xip-gpu-probe"
+path = "src/main.rs"
+
+[dependencies]
+xip-gpu-abi = { path = "../xip-gpu-abi" }

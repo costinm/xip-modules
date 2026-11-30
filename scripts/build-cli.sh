@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Build and stage this checkout's CLI and matching catalogs on the local PATH.
 set -euo pipefail
+export CARGO_NET_OFFLINE=true
+export RUSTUP_AUTO_INSTALL=0
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 . ./env.sh

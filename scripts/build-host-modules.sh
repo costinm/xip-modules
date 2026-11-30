@@ -3,6 +3,8 @@
 # xip-runtime-host loads: the same sources that become flash images. Needs the wasm toolchain on PATH (modules/mod_wasm3/WASM.md).
 #   scripts/build-host-modules.sh
 set -euo pipefail
+export CARGO_NET_OFFLINE=true
+export RUSTUP_AUTO_INSTALL=0
 cd "$(dirname "$0")/.."
 # the wasm-dev out-link of the flake (nix build .#wasm-dev --out-link $WASM_DEV, modules/mod_wasm3/WASM.md): nightly rustc with the wasm32 targets, first on
 # PATH for this script only (the other Rust tests use the toolchain of env.sh)

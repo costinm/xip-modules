@@ -7,18 +7,26 @@ else
     _em_dir="$(pwd)"
 fi
 export XIP_REPO="${XIP_REPO:-$_em_dir}"
+if [ -f "$XIP_REPO/target/setup-env.sh" ]; then
+    . "$XIP_REPO/target/setup-env.sh"
+fi
+export DEV_ROOT="${DEV_ROOT:-$HOME/opt}"
+export RUST_SDK_ROOT="${RUST_SDK_ROOT:-$DEV_ROOT/rust}"
+export WASM_DEV="${WASM_DEV:-$DEV_ROOT/wasm-dev}"
+export GPU_DEV="${GPU_DEV:-$DEV_ROOT/gpu-dev}"
+export CLSPV_ROOT="${CLSPV_ROOT:-$DEV_ROOT/clspv}"
 _em_target="$XIP_REPO/target"
 mkdir -p "$_em_target" 2>/dev/null || true
 
 export XIP_IDF_VERSION="v6.0.2"
 # ESP-IDF and its toolchains (scripts/esp-deps.sh): one installation shared by every workspace under $HOME/opt/esp-idf, like $ESP_DEV below.
 if [ -z "${XIP_ESP_ROOT:-}" ]; then
-    if [ -d "$HOME/opt/esp-idf" ]; then
-        XIP_ESP_ROOT="$HOME/opt/esp-idf"
+    if [ -d "$DEV_ROOT/esp-idf" ]; then
+        XIP_ESP_ROOT="$DEV_ROOT/esp-idf"
     elif [ -d "$HOME/opt/esp-idf-6.0" ]; then
         XIP_ESP_ROOT="$HOME/opt/esp-idf-6.0"
     else
-        XIP_ESP_ROOT="$HOME/opt/esp-idf"
+        XIP_ESP_ROOT="$DEV_ROOT/esp-idf"
     fi
 fi
 export XIP_ESP_ROOT
@@ -32,12 +40,12 @@ export TMPDIR="${TMPDIR:-/tmp}"
 # development can be put in front with XIP_DEV_BIN (colon separated, for example /ws/dmesh/target/debug), so its own build output wins.
 # Older checkouts kept the out-links under target/nix/*: still used when present. A fresh clone with a shared ESP root can reuse the
 # profile that sits next to it (<root>/../nix/esp32-profile or <root>/../nix/profile).
-export SSH_MESH_DEV="${SSH_MESH_DEV:-$HOME/opt/ssh-mesh-dev}"
+export SSH_MESH_DEV="${SSH_MESH_DEV:-$DEV_ROOT/ssh-mesh-dev}"
 export CARGO_HOME="${CARGO_HOME:-$([ -d "${SSH_MESH_DEV}/cargo" ] && echo "${SSH_MESH_DEV}/cargo" || ([ -d "${HOME:-}/opt/rust/cargo" ] && echo "${HOME}/opt/rust/cargo" || echo "$_em_target/cargo"))}"
-export RUSTUP_HOME="${RUSTUP_HOME:-$([ -d "${HOME:-}/opt/rust/rustup" ] && echo "${HOME}/opt/rust/rustup" || echo "$XIP_ESP_ROOT/rustup")}"
-export ESP_DEV="${ESP_DEV:-$HOME/opt/esp-dev}"
+export RUSTUP_HOME="${RUSTUP_HOME:-$([ -d "$RUST_SDK_ROOT/rustup" ] && echo "$RUST_SDK_ROOT/rustup" || echo "$XIP_ESP_ROOT/rustup")}"
+export ESP_DEV="${ESP_DEV:-$DEV_ROOT/esp-dev}"
 _em_path=""
-for _em_d in "$SSH_MESH_DEV/bin" "${HOME:-}/opt/rust/cargo/bin" "$CARGO_HOME/bin" "$RUSTUP_HOME/toolchains/stable-x86_64-unknown-linux-gnu/bin" "$ESP_DEV/bin" "$ESP_DEV-dmesh/bin" "$XIP_ESP_ROOT/rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin" "$HOME/opt/wasm-dev/bin" "/nix/var/nix/profiles/default/bin" "$_em_target"/nix/*/bin; do
+for _em_d in "$SSH_MESH_DEV/bin" "$RUST_SDK_ROOT/cargo/bin" "$CARGO_HOME/bin" "$RUSTUP_HOME/toolchains/stable-x86_64-unknown-linux-gnu/bin" "$ESP_DEV/bin" "$ESP_DEV-dmesh/bin" "$XIP_ESP_ROOT/rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin" "$WASM_DEV/bin" "$GPU_DEV/bin" "$CLSPV_ROOT/bin" "/nix/var/nix/profiles/default/bin" "$_em_target"/nix/*/bin; do
     [ -d "$_em_d" ] && _em_path="$_em_path:$_em_d"
 done
 if [ -z "$_em_path" ]; then

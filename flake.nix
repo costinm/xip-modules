@@ -221,6 +221,27 @@
               name = "xip-wasm-dev";
               paths = [ rust rpkgs.binaryen rpkgs.wabt rpkgs.wasm-tools rpkgs.wasmtime rpkgs.gcc ];
             };
+          # Stable GPU (Vulkan SPIR-V) tools: Vulkan loader/headers/tools, SPIR-V validator/disassembler, and build tools
+          # for optional clspv staging (`scripts/build-clspv.sh`). Module IR compilation reuses the nightly rustc in `wasm-dev`.
+          # OpenCL and experimental GPU backends remain in the separate mesh-gpu repository.
+          #   nix build .#gpu-dev --out-link ${GPU_DEV:-$HOME/opt/gpu-dev}
+          gpu-dev = pkgs.symlinkJoin {
+            name = "xip-gpu-dev";
+            paths = with pkgs; [
+              vulkan-loader
+              vulkan-headers
+              vulkan-tools
+              spirv-tools
+              python3
+              cmake
+              ninja
+              pkg-config
+            ] ++ pkgs.lib.optionals (system == "x86_64-linux") [
+              pkgs.intel-gpu-tools
+              pkgs.libva-utils
+              pkgs.intel-media-driver
+            ];
+          };
           # the old name of esp-dev
           deps = self.packages.${system}.esp-dev;
           default = self.packages.${system}.esp-dev;
