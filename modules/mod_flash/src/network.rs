@@ -11,6 +11,7 @@ pub struct Network {
     saved: WifiIntent,
     next_scan: u64,
     owned: bool,
+    generation: u32,
     version: u32,
     pending: Option<Pending>,
 }
@@ -92,13 +93,16 @@ fn state(hw: Hw) -> Option<WifiState> {
     let get = hw.wifi()?.state?;
     (unsafe { get(hw.ctx(), &mut s) } >= 0).then_some(s)
 }
-fn apply(hw: Hw, i: &WifiIntent) {
-    if let Some(set) = hw.wifi().and_then(|w| w.set) {
-        let mut g = 0;
-        unsafe {
-            set(hw.ctx(), i, &mut g);
-        }
-    }
+fn apply(hw: Hw, i: &WifiIntent) -> Option<u32> {
+    let set = hw.wifi()?.set?;
+    let mut g = 0;
+    (unsafe { set(hw.ctx(), i, &mut g) } >= 0).then_some(g)
+}
+fn current_generation(hw: Hw) -> Option<u32> {
+    let get = hw.wifi()?.get?;
+    let mut i = WifiIntent::default();
+    let mut g = 0;
+    (unsafe { get(hw.ctx(), &mut i, &mut g) } >= 0).then_some(g)
 }
 impl Network {
     #[inline(never)]
@@ -131,7 +135,9 @@ impl Network {
                 i.now = 0;
                 i.ap = 0;
             }
-            apply(hw, &i);
+            if let Some(g) = apply(hw, &i) {
+                generation = g;
+            }
             event(hw,10);
         } else {
             event(hw,11);
@@ -140,6 +146,7 @@ impl Network {
             saved: i,
             next_scan: hw.now_ms() + if i.sta_ssid_len == 0 { 0 } else { 30000 },
             owned,
+            generation,
             version: runtime_version(hw),
             pending: None,
         }
@@ -242,6 +249,7 @@ impl Network {
             return Err(rc);
         }
         self.saved = i;
+        self.generation = generation;
         self.next_scan = hw.now_ms() + 60000;
         event(hw,12);
         Ok(())
@@ -278,6 +286,15 @@ impl Network {
     }
     pub fn tick(&mut self, hw: Hw) {
         self.poll_join(hw);
+        // If another module (e.g. mod_nan) took over Wi-Fi after mod_flash
+        // started, yield rescue Wi-Fi ownership so ESP-RESCUE never clobbers
+        // ESP-NOW / NAN when no AP is present.
+        if self.owned
+            && (state(hw).is_some_and(|s| s.now != 0)
+                || current_generation(hw).is_some_and(|g| g != self.generation))
+        {
+            self.owned = false;
+        }
         if self.pending.is_none()
             && self.owned
             && state(hw).is_some_and(|s| s.sta != 2)
@@ -333,7 +350,9 @@ impl Network {
                         i.ap_psk_len = 19;
                         event(hw,14);
                     }
-                    apply(hw, &i);
+                    if let Some(g) = apply(hw, &i) {
+                        self.generation = g;
+                    }
                     self.next_scan = hw.now_ms() + 30000;
                 }
             }

@@ -5,9 +5,18 @@ use std::sync::Arc;
 
 const CATALOG_SERVICE: &str = "lmesh";
 
+#[cfg(test)]
+fn test_schema_roots() -> Vec<std::path::PathBuf> {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    vec![
+        manifest_dir.join("../../target/schemas"),
+        manifest_dir.join("schemas"),
+    ]
+}
+
 /// Resolve a named service catalog dynamically from disk via `CatalogResolver`,
-/// falling back during standalone Cargo tests to this checkout's generated or
-/// checked-in schema directories when `MESH_SCHEMA_DIR` is unset.
+/// falling back during standalone Cargo tests to this checkout's generated
+/// `target/schemas` directory when `MESH_SCHEMA_DIR` is unset.
 pub(crate) fn resolve_service_catalog(
     service: &str,
 ) -> Result<Arc<mesh::catalog::ResolvedCatalog>> {
@@ -16,21 +25,31 @@ pub(crate) fn resolve_service_catalog(
     }
     #[cfg(test)]
     {
-        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        for candidate in [
-            manifest_dir.join(format!("../../target/schemas/{service}/1/api.cbor")),
-            manifest_dir.join(format!("../../target/schemas/{service}/1/tools.json")),
-            manifest_dir.join(format!("../../api/generated/schemas/{service}/api.cbor")),
-            manifest_dir.join(format!("../../api/generated/schemas/{service}/tools.json")),
-            manifest_dir.join(format!("schemas/{service}/api.cbor")),
-            manifest_dir.join(format!("schemas/{service}/tools.json")),
-        ] {
-            if candidate.is_file() {
-                return mesh::catalog::service_catalog_resolver().load_path(service, candidate);
-            }
+        if let Some(resolved) = mesh::catalog::service_catalog_resolver()
+            .resolve_in(&test_schema_roots(), service, None)
+        {
+            return resolved;
         }
     }
     mesh::catalog::service_catalog_resolver().require(service)
+}
+
+/// Resolve whichever installed catalog defines a dotted method name.
+pub(crate) fn resolve_method_catalog(
+    method: &str,
+) -> Result<Arc<mesh::catalog::ResolvedCatalog>> {
+    if let Some(resolved) = mesh::catalog::service_catalog_resolver().resolve_method(method) {
+        return resolved;
+    }
+    #[cfg(test)]
+    {
+        if let Some(resolved) = mesh::catalog::service_catalog_resolver()
+            .resolve_method_in(&test_schema_roots(), method)
+        {
+            return resolved;
+        }
+    }
+    anyhow::bail!("unknown method or missing schema for {method}")
 }
 
 /// The installed service catalog is the source for named and tagged requests.

@@ -1,0 +1,18 @@
+[package]
+name = "xip-runtime-pic"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Small, zero-dependency host runtime executing passive PIC XIP modules (amd64, arm64, arm32 Linux)"
+publish = false
+
+[dependencies]
+xip-abi = { path = "../xip-abi", default-features = false }
+
+[lib]
+name = "xip_runtime_pic"
+path = "src/lib.rs"
+
+[[bin]]
+name = "xip-pic"
+path = "src/main.rs"

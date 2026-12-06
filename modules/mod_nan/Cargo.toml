@@ -11,8 +11,8 @@ publish = false
 
 [dependencies]
 xip-abi = { path = "../../crates/xip-abi" }
-dmesh-discovery = { optional = true, git = "https://github.com/costinm/dmesh", rev = "0b3e629444b072d65799baab73a8868c476498b0", default-features = false }
-dmesh-rawnan = { optional = true, git = "https://github.com/costinm/dmesh", rev = "0b3e629444b072d65799baab73a8868c476498b0", default-features = false }
+dmesh-discovery = { optional = true, git = "https://github.com/costinm/dmesh", default-features = false }
+dmesh-rawnan = { optional = true, git = "https://github.com/costinm/dmesh", default-features = false }
 mesh-api = { optional = true, git = "https://github.com/costinm/ssh-mesh", default-features = false }
 
 [dev-dependencies]
@@ -45,13 +45,3 @@ opt-level = "s"
 panic = "abort"
 # Symbols stay in the ELF for size audits; mkmod packages only loadable bytes.
 strip = "none"
-
-[patch."https://github.com/costinm/dmesh"]
-dmesh-discovery = { path = "../../../dmesh/crates/dmesh-discovery" }
-dmesh-rawnan = { path = "../../../dmesh/crates/rawnan" }
-
-[patch."https://github.com/costinm/ssh-mesh"]
-mesh-api = { path = "../../../rust/ssh-mesh/crates/mesh-api" }
-quic-base = { path = "../../../rust/ssh-mesh/crates/quic-base" }
-quic-link = { path = "../../../rust/ssh-mesh/crates/quic-link" }
-quic-tools = { path = "../../../rust/ssh-mesh/crates/quic-tools" }

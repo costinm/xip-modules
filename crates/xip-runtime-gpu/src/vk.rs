@@ -1319,7 +1319,6 @@ pub enum MemMode {
     Auto,
     Cached,
     Vram,
-    Legacy,
 }
 
 impl MemMode {
@@ -1341,7 +1340,6 @@ impl MemMode {
             MemMode::Auto => "auto",
             MemMode::Cached => "cached",
             MemMode::Vram => "vram",
-            MemMode::Legacy => "legacy",
         }
     }
 }
@@ -1964,11 +1962,6 @@ impl<'a> VkEnv<'a> {
             (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0),
         ];
 
-        let legacy_prefs = [(
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-            0,
-        )];
-
         match resolved {
             MemMode::Vram => {
                 let dev = self.alloc_buf_with_prefs(size, base_usage, true, &vram_prefs);
@@ -1986,16 +1979,12 @@ impl<'a> VkEnv<'a> {
                     mb
                 }
             }
-            MemMode::Cached => {
+            MemMode::Cached | MemMode::Auto => {
                 let dev = if gpu_only {
                     self.alloc_buf_with_prefs(size, base_usage, true, &vram_prefs)
                 } else {
                     self.alloc_buf_with_prefs(size, base_usage, true, &cached_prefs)
                 };
-                ManagedBuf { dev, stg: None }
-            }
-            MemMode::Legacy | MemMode::Auto => {
-                let dev = self.alloc_buf_with_prefs(size, base_usage, true, &legacy_prefs);
                 ManagedBuf { dev, stg: None }
             }
         }

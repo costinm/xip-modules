@@ -7,9 +7,15 @@ description = "Rust mirror of the esp-xip-modules host table (generated) and a s
 publish = false
 
 [features]
+default = ["alloc"]
+# `alloc` enables `xip_abi::task` (heap-backed single-threaded cooperative task driver).
+# Disable (`default-features = false`) for pure `core`-only targets such as GPU SPIR-V.
+alloc = []
 # `alloc` for modules over the host heap (src/heap.rs): an explicit Allocator value (nightly), and/or the global allocator.
 allocator-api = []
 global-alloc = []
-
+# Compile `Hw` and `export_module!` directly onto the lock-free `bus::BusHeader` event bus (no function pointers).
+gpu = []
 
 [dependencies]
+mesh-api = { workspace = true }

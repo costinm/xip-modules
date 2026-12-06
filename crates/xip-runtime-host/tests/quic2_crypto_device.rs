@@ -5,10 +5,8 @@
 //! Opt-in via `XIP_TRANSPORT_DEVICE=/dev/serial/by-id/...` (and optional `XIP_TRANSPORT_IP`).
 //! Never hardcodes any board name, serial path, MAC, or IP address.
 
-use dmesh_cli::{
-    mux_cli::{ProbeDirection, ProbeServiceRequest},
-    xip_wire::{Event, Reader, XipPort, encode_record, unwrap_answer, wrap_request},
-};
+use dmesh_cli::xip_wire::{Event, Reader, XipPort, encode_record, unwrap_answer, wrap_request};
+use quic_tools::{ProbeDirection, ProbeServiceRequest};
 use quic_base::{
     AEAD_TAG_LEN, CryptoError, CryptoProvider, CryptoRole, PUBLIC_KEY_COMPRESSED_LEN,
     TRAFFIC_IV_LEN, TRAFFIC_KEY_LEN, TransportParameters, derive_device_secret_with,

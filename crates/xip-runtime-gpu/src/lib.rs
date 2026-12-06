@@ -7,4 +7,4 @@
 pub mod runtime;
 pub mod vk;
 
-pub use xip_gpu_abi;
+pub use xip_abi;

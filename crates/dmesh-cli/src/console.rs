@@ -4,44 +4,10 @@ use mesh::tagged::TaggedSchema;
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
-const XIP_SCHEMA_SERVICES: &[&str] = &[
-    "xip-sys",
-    "xip-files",
-    "xip-berry",
-    "xip-wasm3",
-    "xip-wifi",
-    "xip-transport",
-    "xip-ble",
-    "xip-nan",
-    "xip-disc",
-    "xip-quic",
-    "xip-mux",
-    "xip-qlink",
-    "xip-quic2",
-    "xip-lora",
-    "xip-hw",
-    "xip-rtest",
-];
-
 fn schema_for_method(method: &str) -> Result<std::sync::Arc<TaggedSchema>, String> {
-    let prefix = method.split('.').next().unwrap_or(method);
-    let candidate = match prefix {
-        "test" => "xip-rtest".to_owned(),
-        other => format!("xip-{other}"),
-    };
-    if XIP_SCHEMA_SERVICES.contains(&candidate.as_str()) {
-        if let Ok(resolved) = crate::schema::resolve_service_catalog(&candidate) {
-            if resolved.catalog.method(method).is_some() {
-                return Ok(resolved.catalog.clone());
-            }
-        }
-    }
-    let mut merged = TaggedSchema::default();
-    for service in XIP_SCHEMA_SERVICES {
-        let resolved = crate::schema::resolve_service_catalog(service).map_err(|e| e.to_string())?;
-        merged.extend_missing((*resolved.catalog).clone());
-    }
-    Ok(std::sync::Arc::new(merged))
+    crate::schema::resolve_method_catalog(method)
+        .map(|resolved| resolved.catalog.clone())
+        .map_err(|e| e.to_string())
 }
 
 struct Request {
@@ -80,12 +46,10 @@ fn request(words: &[String], id: u64) -> Result<Request, String> {
     } else {
         format!("sys.{method}")
     };
-    if method.starts_with("disc.relay_") {
-        let bytes=crate::relay_cli::encode(&method,words.get(1..).unwrap_or_default(),id)?;
-        let decoded=decode(&bytes)?;
-        return Ok(Request {component:47,method:decoded["2"].as_u64().unwrap(),id,bytes});
-    }
     let schema = schema_for_method(&method)?;
+    if method.starts_with("disc.relay_") {
+        validate_relay_args(&method, words.get(1..).unwrap_or_default(), &schema)?;
+    }
     if method == "transport.set" {
         // The shared argv parser tolerates unknown fields. For transport
         // patches, dropping an old selector would acknowledge the wrong intent.
@@ -117,6 +81,65 @@ fn request(words: &[String], id: u64) -> Result<Request, String> {
         bytes,
         id,
     })
+}
+
+fn validate_relay_args(
+    method: &str,
+    words: &[String],
+    schema: &TaggedSchema,
+) -> Result<(), String> {
+    let required: &[&str] = match method {
+        "disc.relay_create" => &["transport", "dest", "rewritten_dcid"],
+        "disc.relay_add" | "disc.relay_remove_hop" => {
+            &["dcid", "transport", "dest", "rewritten_dcid"]
+        }
+        "disc.relay_get" | "disc.relay_remove" => &["dcid"],
+        "disc.relay_list" => &[],
+        "disc.relay_set_idle" => &["dcid", "idle_ms"],
+        _ => return Err(format!("unknown relay command {method}")),
+    };
+    let m = schema
+        .method(method)
+        .ok_or_else(|| format!("missing xip-disc schema for {method}"))?;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut i = 0;
+    while i < words.len() {
+        let word = &words[i];
+        let (key, val) = if let Some(opt) = word.strip_prefix("--") {
+            if let Some(pair) = opt.split_once('=') {
+                pair
+            } else {
+                i += 1;
+                let next = words
+                    .get(i)
+                    .ok_or_else(|| format!("missing value for --{opt}"))?;
+                (opt, next.as_str())
+            }
+        } else if let Some(pair) = word.split_once('=') {
+            pair
+        } else {
+            return Err(format!("invalid relay argument {word:?}"));
+        };
+        if !m.fields.contains_key(key) || !seen.insert(key.to_owned()) {
+            return Err(format!("unknown or duplicate relay field {key}"));
+        }
+        if key == "transport" && (val.is_empty() || val.len() > 15 || val.contains('\0') || val == "relay") {
+            return Err("invalid transport name".into());
+        }
+        if matches!(key, "dcid" | "rewritten_dcid") {
+            let clean = val.strip_prefix("hex:").unwrap_or(val);
+            if clean.is_empty() || clean.len() % 2 != 0 || clean.len() / 2 > 20 || !clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err("DCID must contain 1..20 hex bytes".into());
+            }
+        }
+        i += 1;
+    }
+    for req in required {
+        if !seen.contains(*req) {
+            return Err(format!("{method} requires --{req}"));
+        }
+    }
+    Ok(())
 }
 
 /// Keep unknown/nested response fields structured, without guessing names from request fields.
@@ -666,7 +689,59 @@ mod tests {
             .contains("-2")
         );
     }
-}
 
-/// Opening request for the runtime-dispatched NAN report stream.
-pub(crate) fn stream_request(words:&[String],id:u64)->Result<Vec<u8>,String>{request(words,id).map(|r|r.bytes)}
+    #[test]
+    fn relay_commands_encode_typed_cbor_through_shared_xip_disc_schema() {
+        let req = request(
+            &[
+                "disc.relay_create".into(),
+                "--transport=espnow".into(),
+                "--dest=84:0d:8e:07:41:70".into(),
+                "--rewritten_dcid=03".into(),
+                "--idle_ms=1000".into(),
+            ],
+            9,
+        )
+        .unwrap();
+        assert_eq!(req.component, 47);
+        assert_eq!(req.method, 3);
+        let v = decode(&req.bytes).unwrap();
+        assert_eq!(v["1"], 47);
+        assert_eq!(v["2"], 3);
+        assert_eq!(v["5"]["2"], "espnow");
+        assert_eq!(v["5"]["3"], "hex:840d8e074170");
+        assert_eq!(v["5"]["4"], "hex:03");
+        assert_eq!(v["5"]["7"], 1000);
+
+        // Two-token flags and UDP compact 22-byte address also work via shared schema.
+        let udp_req = request(
+            &[
+                "disc.relay_create".into(),
+                "--transport".into(),
+                "udp".into(),
+                "--dest".into(),
+                "udp://127.0.0.1:5228".into(),
+                "--rewritten_dcid".into(),
+                "0a".into(),
+            ],
+            10,
+        )
+        .unwrap();
+        let uv = decode(&udp_req.bytes).unwrap();
+        assert_eq!(uv["5"]["3"].as_str().unwrap().len(), 4 + 44);
+
+        // Unknown fields and missing required fields are rejected.
+        assert!(request(&["disc.relay_create".into(), "--dcid=21".into()], 1).is_err());
+        assert!(
+            request(
+                &[
+                    "disc.relay_add".into(),
+                    "--dcid=21".into(),
+                    "--hops=[]".into(),
+                ],
+                1,
+            )
+            .is_err()
+        );
+    }
+}

@@ -1,6 +1,7 @@
 //! Explicit circuit transport. This never creates forwarding rules.
 use crate::xip_wire::{encode_record, Event, Reader, XipPort};
 use quic_base::{PacketPool, PoolPacket, XipLazyPacket, XipLazyPool};
+use quic_link::circuit::{ViaSpec, circuit_cid_len};
 use quic_link::{
     ConnectionId, LinkId, LinkInfo, LinkIngress, LinkMeta, LinkName, LinkProfile, LinkTxOutcome,
     PacketLink, PeerL2Address, TokioAssocDriver,
@@ -13,60 +14,40 @@ use std::{
 #[derive(Clone, Debug)]
 pub(crate) struct Via {
     pub target: String,
-    pub dcid: Vec<u8>,
-}
-fn hex(s: &str) -> Result<Vec<u8>, String> {
-    let s = s.strip_prefix("hex:").unwrap_or(s);
-    if s.is_empty() || s.len() > 40 || s.len() % 2 != 0 || !s.is_ascii() {
-        return Err("DCID must be 1..20 hex bytes".into());
-    }
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(|_| "invalid DCID".into()))
-        .collect()
-}
-fn cid_len(b: u8) -> usize {
-    if b & 128 == 0 {
-        1
-    } else {
-        match b >> 5 {
-            4 => 2,
-            5 => 4,
-            6 => 8,
-            _ => 0,
-        }
-    }
+    pub spec: ViaSpec,
 }
 impl Via {
     pub fn parse(s: &str) -> Result<Self, String> {
         if s.contains('#') {
             return Err("--via uses FIRST_HOP:DCID; no return DCID is needed".into());
         }
-        let (target, cid) = s
-            .split_once(":hex:")
-            .or_else(|| s.rsplit_once(':'))
-            .ok_or("--via requires FIRST_HOP:DCID")?;
-        let dcid = hex(cid)?;
-        if target.is_empty() || cid_len(dcid[0]) != dcid.len() {
+        let spec = ViaSpec::parse(s).map_err(|e| {
+            let msg = e.to_string();
+            if msg.contains("trailing :dcid") {
+                "--via requires FIRST_HOP:DCID".to_owned()
+            } else {
+                msg
+            }
+        })?;
+        let cid_ok = spec
+            .dcid()
+            .first()
+            .copied()
+            .and_then(circuit_cid_len)
+            .is_some_and(|n| n == spec.dcid().len());
+        if !cid_ok {
             return Err("circuit DCID must use the native short-header CID class".into());
         }
         Ok(Self {
-            target: target.into(),
-            dcid,
+            target: spec.first_hop().to_owned(),
+            spec,
         })
     }
     fn prefix(&self) -> Vec<u8> {
-        let mut h = vec![0x40];
-        h.extend(&self.dcid);
-        h.push(0);
-        h
+        self.spec.prefix()
     }
     fn unwrap<'a>(&self, p: &'a [u8]) -> Option<&'a [u8]> {
-        if p.len() < 3 || p[0] != 0x40 {
-            return None;
-        }
-        let n = cid_len(p[1]);
-        (n != 0 && p.len() > n + 2 && p[n + 1] == 0).then(|| &p[n + 2..])
+        self.spec.unwrap(p)
     }
     pub fn open(&self, baud: Option<u32>) -> Result<Io, String> {
         let peer = if self.target.starts_with("udp://") {

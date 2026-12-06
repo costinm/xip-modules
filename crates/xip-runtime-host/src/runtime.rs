@@ -2,6 +2,7 @@
 use crate::fixtures::SpiDevice;
 use crate::pool::{Mem,Pool};
 use crate::{hostcalls, HandlerFn, Kind, Loaded};
+#[cfg(feature = "wasm")]
 use xip_wasm::{WasmSpace, SLOTS};
 use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::collections::{HashMap, VecDeque};
@@ -10,6 +11,7 @@ use std::rc::Rc;
 use xip_abi::*;
 
 /// Most state bytes of a wasm module (its state block is a region of the shared memory).
+#[cfg(feature = "wasm")]
 pub(crate) const WASM_STATE_MAX: usize = 16384;
 pub(crate) const PINS: usize = 49;
 pub(crate) const ALARMS: usize = 8;
@@ -232,7 +234,10 @@ pub(crate) struct Ctx {
 /// How an instance's `xip_handle` is reached.
 pub(crate) enum Handler {
     Native(HandlerFn),
+    /// A passive flat PIC native XIP image mapped `PROT_READ | PROT_EXEC` (kept mapped while the instance lives).
+    MappedXip(std::sync::Arc<crate::MappedXip>),
     /// The module in `slot` of the runtime's shared wasm memory.
+    #[cfg(feature = "wasm")]
     Wasm { space: Rc<WasmSpace>, slot: usize },
 }
 
@@ -259,6 +264,8 @@ impl Inst {
     pub(crate) fn run(&self, call: &Call) -> i32 {
         match &self.handler {
             Handler::Native(f) => unsafe { f(&*self.table, self.state_ptr.get(), call) },
+            Handler::MappedXip(m) => unsafe { (m.entry())(&*self.table, self.state_ptr.get(), call) },
+            #[cfg(feature = "wasm")]
             Handler::Wasm { space, slot } => match space.invoke(*slot, &*self.table, self.state_ptr.get(), call) {
                 Ok(rc) => rc,
                 Err(e) => {
@@ -292,8 +299,10 @@ pub(crate) struct Shared {
     /// Retained state objects of the modules, by name and version (`state.rs`).
     pub retained: RefCell<crate::state::Retained>,
     /// The shared memory of the wasm modules, created with the first one; how many are loaded.
+    #[cfg(feature = "wasm")]
     pub wasm: RefCell<Option<Rc<WasmSpace>>>,
     /// State block and heap of each slot, taken the first time the slot is used and reused when a module is loaded there again.
+    #[cfg(feature = "wasm")]
     pub wasm_slots: RefCell<Vec<Option<(xip_wasm::Region, xip_wasm::Region)>>>,
 }
 
@@ -355,7 +364,28 @@ impl Runtime {
             cfg.quic_reply_max,
             cfg.quic_reply_timeout_ms,
         );
-        let sh = Rc::new(Shared { streams: RefCell::new(Default::default()), flash: RefCell::new(None), flash_job: RefCell::new(None), pool: Pool::new(cfg.pool_slots), cfg, st: RefCell::new(st), insts: RefCell::new(Vec::new()), links: RefCell::new(links), network: RefCell::new(Default::default()), notify: Rc::new(tokio::sync::Notify::new()), realtime: Cell::new(None), thunk_tables: RefCell::new(Vec::new()), starter: RefCell::new(None), request_starter: RefCell::new(None), hashes: RefCell::new(HashMap::new()), wasm: RefCell::new(None), wasm_slots: RefCell::new(vec![None; SLOTS + 1]), retained: RefCell::new(Default::default()) });
+        let sh = Rc::new(Shared {
+            streams: RefCell::new(Default::default()),
+            flash: RefCell::new(None),
+            flash_job: RefCell::new(None),
+            pool: Pool::new(cfg.pool_slots),
+            cfg,
+            st: RefCell::new(st),
+            insts: RefCell::new(Vec::new()),
+            links: RefCell::new(links),
+            network: RefCell::new(Default::default()),
+            notify: Rc::new(tokio::sync::Notify::new()),
+            realtime: Cell::new(None),
+            thunk_tables: RefCell::new(Vec::new()),
+            starter: RefCell::new(None),
+            request_starter: RefCell::new(None),
+            hashes: RefCell::new(HashMap::new()),
+            #[cfg(feature = "wasm")]
+            wasm: RefCell::new(None),
+            #[cfg(feature = "wasm")]
+            wasm_slots: RefCell::new(vec![None; SLOTS + 1]),
+            retained: RefCell::new(Default::default()),
+        });
         Runtime { sh }
     }
 
@@ -436,6 +466,7 @@ impl Runtime {
 
     /// The shared memory of the wasm modules, created with the first one: the packet pool storage moves into it (the pool has to be unused),
     /// and every module gets a state block and a heap in it.
+    #[cfg(feature = "wasm")]
     fn wasm_space(&self) -> Result<Rc<WasmSpace>, String> {
         let sh = &self.sh;
         if let Some(s) = sh.wasm.borrow().as_ref() {
@@ -453,10 +484,14 @@ impl Runtime {
         let sh = &self.sh;
         let id = sh.insts.borrow().len();
         let mut state: Box<[u128]> = vec![0u128; state_bytes.max(1).div_ceil(16)].into_boxed_slice();
+        #[allow(unused_mut)]
         let mut state_ptr = if state_bytes > 0 { state.as_mut_ptr().cast::<u8>() } else { std::ptr::null_mut() };
+        #[allow(unused_mut)]
         let mut mem = Mem::new(sh.cfg.mem_quota);
         let handler = match &loaded.kind {
             Kind::Native(f) => Handler::Native(*f),
+            Kind::MappedXip(m) => Handler::MappedXip(m.clone()),
+            #[cfg(feature = "wasm")]
             Kind::Wasm { stem } => {
                 if state_bytes > WASM_STATE_MAX {
                     return Err(format!("state of {state_bytes} bytes: at most {WASM_STATE_MAX} for a wasm module"));
@@ -818,6 +853,8 @@ fn dispatch(sh: &Shared, me: &Rc<Inst>, component: i32, method: i32, value: i32,
             src_ip: [0; 16],
             src_port: 0,
             src_scope: 0,
+            context_id: 0,
+            generation: 0,
     };
     me.st.borrow_mut().calls += 1;
     let rc = me.run(&call);
@@ -919,6 +956,8 @@ fn run_call(sh: &Shared, me: &Rc<Inst>, c: QItem) {
             src_ip: c.src.as_ref().map_or([0; 16], |s| s.0),
             src_port: c.src.as_ref().map_or(0, |s| s.1),
             src_scope: c.src.as_ref().map_or(0, |s| s.2),
+            context_id: 0,
+            generation: 0,
         };
         let rc = me.run(&call);
         finish_call(sh, me, c.component, c.method, rc);
@@ -944,6 +983,8 @@ fn run_call(sh: &Shared, me: &Rc<Inst>, c: QItem) {
             src_ip: [0; 16],
             src_port: 0,
             src_scope: 0,
+            context_id: 0,
+            generation: 0,
         };
         me.st.borrow_mut().calls += 1;
         let rc = me.run(&call);

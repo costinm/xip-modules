@@ -29,29 +29,31 @@ if command -v cbindgen >/dev/null && command -v mesh-api-gen >/dev/null; then
         XIP_RUNTIME_VERSION="${XIP_RUNTIME_VERSION:-1}" scripts/gen.sh
     fi
 fi
-cargo build --locked --manifest-path crates/dmesh-cli/Cargo.toml "${cargo_flags[@]}"
+locked=(--locked)
+if [[ -f .cargo/config.toml ]] && grep -q '^# BEGIN LOCAL DEV OVERRIDE$' .cargo/config.toml 2>/dev/null; then
+    locked=()
+fi
+cargo build "${locked[@]}" --manifest-path crates/dmesh-cli/Cargo.toml "${cargo_flags[@]}"
 cargo_target=$(cargo metadata --no-deps --format-version 1 --manifest-path crates/Cargo.toml | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
 package="$ROOT/target/local/dmesh-cli"
-mkdir -p "$package/bin" "$package/etc/schemas/lmesh" "$ROOT/target/nix"
+schemas="$package/share/mesh/schemas"
+mkdir -p "$package/bin" "$schemas/lmesh/1" "$ROOT/target/nix"
 install -m755 "$cargo_target/$profile/dmesh-cli" "$package/bin/.dmesh-cli-real.new"
 mv "$package/bin/.dmesh-cli-real.new" "$package/bin/.dmesh-cli-real"
-rm -rf "$package/etc/schemas"
-mkdir -p "$package/etc/schemas/lmesh"
+rm -rf "$package/etc/schemas" "$schemas"
+mkdir -p "$schemas/lmesh/1"
 if [ -d target/schemas ]; then
-    cp -r target/schemas/. "$package/etc/schemas/"
+    cp -r target/schemas/. "$schemas/"
 fi
-if [ -d api/generated/schemas ]; then
-    cp -r api/generated/schemas/. "$package/etc/schemas/"
-fi
-cp "$ROOT/crates/dmesh-cli/schemas/lmesh/tools.json" "$package/etc/schemas/lmesh/tools.json"
+cp "$ROOT/crates/dmesh-cli/schemas/lmesh/tools.json" "$schemas/lmesh/1/tools.json"
 cat > "$package/bin/dmesh-cli.new" <<'WRAPPER'
 #!/usr/bin/env bash
 set -euo pipefail
 package=$(cd "$(dirname "$0")/.." && pwd -P)
 repo=$(cd "$package/../../.." && pwd -P)
-# Replace only this checkout's old env.sh default, preserving explicit catalogs.
+# Replace only old legacy env.sh defaults, preserving explicit catalogs.
 case ${MESH_SCHEMA_DIR:-} in
-    ""|"$repo/target/nix/dmesh/etc/schemas") export MESH_SCHEMA_DIR="$package/etc/schemas" ;;
+    ""|"$repo/target/nix/dmesh/etc/schemas") export MESH_SCHEMA_DIR="$package/share/mesh/schemas" ;;
 esac
 exec "$package/bin/.dmesh-cli-real" "$@"
 WRAPPER

@@ -15,6 +15,10 @@ case "$what" in
 esac
 FAILURES=0
 mkdir -p target
+locked=(--locked)
+if [[ -f .cargo/config.toml ]] && grep -q '^# BEGIN LOCAL DEV OVERRIDE$' .cargo/config.toml 2>/dev/null; then
+    locked=()
+fi
 if [[ $what == abi || $what == all ]]; then
     python3 tests/test_dependencies.py
 fi
@@ -96,7 +100,7 @@ if [[ $what == c || $what == all ]]; then
 fi
 if [[ $what == ci-runtime || $what == all ]]; then
     [[ $what != ci-runtime ]] || python3 tests/test_partition_layout.py
-    cargo test --quiet --locked --manifest-path crates/Cargo.toml -p xip-abi --features global-alloc --lib heap::tests
+    cargo test --quiet "${locked[@]}" --manifest-path crates/Cargo.toml -p xip-abi --features global-alloc --lib heap::tests
 fi
 if [[ $what == rust || $what == runtime || $what == ci-runtime || $what == all ]]; then
     # the crates and the Rust modules: logic on a PC (the images are built by scripts/build.sh with the esp toolchain)
@@ -109,7 +113,7 @@ if [[ $what == rust || $what == runtime || $what == ci-runtime || $what == all ]
     # the host-runtime runs the modules (built for this machine) against the host table: virtual time, fixtures
     scripts/build-host-modules.sh >/dev/null
     # crates/: one workspace, one Cargo.lock (xip-abi, both runtimes, dmesh-cli)
-    cargo test --quiet --locked --manifest-path crates/Cargo.toml --workspace --exclude dmesh-cli
+    cargo test --quiet "${locked[@]}" --manifest-path crates/Cargo.toml --workspace --exclude dmesh-cli
 fi
 if [[ $what == rust || $what == cli || $what == all ]]; then
     # the catalogs the CLI resolves at runtime (the same search path as mesh-cli): regenerate with a fixed version so
@@ -121,7 +125,7 @@ if [[ $what == rust || $what == cli || $what == all ]]; then
     fi
     # Collect failures without hiding them behind a presumed dependency diagnosis.
     # Integration targets compile here; hardware cases remain #[ignore].
-    if ! cargo test --quiet --locked --manifest-path crates/Cargo.toml -p dmesh-cli; then
+    if ! cargo test --quiet "${locked[@]}" --manifest-path crates/Cargo.toml -p dmesh-cli; then
         echo "FAILED: dmesh-cli checks (see failure above)" >&2
         FAILURES=1
     fi

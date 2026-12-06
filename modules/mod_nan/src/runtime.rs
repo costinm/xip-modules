@@ -402,9 +402,16 @@ impl Context {
     }
     fn activate_radio(&mut self, hw: &Hw, kind: dmesh_discovery::control::TransportKind,
         config: dmesh_discovery::control::TransportConfig<'_>, path: discovery::ReturnPath, now: u64) -> Result<(), i32> {
+        const WAKE_HOLD_MS: u32 = 30_000;
         let request=wake::selection(kind,config)?;
         let trace=self.sleep.enabled && self.sleep.tracing();
         self.transport(hw,&request)?;
+        // Hold the device awake long enough for Wi-Fi STA association and a
+        // client to renew `nan.awake` for a longer session; never shortens an
+        // existing longer hold.
+        if let Some(f) = hw.power().and_then(|p| p.awake_for) {
+            let _ = unsafe { f(hw.ctx(), WAKE_HOLD_MS) };
+        }
         let generation=self.generation;
         if trace {
             // Phase 3 means an accepted radio activation, not association/IP
@@ -1180,9 +1187,11 @@ impl Context {
         }
         if self.auto_sleep && (!self.usb || self.usb_sleep) && self.cadence!=0 && !self.sleep.enabled
             && hw.now_us().unwrap_or(0)>=16_000_000 {
-            // Activity holds defer entry; do not clear the shared activity grace.
+            // Activity grace and temporary `awake_for` holds both defer
+            // sleepy re-entry without disabling the policy.
             let mut info=PowerInfo::default();
             if hw.power().and_then(|p|p.info).is_some_and(|f|unsafe {f(hw.ctx(),&mut info)}==0 && info.active_window!=0) {return;}
+            if hw.power().and_then(|p|p.awake_for).is_some_and(|f|unsafe {f(hw.ctx(),0)}>0) {return;}
             // The re-arm keeps the operator's boundary-trace choice: a query
             // that disarms the policy must not silently drop the trace the
             // meter session asked for.
@@ -1217,6 +1226,7 @@ impl Context {
         if request.sta!=255 {intent.sta=request.sta;}
         if intent.sta!=0 && intent.sta_ssid_len==0 && intent.bssid==[0;6] {return Err(ERR_ARG);}
         if request.ap!=255 {intent.ap=request.ap;}
+        if intent.sta==0 && intent.ap==0 {intent.channel=self.channel;}
         if request.now!=255 {intent.now=u8::from(request.now!=2 || matches!(request.cadence,1|8|16));}
         // Sync remains the control plane even when NOW application traffic is disabled.
         if intent.now==0 {return Err(ERR_UNSUPPORTED);}
@@ -1961,8 +1971,13 @@ mod packet_lifetime_tests {
     }
     unsafe extern "C" fn locks(p: *mut core::ffi::c_void) -> i32 {let f=fixture(p);f.power_debug.push(3);f.power_error}
     unsafe extern "C" fn tasks(p: *mut core::ffi::c_void) -> i32 {let f=fixture(p);f.power_debug.push(4);f.power_error}
+    unsafe extern "C" fn power_awake_for(p: *mut core::ffi::c_void, ms: u32) -> i32 {
+        let f = fixture(p);
+        if ms > 0 { f.held_ms = f.held_ms.max(ms); }
+        f.held_ms as i32
+    }
     static POWER: Power=Power {version:POWER_VERSION,size:core::mem::size_of::<Power>() as u32,
-        sleep:Some(power_sleep),info:Some(info),dump_locks:Some(locks),dump_tasks:Some(tasks),sleep_until:Some(until),cancel:Some(cancel),activate:Some(activate),awake_for:None,received:None};
+        sleep:Some(power_sleep),info:Some(info),dump_locks:Some(locks),dump_tasks:Some(tasks),sleep_until:Some(until),cancel:Some(cancel),activate:Some(activate),awake_for:Some(power_awake_for),received:None};
     fn host(f: &mut Fixture) -> Host {
         let mut h: Host = unsafe { core::mem::zeroed() };
         h.abi_version = ABI_VERSION;
@@ -2665,6 +2680,42 @@ mod packet_lifetime_tests {
         assert!(plan.capture);assert!(!plan.public && !plan.sync);assert_eq!(plan.next_us,4_000_100);
         f.held_ms=0;plan.capture=false;cx.receive_hold_plan(&hw,200,&mut plan);assert!(!plan.capture,"RX returns to cadence after hold");
         cx.participate(&hw,false,47,0).unwrap();assert!(f.packets.is_empty());
+    }
+
+    #[test]
+    fn remote_wake_acquires_hold_and_boot_policy_defers_resleep_until_expiry() {
+        let mut f = Fixture { now_us: 20_000_000, ..Default::default() };
+        f.wifi.sta = 1;
+        f.wifi.sta_ssid_len = 4;
+        let h = host(&mut f);
+        let hw = unsafe { Hw::new(&h) }.unwrap();
+        let mut cx = context();
+        cx.set_sleepy(&hw, true, 8, false, false).unwrap();
+        assert!(cx.sleep.enabled);
+        assert_eq!(cx.cadence, 8);
+        assert_eq!(f.wifi.sta, 0);
+
+        // Targeted STA wake activates Wi-Fi STA and automatically acquires a 30s wake lock.
+        let mut rec = [0u8; 96];
+        let n = wake::encode_activation(&mut rec, cx.engine.local, false, 77).unwrap();
+        let path = discovery::ReturnPath { peer: [7; 6], instance: 0, now: true };
+        cx.dispatch_record(&hw, path, &rec[..n], 21_000_000).unwrap();
+        assert!(!cx.sleep.enabled);
+        assert_eq!(f.wifi.sta, 1);
+        assert_eq!(f.held_ms, 30_000);
+
+        // Even after the 5s activity_window clears, boot_policy defers re-entering sleepy mode while held_ms > 0.
+        f.active_window = false;
+        cx.boot_policy(&hw);
+        assert!(!cx.sleep.enabled, "awake_for hold must keep Wi-Fi STA active");
+        assert_eq!(f.wifi.sta, 1);
+
+        // Once the wake lock expires, boot_policy automatically re-enters 4s (cadence=8) sleepy mode.
+        f.held_ms = 0;
+        cx.boot_policy(&hw);
+        assert!(cx.sleep.enabled, "must re-enter sleepy mode after wake lock expires");
+        assert_eq!(cx.engine.wake_dw, 8);
+        assert_eq!(f.wifi.sta, 0);
     }
 
 }

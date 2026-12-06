@@ -779,28 +779,8 @@ impl ControlKey {
 
 /// Read a metadata-only mod_flash stream without half-closing the request.
 fn query(endpoint: &str, method: u32, offset: Option<u32>) -> Result<serde_json::Value, String> {
-    use std::{
-        io::Read,
-        net::{TcpStream, ToSocketAddrs},
-        time::Duration,
-    };
-    let address = endpoint
-        .strip_prefix("tcp://")
-        .ok_or("expected tcp://HOST:PORT")?;
-    let mut stream = None;
-    for address in address.to_socket_addrs().map_err(|e| e.to_string())? {
-        if let Ok(s) = TcpStream::connect_timeout(&address, Duration::from_secs(5)) {
-            stream = Some(s);
-            break;
-        }
-    }
-    let mut stream = stream.ok_or("cannot connect to mod_flash")?;
-    stream
-        .set_read_timeout(Some(Duration::from_secs(60)))
-        .map_err(|e| e.to_string())?;
-    stream
-        .set_write_timeout(Some(Duration::from_secs(5)))
-        .map_err(|e| e.to_string())?;
+    use std::{io::Read, time::Duration};
+    let mut stream = crate::tcp::FlashStream::connect(endpoint, Duration::from_secs(5))?;
     let mut e = minicbor::Encoder::new(Vec::new());
     e.map(4)
         .unwrap()
@@ -826,6 +806,7 @@ fn query(endpoint: &str, method: u32, offset: Option<u32>) -> Result<serde_json:
     stream
         .write_all(&e.into_writer())
         .map_err(|e| e.to_string())?;
+    stream.flush().map_err(|e| e.to_string())?;
     let mut response = vec![];
     std::io::Read::by_ref(&mut stream)
         .take(4097)
@@ -1169,7 +1150,7 @@ impl Inventory {
         if let Some((_, s)) = self.statuses()?.into_iter().find(|(key, _)| *key == id) {
             return Ok(s.endpoint);
         }
-        Err("no TCP endpoint: discover the device or supply --endpoint=tcp://HOST:5227".into())
+        Err("no endpoint: discover the device or supply --endpoint=tcp://HOST:5227|udp://HOST:3339|/dev/...".into())
     }
     fn lock(&self, id: &str) -> Result<fs::File, String> {
         use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
@@ -1488,14 +1469,21 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
             inventory.save_intended(&c)?;serde_json::json!({"generation":c.generation,"config":inventory.config_path(&c)?})
         },
         "show"|"refresh"|"reconcile"|"plan"=>{
-            let target=args.get(1).ok_or("devices show|refresh|plan|reconcile DEVICE [--endpoint=tcp://HOST:5227] [--apply]")?;
+            let target=args.get(1).ok_or("devices show|refresh|plan|reconcile DEVICE [--endpoint=tcp://HOST:5227|udp://HOST:3339|/dev/...] [--apply]")?;
             let (id,c)=inventory.resolve(target)?;
             if command=="show" {serde_json::json!({"id":id,"files_dir":inventory.files_dir(&c)?,"status_dir":inventory.status_dir(&c.identity)?,"status_files_dir":inventory.status_files_dir(&c.identity)?,"files":inventory.managed_files(&c)?,"effective_uart_baud":c.effective_uart_baud(),"intended":c,"status":inventory.statuses()?.into_iter().find(|(k,_)|*k==id).map(|(_,s)|s)})}
             else {
-                let endpoint=match option(args,"endpoint"){Some(e)=>e.to_owned(),None=>inventory.endpoint(&c)?};
+                let endpoint=match option(args,"endpoint"){
+                    Some(e)=>e.to_owned(),
+                    None=>match inventory.endpoint(&c){
+                        Ok(e)=>e,
+                        Err(err)=>option(args,"serial").map(str::to_owned).ok_or(err)?,
+                    },
+                };
                 if command=="refresh"{
                     let mut status=inventory.refresh(&c,&endpoint)?;
                     if let Some(serial)=option(args,"serial"){
+                        crate::node_client::clear_cached_flash_session(&endpoint);
                         if let Err(e)=inventory.sample_serial(&mut status,serial,false){status.diagnostics.errors.push(format!("serial sleep: {e}"));if !status.conditions.iter().any(|c|c=="DiagnosticsIncomplete"){status.conditions.push("DiagnosticsIncomplete".into());}}
                         inventory.save_status(&status)?;
                     }

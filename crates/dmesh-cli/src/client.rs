@@ -37,21 +37,12 @@ pub(crate) fn fresh_request_id() -> u64 {
 }
 
 pub(crate) fn is_fatal_diagnostic(line: &str) -> bool {
-    let line = line.to_ascii_lowercase();
-    [
-        "panic",
-        "guru meditation",
-        "assert failed",
-        "backtrace",
-        "abort()",
-    ]
-    .iter()
-    .any(|marker| line.contains(marker))
+    uart_codec::host::is_fatal_diagnostic(line)
 }
 
 fn usage() -> ! {
     eprintln!(
-        "usage: dmesh-cli SERIAL|DEVICE --reset\n       dmesh-cli SERIAL|DEVICE --wake [--baud PHYSICAL_UART_BAUD]\n       dmesh-cli SERIAL|DEVICE baud RATE [--from OLD_BAUD]\n       dmesh-cli SERIAL|DEVICE --watch [--reset] [--interactive] [--baud PHYSICAL_UART_BAUD] [--timeout-secs N]\n       dmesh-cli DEVICE METHOD [--field=value ...] [--bearer udp[,uart]]\n       dmesh-cli SERIAL METHOD [--baud PHYSICAL_UART_BAUD] [--timeout-secs N] [--linger-secs N] [--repeat-secs N] [--field=value ...]\n       dmesh-cli devices check|sync [--dry-run]\n       dmesh-cli discover\n       dmesh-cli tcp://HOST:5227 flash.METHOD [--input=PATH] [--output=PATH] [--field=value ...]\n       dmesh-cli SERIAL flash.wifi.join --ssid=NAME [--psk=PASSPHRASE] [-- flash.module.write|flash.runtime.write ...]\n       dmesh-cli SERIAL flash.wifi.info [-- flash.module.write|flash.runtime.write ...]\n       dmesh-cli flash-discover INTERFACE|HOST:PORT|SERIAL\n       dmesh-cli flash-listen INTERFACE\n       dmesh-cli DEVICE wake|sleep|nv KEY[=VALUE]\n       dmesh-cli DEVICE nan.METHOD|power.METHOD [--field=value ...]\n       dmesh-cli lmesh METHOD [--field=value ...]\n       dmesh-cli NODE check\n       dmesh-cli udp://HOST:PORT --socket PATH\n       dmesh-cli http://HOST:PORT SERVICE.METHOD [--field=value ...]"
+        "usage: dmesh-cli SERIAL|DEVICE --reset\n       dmesh-cli SERIAL|DEVICE --wake [--baud PHYSICAL_UART_BAUD]\n       dmesh-cli SERIAL|DEVICE baud RATE [--from OLD_BAUD]\n       dmesh-cli SERIAL|DEVICE --watch [--reset] [--interactive] [--baud PHYSICAL_UART_BAUD] [--timeout-secs N]\n       dmesh-cli DEVICE METHOD [--field=value ...] [--bearer udp[,uart]]\n       dmesh-cli SERIAL METHOD [--baud PHYSICAL_UART_BAUD] [--timeout-secs N] [--linger-secs N] [--repeat-secs N] [--field=value ...]\n       dmesh-cli devices check|sync [--dry-run]\n       dmesh-cli discover\n       dmesh-cli tcp://HOST:5227 flash.METHOD [--input=PATH] [--output=PATH] [--field=value ...]\n       dmesh-cli SERIAL flash.wifi.join --ssid=NAME [--psk=PASSPHRASE] [-- flash.module.write|flash.runtime.write ...]\n       dmesh-cli SERIAL flash.wifi.info [-- flash.module.write|flash.runtime.write ...]\n       dmesh-cli flash-discover INTERFACE|HOST:PORT|SERIAL\n       dmesh-cli flash-listen INTERFACE\n       dmesh-cli DEVICE wake|sleep|nv KEY[=VALUE]\n       dmesh-cli DEVICE nan.METHOD|power.METHOD [--field=value ...]\n       dmesh-cli NODE check\n       dmesh-cli udp://HOST:PORT --socket PATH"
     );
     std::process::exit(2)
 }
@@ -70,7 +61,7 @@ pub(crate) fn mac_encode(value: &[u8]) -> String {
 }
 
 fn native_control_command(arguments: &[String]) -> bool {
-    arguments.first().is_some_and(|target|(!target.contains("://") || target.starts_with("udp://")) && lmesh_socket_target(target).is_none())
+    arguments.first().is_some_and(|target|(!target.contains("://") || target.starts_with("udp://")) && retired_lmesh_error(target).is_none())
         && arguments.get(1).is_some_and(|method|crate::console::is_native(method) || (method.contains('.') && arguments.iter().any(|a|a=="--via" || a.starts_with("--via="))))
 }
 
@@ -88,12 +79,18 @@ pub fn run_dmesh_cli_args(args: impl IntoIterator<Item = String>) -> Result<(), 
         .first()
         .is_some_and(|s| matches!(s.as_str(), "mux-listen" | "mux-serve"))
     {
-        return crate::mux_cli::run_server_cli(&arguments);
+        return Err(
+            "`dmesh-cli mux-listen`/`mux-serve` moved to `ssh-mesh` (configure `SSH_MESH_QMUX_PORT=5229` or `SSH_MESH_QMUX_SOCKET`)"
+                .into(),
+        );
     }
     if arguments.first().is_some_and(|s| {
         s.starts_with("mux://") || s.starts_with("mux+unix://") || s.starts_with("mux+serial://")
     }) {
-        return crate::mux_cli::run_client_cli(&arguments);
+        return Err(format!(
+            "direct `mux` client moved from `dmesh-cli` to `mesh`; use `mesh {} ...` (`qmux://` or `mux+unix://`) via `ssh-mesh`",
+            arguments[0]
+        ));
     }
     if arguments.get(1).is_some_and(|s| matches!(s.as_str(), "flash.wifi.join" | "flash.wifi.info")) {
         return crate::tcp::wifi(&arguments);
@@ -111,9 +108,12 @@ pub fn run_dmesh_cli_args(args: impl IntoIterator<Item = String>) -> Result<(), 
     if arguments.iter().any(|a|a=="--via-now" || a.starts_with("--via-now=")) {return Err("--via-now was removed; install explicit disc relay routes and use --via FIRST_HOP:DCID".into());}
     if arguments
         .first()
-        .is_some_and(|target| target.starts_with("http://"))
+        .is_some_and(|target| target.starts_with("http://") || target.starts_with("https://"))
     {
-        return crate::http::run(&arguments);
+        return Err(
+            "http:// gateway calls moved to `mesh`; use e.g. `mesh http://HOST:PORT/_m/mesh/rpc SERVICE.METHOD`"
+                .into(),
+        );
     }
     if arguments
         .first()
@@ -121,9 +121,19 @@ pub fn run_dmesh_cli_args(args: impl IntoIterator<Item = String>) -> Result<(), 
     {
         return crate::console::run(&arguments);
     }
-    if arguments.first().is_some_and(|a|a=="nan-stream") {return crate::nan_stream::run(&arguments);}
-    if arguments.first().is_some_and(|a|a=="probe") || arguments.get(1).is_some_and(|a|a=="probe.start") {
-        return crate::probe::run(&arguments);
+    if arguments.first().is_some_and(|a| a == "nan-stream") {
+        return Err(
+            "`dmesh-cli nan-stream` moved; stream diagnostics are served via `ssh-mesh` (`mesh`)"
+                .into(),
+        );
+    }
+    if arguments.first().is_some_and(|a| a == "probe")
+        || arguments.get(1).is_some_and(|a| a == "probe.start")
+    {
+        return Err(
+            "`dmesh-cli probe` moved to `mesh` via `ssh-mesh` (use `mesh <target> probe.start bytes=...`)"
+                .into(),
+        );
     }
     if native_control_command(&arguments) {
         return crate::console::run_native(&arguments);
@@ -154,11 +164,10 @@ pub fn run_dmesh_cli_args(args: impl IntoIterator<Item = String>) -> Result<(), 
     if arguments.get(1).is_some_and(|argument| argument == "check") {
         return run_check_command(&arguments);
     }
-    if arguments
-        .first()
-        .is_some_and(|target| lmesh_socket_target(target).is_some())
+    if let Some(target) = arguments.first()
+        && let Some(err) = retired_lmesh_error(target)
     {
-        return run_lmesh_client(&arguments);
+        return Err(err);
     }
     if arguments
         .get(1)
@@ -334,52 +343,22 @@ fn run_baud_command(arguments: &[String]) -> Result<(), String> {
     let mut candidates = Vec::new();
     if let Some(explicit) = from_baud {
         candidates.push(explicit);
-    } else {
-        if let Some(b) = catalog_baud {
-            candidates.push(b);
-        }
-        for &b in &[
-            115_200, 921_600, 1_000_000, 2_000_000, 1_500_000, 3_000_000, 4_000_000, 460_800,
-            230_400,
-        ] {
-            if !candidates.contains(&b) {
-                candidates.push(b);
+    } else if let Some(b) = catalog_baud {
+        candidates.push(b);
+        for &cand in uart_codec::host::PROBE_BAUD_CANDIDATES {
+            if !candidates.contains(&cand) {
+                candidates.push(cand);
             }
         }
     }
 
-    let first_baud = candidates[0];
-    let mut port = crate::xip_wire::XipPort::open_baud(serial_path.clone(), Some(first_baud))
-        .map_err(|e| e.to_string())?;
-    let probe_window = if from_baud.is_some() {
-        Duration::from_secs(3)
-    } else {
-        Duration::from_millis(220)
-    };
-    let mut active_baud = None;
-    for (idx, &cand) in candidates.iter().enumerate() {
-        if idx > 0 {
-            port.set_baud(cand).map_err(|e| e.to_string())?;
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        if port.try_wake(probe_window)? {
-            active_baud = Some(cand);
-            break;
-        }
-    }
-    let previous_baud = active_baud.ok_or_else(|| {
-        format!(
-            "no wake response on {serial_path} at any candidate baud ({candidates:?}); pass --from OLD_BAUD or reset"
-        )
-    })?;
-    if previous_baud != target_baud {
-        port.negotiate_baud(target_baud)?;
-        if !port.try_wake(Duration::from_secs(2))? {
-            return Err(format!(
-                "device acknowledged {target_baud} on {serial_path} but did not wake at the new rate"
-            ));
-        }
-    }
+    let (_port, previous_baud) = uart_codec::host::UartPort::probe_and_set_baud(
+        &serial_path,
+        target_baud,
+        &candidates,
+        from_baud.is_some(),
+    )
+    .map_err(|e| e.to_string())?;
     println!(
         "{}",
         serde_json::json!({
@@ -432,58 +411,17 @@ fn run_check_command(arguments: &[String]) -> Result<(), String> {
     run_serial_direct_discovery(&target, explicit_baud)
 }
 
-/// Resolve the supervised lmesh control socket.
-fn lmesh_socket_target(target: &str) -> Option<&str> {
+fn retired_lmesh_error(target: &str) -> Option<String> {
     match target {
-        "lmesh" | "lmesh://lmesh" => Some("/run/mesh/lmesh/mesh.sock.cbor"),
-        _ => target.strip_prefix("uds://"),
+        "lmesh" | "lmesh://lmesh" => Some(
+            "lmesh control moved to `mesh`; use e.g. `mesh lmesh <METHOD>`".to_owned(),
+        ),
+        _ => target.strip_prefix("uds://").map(|path| {
+            format!(
+                "UDS control moved to `mesh`; use e.g. `mesh unix://{path} <METHOD>`"
+            )
+        }),
     }
-}
-
-/// Invoke a catalogued lmesh method over its tagged-CBOR control socket.
-fn run_lmesh_client(arguments: &[String]) -> Result<(), String> {
-    let target = arguments.first().ok_or("missing lmesh target")?;
-    let socket = lmesh_socket_target(target).ok_or("invalid lmesh target")?;
-    let method = arguments
-        .get(1)
-        .ok_or("lmesh requires METHOD [--field=value ...]")?;
-    let catalog = mesh::tagged::load_service_catalog("lmesh")
-        .transpose()
-        .map_err(|error| error.to_string())?
-        .ok_or("no installed lmesh tools.json; set MESH_SCHEMA_DIR")?;
-    if catalog.method(method).is_none() {
-        return Err(format!("unknown lmesh method {method}"));
-    }
-    let mut record = catalog
-        .parse_argv(method, &arguments[2..])
-        .map_err(|error| error.to_string())?;
-    record.id = Some(serde_json::Value::from(fresh_request_id()));
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| error.to_string())?;
-    let response = runtime
-        .block_on(async {
-            let socket = mesh::seqpacket::UnixSeqpacket::connect(socket).await?;
-            socket.send_cbor_record(&record, &[]).await?;
-            let (response, fds) =
-                tokio::time::timeout(Duration::from_secs(10), socket.recv_cbor_record())
-                    .await??
-                    .ok_or_else(|| {
-                        anyhow::anyhow!("lmesh CBOR socket closed without a response")
-                    })?;
-            anyhow::ensure!(
-                fds.is_empty(),
-                "unexpected file descriptors in lmesh response"
-            );
-            Ok::<_, anyhow::Error>(mesh::tagged::to_json(&response, Some(&catalog)))
-        })
-        .map_err(|error| error.to_string())?;
-    println!(
-        "dmesh_cli_lmesh_response endpoint={socket} method={method} {}",
-        response
-    );
-    Ok(())
 }
 
 /// Direct physical reset for the client that owns the serial port.  This is
@@ -530,36 +468,11 @@ fn run_serial_stream_command(arguments: &[String]) -> Result<(), String> {
         .and_then(quic_tools::decode_probe_start_record)
         .filter(|(_, request)| request.peer.is_none());
     let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
-    if let Some((id, probe_request)) = probe_request {
-        if !timeout_explicit {
-            timeout = probe_request_timeout(probe_request.total_bytes());
-        }
-        // Without a `peer` the CLI is the probe's client: it calls the probed
-        // node's registered `probe.handler` handler and validates the payload.
-        let mut source = [0u8; quic_tools::PROBE_REQUEST_MAX];
-        let used =
-            quic_tools::encode_probe_handler_request(probe_request, id, &mut source)
-                .ok_or("probe request does not fit a probe.handler header")?;
-        let result = runtime.block_on(crate::node_client::probe_uart(
-            path,
-            baud,
-            &source[..used],
-            probe_request,
-            timeout,
-            linger,
-        ))?;
-        println!(
-            "dmesh_cli_probe bearer=uart target={path} direction={} bytes={} elapsed_us={} upload_mbps={:.3} download_mbps={:.3} upload_elapsed_us={} download_elapsed_us={} callback_errors={:?}",
-            probe_request.direction.as_str(),
-            result.bytes,
-            result.elapsed_us,
-            result.upload_mbps(),
-            result.download_mbps(),
-            result.upload_elapsed_us,
-            result.download_elapsed_us,
-            result.callback_errors,
+    if probe_request.is_some() {
+        return Err(
+            "`dmesh-cli` client stream probe moved to `mesh` via `ssh-mesh` (use `mesh <target> probe.start bytes=...`)"
+                .into(),
         );
-        return Ok(());
     }
     if !timeout_explicit { timeout = stream_request_timeout(&body)?; }
     let repeat_arguments = service_arguments.clone();
@@ -942,15 +855,30 @@ mod tcp_stream_tests {
             listener.set_nonblocking(true).unwrap();
             let server = std::thread::spawn(move || {
                 tokio::runtime::Runtime::new().unwrap().block_on(async {
+                    async fn serve_probe_tcp(stream: tokio::net::TcpStream) -> std::io::Result<()> {
+                        let (env, mut framed) = mesh::read_envelope_prefix(stream).await?;
+                        let id = env.id.unwrap_or(1);
+                        let fields = env.record().and_then(|rec| rec.fields).map(|f| f.to_vec());
+                        quic_tools::stream_client::serve_framed_probe_stream(
+                            id,
+                            fields.as_deref(),
+                            &mut framed,
+                        )
+                        .await
+                    }
                     let listener = tokio::net::TcpListener::from_std(listener).unwrap();
-                    let service = crate::mux_cli::default_mux_server_handler();
                     tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                        let mut first = listener.accept().await.unwrap().0;
+                        let first = listener.accept().await.unwrap().0;
                         if direction == "both" {
-                            let mut second = listener.accept().await.unwrap().0;
-                            tokio::try_join!(service.serve(&mut first), service.serve(&mut second)).unwrap();
-                        } else { service.serve(&mut first).await.unwrap(); }
-                    }).await.unwrap();
+                            let second = listener.accept().await.unwrap().0;
+                            tokio::try_join!(serve_probe_tcp(first), serve_probe_tcp(second))
+                                .unwrap();
+                        } else {
+                            serve_probe_tcp(first).await.unwrap();
+                        }
+                    })
+                    .await
+                    .unwrap();
                 });
             });
             let arguments = vec![format!("tcp://{address}"), "probe.start".into(),
@@ -987,41 +915,14 @@ fn run_udp_service_client_inner(arguments: &[String]) -> Result<(), String> {
     let started = Instant::now();
     let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
     let response = {
-        if let Some((id, probe_request)) =
-            probe_request.filter(|(_, request)| request.peer.is_none())
+        if probe_request
+            .as_ref()
+            .is_some_and(|(_, request)| request.peer.is_none())
         {
-            // The CLI is the probe's client: it calls the probed node's
-            // registered `probe.handler` handler and validates the payload.
-            let mut source = [0u8; quic_tools::PROBE_REQUEST_MAX];
-            let used =
-                quic_tools::encode_probe_handler_request(probe_request, id, &mut source)
-                    .ok_or("probe request does not fit a probe.handler header")?;
-            let result = runtime.block_on(crate::node_client::probe_udp_with_uart(
-                udp_bind_for_peer(peer),
-                peer,
-                uart_path.as_deref(),
-                uart_baud,
-                &source[..used],
-                probe_request,
-                timeout,
-            ))?;
-            println!(
-                "dmesh_cli_probe bearer={} target={peer} direction={} bytes={} elapsed_us={} upload_mbps={:.3} download_mbps={:.3} upload_elapsed_us={} download_elapsed_us={} callback_errors={:?}",
-                if uart_path.is_some() {
-                    "udp+uart"
-                } else {
-                    "udp"
-                },
-                probe_request.direction.as_str(),
-                result.bytes,
-                result.elapsed_us,
-                result.upload_mbps(),
-                result.download_mbps(),
-                result.upload_elapsed_us,
-                result.download_elapsed_us,
-                result.callback_errors,
+            return Err(
+                "`dmesh-cli` client stream probe moved to `mesh` via `ssh-mesh` (use `mesh <target> probe.start bytes=...`)"
+                    .into(),
             );
-            return Ok(());
         }
         runtime
             .block_on(crate::node_client::request_udp_with_uart(
@@ -2212,5 +2113,39 @@ mod live_observation_tests {
             assert_eq!(parse_supported_baud(&rate.to_string(), "target"), Ok(rate));
         }
         assert!(parse_supported_baud("123456", "target").is_err());
+    }
+
+    #[test]
+    fn retired_http_and_lmesh_commands_direct_callers_to_mesh() {
+        let http_err = run_dmesh_cli_args([
+            "http://127.0.0.1:18480".to_owned(),
+            "status.text".to_owned(),
+        ])
+        .unwrap_err();
+        assert!(http_err.contains("mesh"));
+
+        let lmesh_err = run_dmesh_cli_args(["lmesh".to_owned(), "status".to_owned()]).unwrap_err();
+        assert!(lmesh_err.contains("mesh"));
+
+        for args in [
+            vec!["mux-listen".to_owned()],
+            vec!["mux-serve".to_owned()],
+            vec!["mux://127.0.0.1:5229".to_owned()],
+            vec!["mux+unix:///tmp/demo.mux.sock".to_owned()],
+            vec!["mux+serial:///dev/ttyUSB0".to_owned()],
+            vec!["nan-stream".to_owned()],
+            vec!["probe".to_owned(), "udp://127.0.0.1:3339".to_owned()],
+            vec![
+                "/dev/ttyUSB0".to_owned(),
+                "probe.start".to_owned(),
+                "bytes=1024".to_owned(),
+            ],
+        ] {
+            let err = run_dmesh_cli_args(args.clone()).unwrap_err();
+            assert!(
+                err.contains("mesh") || err.contains("ssh-mesh"),
+                "expected mesh redirect for {args:?}, got: {err}"
+            );
+        }
     }
 }

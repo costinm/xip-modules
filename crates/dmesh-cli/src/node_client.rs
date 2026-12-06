@@ -25,7 +25,10 @@ pub(crate) struct Response {
 }
 
 fn new_driver() -> TokioAssocDriver {
-    TokioAssocDriver::new(AssocConfig::default(), 64)
+    let mut cfg = AssocConfig::default();
+    cfg.ack_eliciting_threshold = 1;
+    cfg.max_ack_delay_us = 10_000;
+    TokioAssocDriver::new(cfg, 64)
 }
 
 async fn run_driver<T, F, Fut>(driver: TokioAssocDriver, operation: F) -> Result<T, String>
@@ -60,6 +63,7 @@ fn attach_uart(
 ) -> Result<(), String> {
     crate::xip_wire::XipPort::ensure_baud(path, baud)?;
     let mut port = uart_codec::host::UartPort::open(path, baud).map_err(|error| error.to_string())?;
+    port.wake_blocking().map_err(|error| error.to_string())?;
     let _ = port.discard_input_blocking(Duration::ZERO);
     let mut bearer = port
         .into_tokio(LinkName::new("uart").unwrap())
@@ -139,16 +143,16 @@ async fn exchange(mux: &TokioMux, payload: &[u8]) -> Result<Response, String> {
 }
 
 pub(crate) async fn request_udp(
-    bind: SocketAddr,
+    _bind: SocketAddr,
     peer: SocketAddr,
     payload: &[u8],
     timeout: Duration,
 ) -> Result<Response, String> {
     let future = async {
-        let mut driver = new_driver();
-        let peer_cid = ConnectionId::new(1).unwrap();
-        attach_udp(&mut driver, LinkId(1), peer_cid, bind, peer)?;
-        run_driver(driver, |mux| async move { exchange(&mux, payload).await }).await
+        let (client, _acceptor) = quic_link::mux::QuicUdpClient::connect(&peer.to_string())
+            .await
+            .map_err(|e| e.to_string())?;
+        exchange(client.mux(), payload).await
     };
     tokio::time::timeout(timeout, future)
         .await
@@ -175,84 +179,6 @@ pub(crate) async fn request_udp_with_uart(
     tokio::time::timeout(timeout, future)
         .await
         .map_err(|_| format!("UDP stream request timed out after {timeout:?}"))?
-}
-
-#[cfg(test)]
-pub(crate) async fn probe_udp(
-    bind: SocketAddr,
-    peer: SocketAddr,
-    payload: &[u8],
-    request: quic_tools::ProbeServiceRequest,
-    timeout: Duration,
-) -> Result<quic_tools::StreamProbeResult, String> {
-    probe_udp_with_uart(bind, peer, None, None, payload, request, timeout).await
-}
-
-pub(crate) async fn probe_udp_with_uart(
-    bind: SocketAddr,
-    peer: SocketAddr,
-    uart_path: Option<&str>,
-    uart_baud: Option<u32>,
-    payload: &[u8],
-    request: quic_tools::ProbeServiceRequest,
-    timeout: Duration,
-) -> Result<quic_tools::StreamProbeResult, String> {
-    let future = async {
-        let mut driver = new_driver();
-        let peer_cid = ConnectionId::new(1).unwrap();
-        attach_udp(&mut driver, LinkId(1), peer_cid, bind, peer)?;
-        if let Some(path) = uart_path {
-            attach_uart(&mut driver, LinkId(2), peer_cid, path, uart_baud)?;
-        }
-        run_driver(driver, |mux| async move {
-            exchange_probe(&mux, payload, request).await
-        })
-        .await
-    };
-    tokio::time::timeout(timeout, future)
-        .await
-        .map_err(|_| format!("UDP QUIC probe timed out after {timeout:?}"))?
-}
-
-pub(crate) async fn probe_uart(
-    path: &str,
-    baud: Option<u32>,
-    payload: &[u8],
-    request: quic_tools::ProbeServiceRequest,
-    timeout: Duration,
-    linger: Duration,
-) -> Result<quic_tools::StreamProbeResult, String> {
-    let mut driver = new_driver();
-    let peer_cid = ConnectionId::new(1).unwrap();
-    attach_uart(&mut driver, LinkId(1), peer_cid, path, baud)?;
-    run_driver(driver, |mux| async move {
-        let attempt = exchange_probe(&mux, payload, request);
-        monitor_uart_probe(attempt, timeout, linger).await
-    })
-    .await
-}
-
-async fn monitor_uart_probe<T>(
-    attempt: impl core::future::Future<Output = Result<T, String>>,
-    timeout: Duration,
-    linger: Duration,
-) -> Result<T, String> {
-    let result = tokio::time::timeout(timeout, attempt)
-        .await
-        .map_err(|_| format!("UART QUIC probe timed out after {timeout:?}"))
-        .and_then(|result| result);
-    tokio::time::sleep(linger).await;
-    result
-}
-
-async fn exchange_probe(
-    mux: &TokioMux,
-    payload: &[u8],
-    request: quic_tools::ProbeServiceRequest,
-) -> Result<quic_tools::StreamProbeResult, String> {
-    quic_tools::stream_client::probe_mux(mux, payload, request)
-        .await
-        .map_err(|error| format!("probe stream exchange: {error}"))
 }
 
 pub(crate) async fn request_uart(
@@ -398,148 +324,6 @@ pub(crate) async fn upload(
         .map_err(|_| format!("QUIC upload timed out after {timeout:?}"))?
 }
 
-pub(crate) async fn native_probe(
-    target: &str,
-    baud: Option<u32>,
-    via: Option<crate::via::Via>,
-    request: quic_tools::ProbeServiceRequest,
-    timeout: Duration,
-    _stats: bool,
-) -> Result<quic_tools::StreamProbeResult, String> {
-    let mut header = [0; quic_tools::PROBE_REQUEST_MAX];
-    let id = crate::client::fresh_request_id() & i64::MAX as u64;
-    let used = quic_tools::encode_probe_handler_request(request, id, &mut header)
-        .ok_or("probe header too large")?;
-    let operation = async {
-        if target.starts_with("tcp://") && via.is_none() {
-            let peer = crate::client::parse_udp_peer(target.trim_start_matches("tcp://"))?;
-            let mut socket = tokio::net::TcpStream::connect(peer)
-                .await
-                .map_err(|e| e.to_string())?;
-            socket.set_nodelay(true).map_err(|e| e.to_string())?;
-            return if request.direction == quic_tools::ProbeDirection::Both {
-                let mut down = tokio::net::TcpStream::connect(peer)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                quic_tools::stream_client::probe_duplex(&mut socket, &mut down, request, id).await
-            } else {
-                quic_tools::stream_client::probe(&mut socket, &header[..used], request).await
-            }
-            .map_err(|e| e.to_string());
-        }
-        let mut driver = new_driver();
-        let peer_cid = ConnectionId::new(1).unwrap();
-        if let Some(via) = &via {
-            via.attach(&mut driver, LinkId(1), peer_cid, baud)?;
-        } else if target.starts_with("udp://") {
-            let peer = crate::client::parse_udp_peer(target)?;
-            attach_udp(&mut driver, LinkId(1), peer_cid, wildcard_bind(peer, 0), peer)?;
-        } else {
-            attach_uart(&mut driver, LinkId(1), peer_cid, target, baud)?;
-        }
-        run_driver(driver, |mux| async move {
-            exchange_probe(&mux, &header[..used], request).await
-        })
-        .await
-    };
-    tokio::time::timeout(timeout, operation)
-        .await
-        .map_err(|_| format!("probe timed out after {timeout:?}"))?
-}
-
-/// Read report bodies over the same module stream interface used by flash/probes.
-pub(crate) async fn nan_stream(
-    target: &str,
-    baud: Option<u32>,
-    via: Option<crate::via::Via>,
-    request: &[u8],
-    duration: Duration,
-) -> Result<(), String> {
-    if target.starts_with("tcp://") && via.is_none() {
-        return Err("NAN has no direct TCP listener; use a QUIC bearer".into());
-    }
-    let mut driver = new_driver();
-    let peer_cid = ConnectionId::new(1).unwrap();
-    if let Some(via) = &via {
-        via.attach(&mut driver, LinkId(1), peer_cid, baud)?;
-    } else if target.starts_with("udp://") {
-        let peer = crate::client::parse_udp_peer(target)?;
-        attach_udp(&mut driver, LinkId(1), peer_cid, wildcard_bind(peer, 0), peer)?;
-    } else {
-        attach_uart(&mut driver, LinkId(1), peer_cid, target, baud)?;
-    }
-    run_driver(driver, |mux| async move {
-        let mut stream = mux
-            .open_bidi()
-            .await
-            .map_err(|e| format!("open NAN stream: {e}"))?;
-        write_nan_watch(&mut stream, request).await?;
-        read_nan_stream(&mut stream, duration).await
-    })
-    .await
-}
-
-// The watch has no body: flush the opening request and half-close TX, retaining RX.
-async fn write_nan_watch(
-    stream: &mut (impl tokio::io::AsyncWrite + Unpin),
-    request: &[u8],
-) -> Result<(), String> {
-    use tokio::io::AsyncWriteExt;
-    stream.write_all(request).await.map_err(|e| e.to_string())?;
-    stream.shutdown().await.map_err(|e| e.to_string())
-}
-
-async fn read_nan_stream(
-    stream: &mut (impl tokio::io::AsyncRead + Unpin),
-    duration: Duration,
-) -> Result<(), String> {
-    use tokio::io::AsyncReadExt;
-    let deadline = tokio::time::Instant::now() + duration;
-    let mut pending = Vec::new();
-    let mut chunk = [0u8; 1500];
-    let mut records = 0;
-    loop {
-        let n = match tokio::time::timeout_at(deadline, stream.read(&mut chunk)).await {
-            Err(_) => break,
-            Ok(Err(e)) => return Err(e.to_string()),
-            Ok(Ok(n)) => n,
-        };
-        if n == 0 {
-            if !pending.is_empty() {
-                return Err("NAN stream ended in a partial CBOR record".into());
-            }
-            break;
-        }
-        pending.extend_from_slice(&chunk[..n]);
-        loop {
-            let mut decoder = minicbor::Decoder::new(&pending);
-            match decoder.skip() {
-                Ok(()) => {}
-                Err(e) if e.is_end_of_input() => break,
-                Err(e) => return Err(format!("invalid NAN report CBOR: {e}")),
-            }
-            let n = decoder.position();
-            if n == 0 {
-                return Err("empty NAN record".into());
-            }
-            let record = crate::console::report(&pending[..n])?;
-            println!("{record}");
-            records += 1;
-            pending.drain(..n);
-        }
-        if pending.len() > 1500 {
-            return Err("NAN stream record exceeds one packet".into());
-        }
-    }
-    if records == 0 {
-        Err("NAN stream returned no records".into())
-    } else if !pending.is_empty() {
-        Err("NAN stream ended in a partial CBOR record".into())
-    } else {
-        Ok(())
-    }
-}
-
 struct CachedQuicSession {
     endpoint: String,
     rt: Arc<tokio::runtime::Runtime>,
@@ -583,15 +367,23 @@ fn get_flash_session(endpoint: &str) -> Result<(Arc<tokio::runtime::Runtime>, To
     let (mux, driver_task) = rt.block_on(async move {
         let mut driver = new_driver();
         let peer_cid = ConnectionId::new(1).unwrap();
-        if target.starts_with("udp://") {
+        let mux_mtu = if let Some(via_spec) = target.strip_prefix("via://") {
+            let via = crate::via::Via::parse(via_spec)?;
+            via.attach(&mut driver, LinkId(1), peer_cid, None)?;
+            1040
+        } else if target.starts_with("udp://") {
             let peer = crate::client::parse_udp_peer(&target)?;
             attach_udp(&mut driver, LinkId(1), peer_cid, wildcard_bind(peer, 0), peer)?;
+            XIP_QUIC_MUX_MTU
         } else {
             attach_uart(&mut driver, LinkId(1), peer_cid, &target, None)?;
-        }
+            XIP_QUIC_MUX_MTU
+        };
         let (tx, rx, driver_task) = driver.spawn();
-        let (mux, _acceptor) = TokioMux::spawn(true, TokioMuxConfig::default());
-        mux.add_packet_link(tx, rx, XIP_QUIC_MUX_MTU, 10);
+        let mut mux_cfg = TokioMuxConfig::default();
+        mux_cfg.limits.gap_timeout_us = 15_000_000;
+        let (mux, _acceptor) = TokioMux::spawn(true, mux_cfg);
+        mux.add_packet_link(tx, rx, mux_mtu, 10);
         Ok::<_, String>((mux, driver_task))
     })?;
     *guard = Some(CachedQuicSession {
@@ -612,6 +404,51 @@ pub(crate) struct QuicFlashStream {
 }
 
 impl QuicFlashStream {
+    pub(crate) fn write_all_and_finish(&mut self, data: &[u8]) -> Result<(), String> {
+        if self.write_shutdown {
+            return Err("QUIC flash stream write half already closed".to_owned());
+        }
+        if data.len() <= 900 {
+            let Some(stream) = self.stream.as_mut() else {
+                return Err("QUIC flash stream is closed".to_owned());
+            };
+            let res = self.rt.block_on(async {
+                tokio::time::timeout(
+                    Duration::from_secs(60),
+                    stream.send_in_place(true, |dst| {
+                        let n = data.len().min(dst.len());
+                        dst[..n].copy_from_slice(&data[..n]);
+                        n
+                    }),
+                )
+                .await
+            });
+            match res {
+                Ok(Ok(n)) if n == data.len() => {
+                    self.write_shutdown = true;
+                    return Ok(());
+                }
+                Ok(Ok(n)) => {
+                    self.errored = true;
+                    return Err(format!(
+                        "short coalesced QUIC write: wrote {n} of {} bytes",
+                        data.len()
+                    ));
+                }
+                Ok(Err(e)) => {
+                    self.errored = true;
+                    return Err(format!("QUIC stream write+fin: {e}"));
+                }
+                Err(_) => {
+                    self.errored = true;
+                    return Err("QUIC stream write+fin timed out".to_owned());
+                }
+            }
+        }
+        std::io::Write::write_all(self, data).map_err(|e| e.to_string())?;
+        self.shutdown_write()
+    }
+
     pub(crate) fn shutdown_write(&mut self) -> Result<(), String> {
         use tokio::io::AsyncWriteExt;
         if self.write_shutdown {
@@ -726,7 +563,7 @@ impl Drop for QuicFlashStream {
     fn drop(&mut self) {
         drop(self.stream.take());
         self.rt
-            .block_on(async { tokio::time::sleep(Duration::from_millis(5)).await });
+            .block_on(async { tokio::time::sleep(Duration::from_millis(20)).await });
         if self.errored {
             clear_cached_flash_session(&self.endpoint);
         }
@@ -800,15 +637,21 @@ mod tests {
                 .unwrap();
             runtime.block_on(async move {
                 let (_mux, mut acceptor) = accept_server_mux(server_socket).await;
-                let mut stream =
+                let stream =
                     tokio::time::timeout(Duration::from_secs(3), acceptor.accept())
                         .await
                         .expect("server did not accept the UDP QUIC probe")
                         .expect("server stream acceptance failed");
-                crate::mux_cli::default_mux_server_handler()
-                    .serve(&mut stream)
+                let (env, mut framed) = mesh::read_envelope_prefix(stream).await.unwrap();
+                assert_eq!(env.id, Some(0x1234));
+                let err_resp = [
+                    0xa4, 0x01, 0x08, 0x02, 0x01, 0x03, 0x19, 0x12, 0x34, 0x07, 0x6b,
+                    b'u', b'n', b's', b'u', b'p', b'p', b'o', b'r', b't', b'e', b'd',
+                ];
+                tokio::io::AsyncWriteExt::write_all(&mut framed, &err_resp)
                     .await
                     .unwrap();
+                tokio::io::AsyncWriteExt::shutdown(&mut framed).await.unwrap();
                 tokio::time::sleep(Duration::from_millis(20)).await;
             });
         });
@@ -837,116 +680,5 @@ mod tests {
         assert_eq!(record.method, Some(mesh::mesh_api::envelope::Name::Tag(1)));
         assert_eq!(record.id, Some(0x1234));
         assert!(record.error.is_some());
-    }
-
-    #[test]
-    fn udp_probe_stream_validates_the_peer_payload_and_completion() {
-        let server_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let server_address = server_socket.local_addr().unwrap();
-        let server = thread::spawn(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-            runtime.block_on(async move {
-                let service = crate::mux_cli::default_mux_server_handler();
-                for index in 0..3 {
-                    let s = server_socket.try_clone().unwrap();
-                    let (_mux, mut acceptor) = accept_server_mux(s).await;
-                    let mut stream =
-                        tokio::time::timeout(Duration::from_secs(3), acceptor.accept())
-                            .await
-                            .expect("server did not accept the UDP probe")
-                            .expect("server stream acceptance failed");
-                    if index == 2 {
-                        let mut second = acceptor.accept().await.unwrap();
-                        tokio::try_join!(
-                            service.serve(&mut stream),
-                            service.serve(&mut second)
-                        )
-                        .unwrap();
-                    } else {
-                        service.serve(&mut stream).await.unwrap();
-                    }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            });
-        });
-
-        for direction in [
-            quic_tools::ProbeDirection::Download,
-            quic_tools::ProbeDirection::Upload,
-            quic_tools::ProbeDirection::Both,
-        ] {
-            let mut probe_request = quic_tools::ProbeServiceRequest::new(256 * 1024, 512);
-            probe_request.direction = direction;
-            let mut request_wire = [0u8; quic_tools::PROBE_REQUEST_MAX];
-            let request_len = quic_tools::encode_probe_handler_request(
-                probe_request,
-                0x5678,
-                &mut request_wire,
-            )
-            .unwrap();
-            let result = tokio::runtime::Runtime::new()
-                .unwrap()
-                .block_on(super::probe_udp(
-                    "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
-                    server_address,
-                    &request_wire[..request_len],
-                    probe_request,
-                    Duration::from_secs(3),
-                ))
-                .expect("UDP probe did not finish");
-            assert_eq!(result.bytes, probe_request.total_bytes());
-            assert_eq!(result.normal_bytes, probe_request.total_bytes());
-            assert_eq!(result.callback_errors, [0; 6]);
-            assert!(result.elapsed_us > 0);
-        }
-        server.join().unwrap();
-    }
-}
-
-#[cfg(test)]
-mod nan_stream_tests {
-    use super::*;
-    #[test]
-    fn watch_half_closes_only_the_sending_direction() {
-        tokio::runtime::Runtime::new().unwrap().block_on(async {
-            use tokio::io::{AsyncReadExt, AsyncWriteExt};
-            let (client, mut peer) = tokio::io::duplex(64);
-            let mut client = tokio::io::BufWriter::new(client);
-            write_nan_watch(&mut client, b"open").await.unwrap();
-            let mut bytes = Vec::new();
-            peer.read_to_end(&mut bytes).await.unwrap();
-            assert_eq!(bytes, b"open");
-            peer.write_all(b"report").await.unwrap();
-            let mut received = [0; 6];
-            client.read_exact(&mut received).await.unwrap();
-            assert_eq!(&received, b"report");
-        });
-    }
-    #[test]
-    fn report_reader_accepts_fragmented_bodies_and_rejects_envelopes_or_truncation() {
-        tokio::runtime::Runtime::new().unwrap().block_on(async {
-            use tokio::io::AsyncWriteExt;
-            let (mut client, mut peer) = tokio::io::duplex(16);
-            tokio::spawn(async move {
-                // Two concatenated report bodies fragmented across arbitrary read boundaries.
-                for part in [0xa2, 1, 0, 3, 9, 0xa2, 1, 0, 3, 10].chunks(3) {
-                    peer.write_all(part).await.unwrap();
-                    tokio::task::yield_now().await;
-                }
-                peer.shutdown().await.unwrap();
-            });
-            read_nan_stream(&mut client, Duration::from_secs(1))
-                .await
-                .unwrap();
-            for data in [&[0xa1, 1, 46][..], &[0xa1, 1][..], &[0xa1, 1, 0, 0xa1][..], &[0xff][..]] {
-                let (mut client, mut peer) = tokio::io::duplex(64);
-                peer.write_all(data).await.unwrap();
-                peer.shutdown().await.unwrap();
-                assert!(read_nan_stream(&mut client, Duration::from_secs(1)).await.is_err());
-            }
-        });
     }
 }

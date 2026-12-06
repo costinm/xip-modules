@@ -6,44 +6,6 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define XIP_ABI_VERSION 4
-
-// Success.
-#define XIP_OK 0
-
-// Invalid argument.
-#define XIP_ERR_ARG -1
-
-// The host does not implement this call (or the pin or bus is not allowed).
-#define XIP_ERR_UNSUPPORTED -2
-
-// The peripheral failed.
-#define XIP_ERR_IO -3
-
-// A bounded wait expired.
-#define XIP_ERR_TIMEOUT -4
-
-// The resource is in use (pin owned by another module, no free handle, previous request not yet dispatched).
-#define XIP_ERR_BUSY -5
-
-// Out of memory.
-#define XIP_ERR_NOMEM -6
-
-// No such setting, handle or service.
-#define XIP_ERR_NOTFOUND -7
-
-// The buffer is too small (`*len` says how much is needed).
-#define XIP_ERR_SIZE -8
-
-// A module ended holding managed memory (`mem_alloc`: not recoverable, the slot needs a reboot to be replaced). The stop is reported as failed.
-#define XIP_ERR_LEAK -9
-
-// A nonblocking socket operation would block; wait for another readiness event.
-#define XIP_ERR_AGAIN -10
-
-// A signature or authentication tag did not verify.
-#define XIP_ERR_AUTH -11
-
 // The host's component number.
 #define XIP_HOST_COMPONENT 0
 
@@ -124,29 +86,6 @@
 
 // Also deliver `HOST_WAKE` whenever a wake window opens (a module that batches its work on windows).
 #define XIP_ALARM_WINDOW 4
-
-// Ethernet II + IPv6 + UDP require 62 bytes (66 with one VLAN tag), within this reserve.
-// Bytes in front of the payload window: 80 for link and relay headers, 13 short header, 3 frame header, 36 tagged-CBOR envelope, rounded up to 16.
-#define XIP_PKT_HEADROOM 144
-
-// Largest payload a module can write or send. Larger records are refused with `ERR_SIZE`.
-#define XIP_PKT_MAX 1500
-
-// Smallest pool slot that holds `HEADROOM`, `MAX` and a 60-byte tail (AEAD tag, FCS).
-#define XIP_PKT_SLOT_MIN 1704
-
-// The application (its packet hook). As `from`: the message came from the application, or the sender cannot be answered.
-#define XIP_ADDR_MAIN 0
-
-// The first address of a link (`link` component): `ADDR_LINK + n`. Frames arrive `from` it, and `send` to it transmits. It is below 2^31 so that
-// `link.open` can return an address like a result, positive, and an error stays negative. Module addresses (component numbers) are below it.
-#define XIP_ADDR_LINK 1073741824
-
-// `send` to this address hands the runtime a CBOR envelope `{1: component, 2: method, 3: id, 5: fields}` to dispatch, the way it dispatches a 0x444d0002 datagram: parsed
-// by the runtime, delivered to the module of the component (or to the sys module, the native fallback, for a native component) as an ordinary request (`CALL_ENVELOPE`), with `from` the
-// sender and `id` the `id` argument of the `send`. The answer comes back to the sender as a message from the module, wrapped as `{1, 2, 3, 6: result}` or `{.., 7: error}`,
-// with the request's component and method and the same `id`. `ERR_ARG` if it is not a valid request envelope, `ERR_NOTFOUND` if no module serves it.
-#define XIP_ADDR_ENVELOPE 1073741808
 
 // Readiness callback; the module calls nonblocking `socket_read` or `socket_write`.
 #define XIP_SOCKET_MODE_DIRECT 0
@@ -482,6 +421,100 @@
 #define XIP_FILES_NS_PROC 4
 
 #define XIP_FILES_NS_SYS 5
+
+#define XIP_ABI_VERSION 4
+
+// Success.
+#define XIP_OK 0
+
+// Invalid argument.
+#define XIP_ERR_ARG -1
+
+// The host does not implement this call (or the pin or bus is not allowed).
+#define XIP_ERR_UNSUPPORTED -2
+
+// The peripheral failed.
+#define XIP_ERR_IO -3
+
+// A bounded wait expired.
+#define XIP_ERR_TIMEOUT -4
+
+// The resource is in use (pin owned by another module, no free handle, previous request not yet dispatched).
+#define XIP_ERR_BUSY -5
+
+// Out of memory.
+#define XIP_ERR_NOMEM -6
+
+// No such setting, handle or service.
+#define XIP_ERR_NOTFOUND -7
+
+// The buffer is too small (`*len` says how much is needed).
+#define XIP_ERR_SIZE -8
+
+// A module ended holding managed memory (`mem_alloc`: not recoverable, the slot needs a reboot to be replaced). The stop is reported as failed.
+#define XIP_ERR_LEAK -9
+
+// A nonblocking socket operation would block; wait for another readiness event.
+#define XIP_ERR_AGAIN -10
+
+// A signature or authentication tag did not verify.
+#define XIP_ERR_AUTH -11
+
+// Policy or access check denied the request.
+#define XIP_ERR_DENIED -12
+
+// Malformed or unexpected CBOR payload.
+#define XIP_ERR_CBOR -13
+
+// Event exceeded the bus hop limit.
+#define XIP_ERR_HOPS -14
+
+// In-flight operation or context was canceled.
+#define XIP_ERR_CANCELED -15
+
+// Ethernet II + IPv6 + UDP require 62 bytes (66 with one VLAN tag), within this reserve.
+// Bytes in front of the payload window: 80 for link and relay headers, 13 short header, 3 frame header, 36 tagged-CBOR envelope, rounded up to 16.
+#define XIP_PKT_HEADROOM 144
+
+// Largest payload a module can write or send. Larger records are refused with `ERR_SIZE`.
+#define XIP_PKT_MAX 1500
+
+// Smallest pool slot that holds `HEADROOM`, `MAX` and a 60-byte tail (AEAD tag, FCS).
+#define XIP_PKT_SLOT_MIN 1704
+
+// Packet handle meaning "no packet".
+#define XIP_PKT_NONE 0
+
+// Tail reserve behind the payload window (AEAD tag, FCS).
+#define XIP_PKT_TAIL 60
+
+// The application (its packet hook). As `from`: the message came from the application, or the sender cannot be answered.
+#define XIP_ADDR_MAIN 0
+
+// The first address of a link (`link` component): `ADDR_LINK + n`. Frames arrive `from` it, and `send` to it transmits. It is below 2^31 so that
+// `link.open` can return an address like a result, positive, and an error stays negative. Module addresses (component numbers) are below it.
+#define XIP_ADDR_LINK 1073741824
+
+// `send` to this address hands the runtime a CBOR envelope `{1: component, 2: method, 3: id, 5: fields}` to dispatch, the way it dispatches a 0x444d0002 datagram: parsed
+// by the runtime, delivered to the module of the component (or to the sys module, the native fallback, for a native component) as an ordinary request (`CALL_ENVELOPE`), with `from` the
+// sender and `id` the `id` argument of the `send`. The answer comes back to the sender as a message from the module, wrapped as `{1, 2, 3, 6: result}` or `{.., 7: error}`,
+// with the request's component and method and the same `id`. `ERR_ARG` if it is not a valid request envelope, `ERR_NOTFOUND` if no module serves it.
+#define XIP_ADDR_ENVELOPE 1073741808
+
+// Request expecting an answer (`EV_REPLY` back to `src_component` with `correlation_id`).
+#define XIP_EV_REQUEST (1 << 0)
+
+// Fire-and-forget notification.
+#define XIP_EV_ONEWAY (1 << 1)
+
+// Reply to an earlier `EV_REQUEST`.
+#define XIP_EV_REPLY (1 << 2)
+
+// Topic publish (router fans out to all matching subscribers).
+#define XIP_EV_PUBLISH (1 << 3)
+
+// Cancel an in-flight context/request.
+#define XIP_EV_CANCEL (1 << 4)
 
 // Prepared, one-shot panic file. arm checks erased bytes during normal operation.
 typedef struct {
@@ -1569,6 +1602,25 @@ typedef struct {
   int (*state_get)(void *user, uint32_t key, uint8_t **out, size_t *size);
 } xip_host;
 
+// Fixed 64-byte portable event descriptor shared across CPU, MCU, WASM, and GPU runtimes.
+// Payloads live in packet slot `pkt_id` at `[data_off .. data_off + data_len]`.
+typedef struct {
+  uint64_t correlation_id;
+  uint32_t src_component;
+  uint32_t dst_component;
+  uint32_t method;
+  uint32_t flags;
+  uint32_t context_id;
+  uint32_t generation;
+  uint32_t pkt_id;
+  uint16_t data_off;
+  uint16_t data_len;
+  uint16_t hop_count;
+  int16_t status;
+  uint32_t timestamp_us;
+  uint32_t aux[4];
+} xip_event;
+
 // what a handler is called with
 typedef struct {
   // `sizeof(xip_call)`.
@@ -1605,6 +1657,11 @@ typedef struct {
   uint8_t src_ip[16];
   uint16_t src_port;
   uint32_t src_scope;
+  // Logical context/flow slot identifier for per-context parallel execution (`0` on legacy hosts).
+  // Appended: a host with a shorter `size` does not have it.
+  uint32_t context_id;
+  // Context generation counter (stale events with mismatched generation may be dropped).
+  uint32_t generation;
 } xip_call;
 
 // argument of `spi_open`
@@ -2496,6 +2553,7 @@ _Static_assert(sizeof(xip_module_panic) == 8 + 3 * sizeof(void *), "xip_module_p
 _Static_assert(sizeof(xip_relay_hop) == 64, "xip_relay_hop layout");
 _Static_assert(sizeof(xip_relay_route) == 280, "xip_relay_route layout");
 _Static_assert(sizeof(xip_relay_stats) == 16, "xip_relay_stats layout");
+_Static_assert(sizeof(xip_event) == 64, "xip_event layout");
 _Static_assert(sizeof(xip_spi_config) == 44, "xip_spi_config layout");
 _Static_assert(sizeof(xip_dmod_header) == 64, "xip_dmod_header layout");
 _Static_assert(sizeof(xip_wifi_intent) == 216, "xip_wifi_intent layout");
@@ -2524,7 +2582,7 @@ _Static_assert(sizeof(xip_sys) == 20, "xip_sys layout");
 _Static_assert(sizeof(xip_stream) == 36, "xip_stream layout");
 _Static_assert(sizeof(xip_quic) == 44, "xip_quic layout");
 _Static_assert(sizeof(xip_stream_packet) == 12, "xip_stream_packet layout");
-_Static_assert(sizeof(xip_call) == 88, "xip_call layout");
+_Static_assert(sizeof(xip_call) == 96, "xip_call layout");
 _Static_assert(sizeof(xip_identity) == 16, "xip_identity layout");
 _Static_assert(sizeof(xip_crypto) == 48, "xip_crypto layout");
 _Static_assert(sizeof(xip_native) == 132, "xip_native layout");

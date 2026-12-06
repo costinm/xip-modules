@@ -608,7 +608,10 @@ unsafe extern "C" fn h_state_resize(user: *mut c_void, key: u32, class: u32, siz
     }
     *out = std::ptr::null_mut();
     // a wasm module keeps no retained object: its memory is its slot's, which the next module of the slot gets zeroed
+    #[cfg(feature = "wasm")]
     let can_retain = !matches!(me.handler, Handler::Wasm { .. });
+    #[cfg(not(feature = "wasm"))]
+    let can_retain = true;
     let mut st = me.st.borrow_mut();
     let mut ret = sh.retained.borrow_mut();
     match crate::state::resize(&mut st, &mut ret, &me.name, me.version, can_retain, key, class, size) {

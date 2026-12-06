@@ -11,7 +11,7 @@ publish = false
 [dependencies]
 esp-mod-nan = { optional = true, path = "../mod_nan", default-features = false, features = ["api-only"] }
 xip-abi = { path = "../../crates/xip-abi" }
-dmesh-discovery = { optional = true, git = "https://github.com/costinm/dmesh", rev = "0b3e629444b072d65799baab73a8868c476498b0", default-features = false }
+dmesh-discovery = { optional = true, git = "https://github.com/costinm/dmesh", default-features = false }
 mesh-api = { optional = true, git = "https://github.com/costinm/ssh-mesh", default-features = false }
 
 [dev-dependencies]
@@ -44,9 +44,3 @@ lto = true
 opt-level = "s"
 panic = "abort"
 strip = "none"
-
-[patch."https://github.com/costinm/dmesh"]
-dmesh-discovery = { path = "../../../dmesh/crates/dmesh-discovery" }
-
-[patch."https://github.com/costinm/ssh-mesh"]
-mesh-api = { path = "../../../rust/ssh-mesh/crates/mesh-api" }

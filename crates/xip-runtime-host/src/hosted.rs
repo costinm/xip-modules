@@ -34,6 +34,7 @@ thread_local! {
 /// The size of a function pointer in the table of a module: 4 for a wasm module (an index in its function table).
 fn word_bytes(inst: &Inst) -> usize {
     match inst.handler {
+        #[cfg(feature = "wasm")]
         crate::runtime::Handler::Wasm { .. } => 4,
         _ => std::mem::size_of::<usize>(),
     }
@@ -47,6 +48,7 @@ fn word(bytes: *const u8, at: usize, size: usize) -> usize {
 /// A call of a function of a table a wasm module hosts: a wasm module cannot read the caller's memory, so the arguments the schema
 /// the module gave with its table (`xip_abi::schema`) describes as structs, strings or bytes are copied into its memory for the call (and back
 /// for outputs). A component without a schema is refused.
+#[cfg(feature = "wasm")]
 fn run_wasm(inst: &Inst, space: &xip_wasm::WasmSpace, slot: usize, schema: u32, entry: usize, index: u32, ctx: u32, a: [usize; 5]) -> i32 {
     use xip_abi::schema::Arg;
     use xip_wasm::TableArg;
@@ -103,9 +105,11 @@ fn run(slot: usize, a: [usize; 5]) -> i32 {
         return ERR_UNSUPPORTED;
     }
     let f = word(table as *const u8, off, sw);
+    #[cfg(feature = "wasm")]
     if let crate::runtime::Handler::Wasm { space, slot } = &inst.handler {
         return run_wasm(&inst, space, *slot, schema, entry, f as u32, ctx as u32, a);
     }
+    let _ = schema;
     if f == 0 {
         return ERR_UNSUPPORTED;
     }
@@ -152,6 +156,8 @@ pub(crate) fn publish(sh: &Shared, me: &Rc<Inst>) {
             src_ip: [0; 16],
             src_port: 0,
             src_scope: 0,
+            context_id: 0,
+            generation: 0,
         };
         me.st.borrow_mut().calls += 1;
         me.run(&call);
@@ -163,9 +169,11 @@ pub(crate) fn publish(sh: &Shared, me: &Rc<Inst>) {
             // the table and its context, and for a wasm module the address of its schema
             Some(a) if a.len() == 2 * word_bytes(me) || a.len() == 3 * word_bytes(me) => {
                 let w = word_bytes(me);
+                #[allow(unused_mut)]
                 let mut table = word(a.as_ptr(), 0, w);
                 let ctx = word(a.as_ptr(), w, w);
                 let schema = if a.len() == 3 * w { word(a.as_ptr(), 2 * w, w) as u32 } else { 0 };
+                #[cfg(feature = "wasm")]
                 if let crate::runtime::Handler::Wasm { space, .. } = &me.handler {
                     // the table is an address in the module's memory: keep a native pointer to it (the context stays an address)
                     table = space.native(table as u32) as usize;

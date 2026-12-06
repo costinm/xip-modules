@@ -67,14 +67,6 @@ pub struct DeviceSession {
     fatal_diagnostic: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct DatagramRunStats {
-    pub elapsed_us: u64,
-    pub tx_packets: u64,
-    pub rx_packets: u64,
-    pub retransmits: u64,
-}
-
 impl DeviceSession {
     pub const DEFAULT_HISTORY_LIMIT: usize = 64;
 

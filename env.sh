@@ -1,5 +1,6 @@
-# Source from the repository root before building firmware. The nix tools are out-links under $ESP_DEV (default $HOME/opt/esp-dev); the
-# ESP-IDF and the toolchains are shared under $HOME/opt/esp-idf (XIP_ESP_ROOT, from flake `.#esp-idf`); build output stays under target/.
+# Source from the repository root before building firmware. This file only sets build paths and environment variables;
+# local sibling overrides are explicit via `scripts/dev-mode.sh on|off`. The nix tools are out-links under $ESP_DEV
+# (default $HOME/opt/esp-dev); ESP-IDF and toolchains live under $HOME/opt/esp-idf (XIP_ESP_ROOT); build outputs stay under target/.
 
 if [ -n "${BASH_SOURCE:-}" ]; then
     _em_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -45,7 +46,7 @@ export CARGO_HOME="${CARGO_HOME:-$([ -d "${SSH_MESH_DEV}/cargo" ] && echo "${SSH
 export RUSTUP_HOME="${RUSTUP_HOME:-$([ -d "$RUST_SDK_ROOT/rustup" ] && echo "$RUST_SDK_ROOT/rustup" || echo "$XIP_ESP_ROOT/rustup")}"
 export ESP_DEV="${ESP_DEV:-$DEV_ROOT/esp-dev}"
 _em_path=""
-for _em_d in "$SSH_MESH_DEV/bin" "$RUST_SDK_ROOT/cargo/bin" "$CARGO_HOME/bin" "$RUSTUP_HOME/toolchains/stable-x86_64-unknown-linux-gnu/bin" "$ESP_DEV/bin" "$ESP_DEV-dmesh/bin" "$XIP_ESP_ROOT/rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin" "$WASM_DEV/bin" "$GPU_DEV/bin" "$CLSPV_ROOT/bin" "/nix/var/nix/profiles/default/bin" "$_em_target"/nix/*/bin; do
+for _em_d in "$SSH_MESH_DEV/bin" "$SSH_MESH_DEV/nix/musl-armv7-toolchain/bin" "$SSH_MESH_DEV/nix/musl-aarch64-toolchain/bin" "$RUST_SDK_ROOT/cargo/bin" "$CARGO_HOME/bin" "$RUSTUP_HOME/toolchains/stable-x86_64-unknown-linux-gnu/bin" "$ESP_DEV/bin" "$ESP_DEV-dmesh/bin" "$XIP_ESP_ROOT/rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin" "$WASM_DEV/bin" "$GPU_DEV/bin" "$CLSPV_ROOT/bin" "/nix/var/nix/profiles/default/bin" "$_em_target"/nix/*/bin; do
     [ -d "$_em_d" ] && _em_path="$_em_path:$_em_d"
 done
 if [ -z "$_em_path" ]; then
@@ -59,24 +60,11 @@ _em_cli_bin=""
 export PATH="${XIP_DEV_BIN:+$XIP_DEV_BIN:}${_em_cli_bin}${_em_path#:}${_em_path:+:}/usr/bin:/bin:$PATH"
 unset _em_cli_bin
 unset _em_path _em_d
-# Service catalogs (api.cbor / tools.json per service) for `mesh` and `dmesh-cli`: scripts/gen.sh publishes them under target/schemas/<service>/<VERSION>
-# (build artifact, not checked in), and the dmesh build installs them (flake.nix, dmesh-cli package) under `etc/schemas` of the package.
-if [ -z "${MESH_SCHEMA_DIR:-}" ] || [ "$MESH_SCHEMA_DIR" = "$_em_target/nix/dmesh/etc/schemas" ] || [ "$MESH_SCHEMA_DIR" = "$ESP_DEV-dmesh/etc/schemas" ]; then
-    if [ -d "${SSH_MESH_DEV}/etc/schemas" ] && [ -f "${SSH_MESH_DEV}/etc/schemas/xip-flash/api.cbor" ]; then
-        export MESH_SCHEMA_DIR="${SSH_MESH_DEV}/etc/schemas"
-    elif [ -d "${HOME:-}/opt/rust/etc/schemas" ] && [ -f "${HOME:-}/opt/rust/etc/schemas/xip-flash/api.cbor" ]; then
-        export MESH_SCHEMA_DIR="${HOME}/opt/rust/etc/schemas"
-    elif [ -d "$_em_target/schemas" ]; then
-        export MESH_SCHEMA_DIR="$_em_target/schemas"
-    elif [ -d "$_em_target/local/dmesh-cli/etc/schemas" ] && [ -f "$_em_target/local/dmesh-cli/etc/schemas/xip-flash/api.cbor" ]; then
-        export MESH_SCHEMA_DIR="$_em_target/local/dmesh-cli/etc/schemas"
-    elif [ -d "$ESP_DEV-dmesh/etc/schemas" ] && [ -f "$ESP_DEV-dmesh/etc/schemas/xip-flash/api.cbor" ]; then
-        export MESH_SCHEMA_DIR="$ESP_DEV-dmesh/etc/schemas"
-    elif [ -d "$_em_target/nix/dmesh/etc/schemas" ] && [ -f "$_em_target/nix/dmesh/etc/schemas/xip-flash/api.cbor" ]; then
-        export MESH_SCHEMA_DIR="$_em_target/nix/dmesh/etc/schemas"
-    elif [ -d "$XIP_REPO/api/generated/schemas" ]; then
-        export MESH_SCHEMA_DIR="$XIP_REPO/api/generated/schemas"
-    fi
+# Service catalogs (`api.cbor` / `tools.json` per component) use the unified cache layout:
+# `$HOME/var/schemas` and `/var/schemas` by default, or `MESH_SCHEMA_DIR` when overridden.
+# In a repo shell without an imported `xip-flash` schema in `$HOME/var/schemas`, fall back to `target/schemas`.
+if [ -z "${MESH_SCHEMA_DIR:-}" ] && [ ! -d "${HOME:-}/var/schemas/xip-flash" ] && [ -d "$_em_target/schemas" ]; then
+    export MESH_SCHEMA_DIR="$_em_target/schemas"
 fi
 
 # ESP-IDF: installed by scripts/esp-deps.sh. Skipped when a container or an
@@ -101,9 +89,6 @@ if [ -n "${IDF_PYTHON_ENV_PATH:-}" ] && [ -x "$IDF_PYTHON_ENV_PATH/bin/python" ]
     export PATH="$IDF_PYTHON_ENV_PATH/bin:$PATH"
 fi
 
-unset _em_venv _em_dir _em_target
-export XIP_ENV_LOADED=1
-
 # Rust modules (tools/mkmod.py --cargo) need the esp toolchain (nightly + rust-src, Xtensa target): the one that
 # comes with the shared ESP-IDF install, if it has it.
 if [ -d "$RUSTUP_HOME/toolchains/esp/bin" ]; then
@@ -111,3 +96,24 @@ if [ -d "$RUSTUP_HOME/toolchains/esp/bin" ]; then
 elif [ -d "$XIP_ESP_ROOT/rustup/toolchains/esp/bin" ]; then
     export XIP_RUST_ESP_BIN="$XIP_ESP_ROOT/rustup/toolchains/esp/bin"
 fi
+
+# Discover sibling dmesh / ssh-mesh checkouts if not already configured by setup-env.sh.
+if [ -z "${SSH_MESH_DIR:-}" ]; then
+    for _em_cand in "$XIP_REPO/../rust/ssh-mesh" "$XIP_REPO/../ssh-mesh"; do
+        if [ -f "$_em_cand/crates/mesh-api/Cargo.toml" ]; then
+            export SSH_MESH_DIR="$(cd "$_em_cand" && pwd -P)"
+            break
+        fi
+    done
+fi
+if [ -z "${DMESH_DIR:-}" ]; then
+    for _em_cand in "$XIP_REPO/../dmesh"; do
+        if [ -f "$_em_cand/crates/dmesh-discovery/Cargo.toml" ]; then
+            export DMESH_DIR="$(cd "$_em_cand" && pwd -P)"
+            break
+        fi
+    done
+fi
+
+unset _em_venv _em_dir _em_target _em_cand
+export XIP_ENV_LOADED=1

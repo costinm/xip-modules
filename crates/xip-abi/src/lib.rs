@@ -60,10 +60,13 @@
 #[cfg(test)]
 extern crate std;
 
-pub mod cbor;
-pub mod fields;
+pub use mesh_api::abi::*;
+pub use mesh_api::{cbor, fields};
 pub mod heap;
+#[cfg(feature = "alloc")]
 pub mod task;
+/// cbindgen:ignore
+pub mod bus;
 mod host;
 pub use host::*;
 mod vt;
@@ -174,14 +177,53 @@ mod wasm {
     }
 }
 
-/// Table access for a module. Copy it freely: it is a pointer.
+/// Table/bus access for a module. Copy it freely: it is a lightweight handle.
+#[cfg(not(feature = "gpu"))]
 #[derive(Clone, Copy)]
 pub struct Hw {
     host: *const Host,
+    context_id: u32,
+    generation: u32,
+}
+
+/// GPU backend handle: points directly at the lock-free [`bus::BusHeader`] with zero function pointers.
+#[cfg(feature = "gpu")]
+#[derive(Clone, Copy)]
+pub struct Hw {
+    bus: *mut bus::BusHeader,
+    mod_id: u32,
+    context_id: u32,
+    generation: u32,
+    src_component: u32,
+}
+
+/// GPU backend: portable packet/event calls inline directly onto `BusHeader`; host-only peripherals return `ERR_UNSUPPORTED`.
+#[cfg(feature = "gpu")]
+macro_rules! gpu_imp {
+    ($self:ident, pkt_info ( $h:expr, $m:expr )) => { unsafe { bus::pkt_info($h, $m) } };
+    ($self:ident, pkt_alloc ( $out:expr )) => { unsafe { bus::pkt_alloc($self.bus, $self.mod_id, $out) } };
+    ($self:ident, pkt_buf ( $pkt:expr, $ptr:expr, $max:expr )) => { unsafe { bus::pkt_buf($self.bus, $self.mod_id, $pkt, $ptr, $max) } };
+    ($self:ident, pkt_span ( $pkt:expr, $base:expr, $cap:expr )) => { unsafe { bus::pkt_span($self.bus, $self.mod_id, $pkt, $base, $cap) } };
+    ($self:ident, pkt_keep ( $pkt:expr )) => { unsafe { bus::pkt_keep($self.bus, $self.mod_id, $pkt) } };
+    ($self:ident, pkt_free ( $pkt:expr )) => { unsafe { bus::pkt_free($self.bus, $self.mod_id, $pkt) } };
+    ($self:ident, send ( $pkt:expr, $len:expr, $dst:expr, $comp:expr, $meth:expr, $id:expr )) => {
+        unsafe { bus::send($self.bus, $self.mod_id, $self.src_component, $self.context_id, $self.generation, $pkt, $len, $dst, $comp, $meth, $id) }
+    };
+    ($self:ident, $other:ident ( $($a:expr),* )) => {{ let _ = &$self; $( let _ = &$a; )* ERR_UNSUPPORTED }};
+}
+
+#[cfg(feature = "gpu")]
+macro_rules! call {
+    ($self:ident, $slot:ident, $field:ident ( $($arg:expr),* )) => {{ gpu_imp!($self, $field ( $($arg),* )) }};
+}
+
+#[cfg(feature = "gpu")]
+macro_rules! hwcall {
+    ($self:ident, $field:ident ( $($arg:expr),* )) => {{ let _ = &$self; $( let _ = &$arg; )* ERR_UNSUPPORTED }};
 }
 
 /// wasm32: a host call is a named import when there is one (`wasm`), `ERR_UNSUPPORTED` otherwise (the arguments are still checked).
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", not(feature = "gpu")))]
 macro_rules! wasm_imp {
     (pkt_info ( $($a:expr),* )) => { unsafe { wasm::pkt_info($($a),*) } };
     (pkt_pool_info ( $($a:expr),* )) => { unsafe { wasm::pkt_pool_info($($a),*) } };
@@ -222,12 +264,12 @@ macro_rules! wasm_imp {
     ($other:ident ( $($a:expr),* )) => {{ $( let _ = &$a; )* wasm::unsupported(stringify!($other)) }};
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", not(feature = "gpu")))]
 macro_rules! call {
     ($self:ident, $slot:ident, $field:ident ( $($arg:expr),* )) => {{ let _ = &$self; wasm_imp!($field ( $($arg),* )) }};
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), not(feature = "gpu")))]
 macro_rules! call {
     ($self:ident, $slot:ident, $field:ident ( $($arg:expr),* )) => {{
         let h = $self.table();
@@ -238,13 +280,13 @@ macro_rules! call {
 }
 
 /// A call through the `hw` component (`ERR_UNSUPPORTED` when the host has none or leaves the member empty).
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", not(feature = "gpu")))]
 macro_rules! hwcall {
     ($self:ident, $field:ident ( $($arg:expr),* )) => {{ let _ = &$self; wasm_hw!($field ( $($arg),* )) }};
 }
 
 /// wasm32: the `hw` component is a set of named imports (`gpio_config`, ...) instead of a table found with `get_component`.
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", not(feature = "gpu")))]
 macro_rules! wasm_hw {
     (spi_open ( $($a:expr),* )) => { unsafe { wasm::spi_open($($a),*) } };
     (spi_transfer ( $($a:expr),* )) => { unsafe { wasm::spi_transfer($($a),*) } };
@@ -261,7 +303,7 @@ macro_rules! wasm_hw {
     ($other:ident ( $($a:expr),* )) => {{ $( let _ = &$a; )* wasm::unsupported(stringify!($other)) }};
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), not(feature = "gpu")))]
 macro_rules! hwcall {
     ($self:ident, $field:ident ( $($arg:expr),* )) => {{
         match $self.hardware() {
@@ -275,34 +317,84 @@ impl Hw {
     /// # Safety
     /// `host` must be the pointer the handler received, and stay valid during the call.
     pub unsafe fn new(host: *const Host) -> Option<Hw> {
-        // wasm32: the host is reached through named imports (`wasm`), not a table; the pointer only has to be non-null
-        if cfg!(target_arch = "wasm32") {
-            return if host.is_null() { None } else { Some(Hw { host }) };
+        #[cfg(feature = "gpu")]
+        {
+            let _ = host;
+            None
         }
-        if host.is_null() || (*host).abi_version != ABI_VERSION || ((*host).size as usize) < slot::LOG + 4 {
-            return None;
+        #[cfg(not(feature = "gpu"))]
+        {
+            // wasm32: the host is reached through named imports (`wasm`), not a table; the pointer only has to be non-null
+            if cfg!(target_arch = "wasm32") {
+                return if host.is_null() { None } else { Some(Hw { host, context_id: 0, generation: 0 }) };
+            }
+            if host.is_null() || (*host).abi_version != ABI_VERSION || ((*host).size as usize) < slot::LOG + 4 {
+                return None;
+            }
+            Some(Hw { host, context_id: 0, generation: 0 })
         }
-        Some(Hw { host })
+    }
+
+    /// Construct a bus-backed handle directly from a [`bus::BusHeader`] and incoming event metadata.
+    ///
+    /// # Safety
+    /// `bus` must be a valid pointer to the runtime's [`bus::BusHeader`] for the duration of the dispatch.
+    #[cfg(feature = "gpu")]
+    #[inline(always)]
+    pub unsafe fn from_bus(
+        bus: *mut bus::BusHeader,
+        mod_id: u32,
+        src_component: u32,
+        context_id: u32,
+        generation: u32,
+    ) -> Hw {
+        Hw { bus, mod_id, context_id, generation, src_component }
+    }
+
+    /// Logical context/flow slot for this invocation (`0` on single-context hosts).
+    #[inline(always)]
+    pub fn context_id(&self) -> u32 {
+        self.context_id
+    }
+
+    /// Generation counter for this context slot (`0` on legacy hosts).
+    #[inline(always)]
+    pub fn generation(&self) -> u32 {
+        self.generation
+    }
+
+    /// Attach `(context_id, generation)` extracted from [`Call`] or [`Event`].
+    #[inline(always)]
+    pub fn with_context(mut self, context_id: u32, generation: u32) -> Self {
+        self.context_id = context_id;
+        self.generation = generation;
+        self
     }
 
     /// The raw table pointer, for a module that keeps it (the context of a hosted component).
     pub fn as_ptr(&self) -> *const Host {
-        self.host
+        #[cfg(feature = "gpu")]
+        { core::ptr::null() }
+        #[cfg(not(feature = "gpu"))]
+        { self.host }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), not(feature = "gpu")))]
     fn table(&self) -> &Host {
         unsafe { &*self.host }
     }
 
     /// wasm32 modules have no table: this empty one (`size` 0) makes every call that has no import yet `ERR_UNSUPPORTED`.
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", not(feature = "gpu")))]
     fn table(&self) -> &Host {
         &wasm::EMPTY.0
     }
 
     pub fn abi_version(&self) -> u32 {
-        self.table().abi_version
+        #[cfg(feature = "gpu")]
+        { ABI_VERSION }
+        #[cfg(not(feature = "gpu"))]
+        { self.table().abi_version }
     }
 
 
@@ -318,16 +410,20 @@ impl Hw {
     }
 
     pub fn log(&self, text: &[u8]) -> i32 {
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(feature = "gpu")]
+        { let _ = text; ERR_UNSUPPORTED }
+        #[cfg(all(target_arch = "wasm32", not(feature = "gpu")))]
         return unsafe { wasm::log(text.as_ptr(), text.len()) };
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(not(target_arch = "wasm32"), not(feature = "gpu")))]
         call!(self, LOG, log(text.as_ptr(), text.len()))
     }
 
     pub fn now_ms(&self) -> u64 {
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(feature = "gpu")]
+        return unsafe { bus::now_us(self.bus) / 1000 };
+        #[cfg(all(target_arch = "wasm32", not(feature = "gpu")))]
         return unsafe { wasm::now_ms() };
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(not(target_arch = "wasm32"), not(feature = "gpu")))]
         {
             let h = self.table();
             if (h.size as usize) < slot::NOW_MS + 4 { return 0; }
@@ -337,9 +433,11 @@ impl Hw {
 
     /// Monotonic clock for radio synchronization; None on older runtimes.
     pub fn now_us(&self) -> Option<u64> {
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(feature = "gpu")]
+        return Some(unsafe { bus::now_us(self.bus) });
+        #[cfg(all(target_arch = "wasm32", not(feature = "gpu")))]
         return Some(unsafe { wasm::now_us() });
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(not(target_arch = "wasm32"), not(feature = "gpu")))]
         {
             let h = self.table();
             if (h.size as usize) < core::mem::offset_of!(Host, now_us) + core::mem::size_of::<usize>() { return None; }
@@ -379,9 +477,11 @@ impl Hw {
     /// Memory that outlives a call, recorded by the host: free it before the module stops (`ERR_LEAK` otherwise). Null when
     /// the quota is used.
     pub fn mem_alloc(&self, size: usize) -> *mut u8 {
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(feature = "gpu")]
+        { let _ = size; core::ptr::null_mut() }
+        #[cfg(all(target_arch = "wasm32", not(feature = "gpu")))]
         return unsafe { wasm::mem_alloc(size) };
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(not(target_arch = "wasm32"), not(feature = "gpu")))]
         {
             let h = self.table();
             if (h.size as usize) < slot::MEM_ALLOC + 4 { return core::ptr::null_mut(); }
@@ -392,9 +492,11 @@ impl Hw {
     /// A host-owned table identified by its ordinary component header. NULL if
     /// unavailable. This does not add a context argument to native functions.
     pub fn get_component(&self, name: &core::ffi::CStr) -> *const core::ffi::c_void {
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(feature = "gpu")]
+        { let _ = name; core::ptr::null() }
+        #[cfg(all(target_arch = "wasm32", not(feature = "gpu")))]
         return vt::shim::table(name);
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(not(target_arch = "wasm32"), not(feature = "gpu")))]
         {
             let h = self.table();
             if (h.size as usize) < core::mem::offset_of!(Host, get_component) + core::mem::size_of::<usize>() {
@@ -408,9 +510,11 @@ impl Hw {
     }
 
     pub fn mem_free(&self, ptr: *mut u8) -> i32 {
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(feature = "gpu")]
+        { let _ = ptr; ERR_UNSUPPORTED }
+        #[cfg(all(target_arch = "wasm32", not(feature = "gpu")))]
         return unsafe { wasm::mem_free(ptr) };
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(not(target_arch = "wasm32"), not(feature = "gpu")))]
         call!(self, MEM_FREE, mem_free(ptr.cast()))
     }
 
@@ -633,7 +737,10 @@ impl Hw {
     }
     /// The `ctx` that the functions of the component tables take first (the `user` of the host table).
     pub fn ctx(&self) -> *mut core::ffi::c_void {
-        self.table().user
+        #[cfg(feature = "gpu")]
+        { core::ptr::null_mut() }
+        #[cfg(not(feature = "gpu"))]
+        { self.table().user }
     }
     /// The `wifi-tuning` component (advanced driver settings), or None when this host has none.
     pub fn wifi_tuner(&self) -> Option<&'static WifiTuner> {
@@ -668,6 +775,115 @@ impl Hw {
     /// `(component, method)` with `id`. The handle is consumed whether it works or not.
     pub fn send(&self, pkt: u32, len: usize, dst: u32, component: i32, method: i32, id: u64) -> i32 {
         call!(self, SEND, send(pkt, len, dst, component, method, id))
+    }
+
+    /// Extended portable send carrying explicit payload offset, `context_id`, and `EV_*` delivery flags.
+    /// Consumes `pkt` on all outcomes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_ex(
+        &self,
+        pkt: u32,
+        off: u16,
+        len: usize,
+        dst: u32,
+        component: i32,
+        method: i32,
+        id: u64,
+        context_id: u32,
+        flags: u32,
+    ) -> i32 {
+        #[cfg(feature = "gpu")]
+        {
+            unsafe {
+                bus::send_ex(
+                    self.bus,
+                    self.mod_id,
+                    self.src_component,
+                    self.generation,
+                    pkt,
+                    off,
+                    len,
+                    dst,
+                    component,
+                    method,
+                    id,
+                    context_id,
+                    flags,
+                )
+            }
+        }
+        #[cfg(not(feature = "gpu"))]
+        {
+            let _ = (context_id, flags);
+            if pkt != 0 && off != PKT_HEADROOM as u16 && len > 0 {
+                if let Ok((base, cap)) = self.pkt_span(pkt) {
+                    let src_off = off as usize;
+                    let dst_off = PKT_HEADROOM as usize;
+                    if src_off + len <= cap && dst_off + len <= cap {
+                        unsafe { core::ptr::copy(base.add(src_off), base.add(dst_off), len) };
+                    }
+                }
+            }
+            self.send(pkt, len, dst, component, method, id)
+        }
+    }
+
+    /// Zero-copy reply transferring ownership of `pkt` back to `call.from` with matching `(component, method, id)`.
+    pub fn reply_pkt(&self, call: &CallView, pkt: u32, len: usize) -> i32 {
+        if !call.wants_response() {
+            if pkt != 0 {
+                let _ = self.pkt_free(pkt);
+            }
+            return ERR_ARG;
+        }
+        self.send_ex(
+            pkt,
+            PKT_HEADROOM as u16,
+            len,
+            call.from,
+            call.component,
+            call.method,
+            call.id,
+            self.context_id,
+            EV_REPLY,
+        )
+    }
+
+    /// Publish an owned packet to a topic component (fans out to all subscribers on event-bus runtimes).
+    pub fn publish(&self, topic: u32, method: i32, pkt: u32, len: usize) -> i32 {
+        self.send_ex(
+            pkt,
+            PKT_HEADROOM as u16,
+            len,
+            topic,
+            topic as i32,
+            method,
+            0,
+            self.context_id,
+            EV_PUBLISH,
+        )
+    }
+
+    /// Emit a raw portable [`Event`] descriptor (consuming `ev.pkt_id` if non-zero).
+    pub fn send_event(&self, ev: Event) -> i32 {
+        #[cfg(feature = "gpu")]
+        {
+            unsafe { bus::send_event(self.bus, self.mod_id, ev) }
+        }
+        #[cfg(not(feature = "gpu"))]
+        {
+            self.send_ex(
+                ev.pkt_id,
+                ev.data_off,
+                ev.data_len as usize,
+                ev.dst_component,
+                ev.dst_component as i32,
+                ev.method as i32,
+                ev.correlation_id,
+                ev.context_id,
+                ev.flags,
+            )
+        }
     }
 
     /// Call me later: at `delay_ms` the host calls the handler with `(component, method)` and `value` = lateness in
@@ -795,12 +1011,30 @@ impl<'a> CallView<'a> {
         }
         let c = &*call;
         let has_packet = (c.size as usize) >= core::mem::offset_of!(Call, request_id);
-        let has_request = (c.size as usize) >= core::mem::size_of::<Call>();
+        let has_request = (c.size as usize) >= core::mem::offset_of!(Call, src_ip);
+        let has_src = (c.size as usize) >= core::mem::offset_of!(Call, src_scope) + 4;
         let data = if c.len == 0 || c.data.is_null() { &[][..] } else { core::slice::from_raw_parts(c.data, c.len) };
         let (pkt, from, id) = if has_packet { (c.pkt, c.from, c.id) } else { (0, 0, 0) };
-        let src = ((c.size as usize) >= core::mem::size_of::<Call>() && c.src_port != 0)
+        let src = (has_src && c.src_port != 0)
             .then_some((c.src_ip, c.src_port, c.src_scope));
         Some(CallView { component: c.component, method: c.method, value: c.value, flags: c.flags, data, time_us: if (c.size as usize) >= core::mem::offset_of!(Call, time_us)+4 {c.time_us} else {0}, pkt, from, id, request_id: (has_request && c.request_has_id != 0).then_some(c.request_id), src })
+    }
+
+    /// Extract `(context_id, generation)` from a raw [`Call`] if its `size` covers them (`(0, 0)` on older hosts).
+    ///
+    /// # Safety
+    /// `call` must be null or a valid [`Call`] pointer.
+    #[inline(always)]
+    pub unsafe fn call_context(call: *const Call) -> (u32, u32) {
+        if call.is_null() {
+            return (0, 0);
+        }
+        let c = &*call;
+        if (c.size as usize) >= core::mem::offset_of!(Call, generation) + 4 {
+            (c.context_id, c.generation)
+        } else {
+            (0, 0)
+        }
     }
 
     /// The call is a request that expects an answer ([`Hw::reply`]).
@@ -904,6 +1138,186 @@ pub fn dynamic_state<T>(hw: &Hw, state: *mut u8) -> Result<*mut T, i32> {
 /// module type (a component's state, see the component crate). The field must be `pub` and reachable from the expansion.
 #[macro_export]
 macro_rules! export_module {
+    ($ty:ty, stateless, components = [$(($id:literal, $ver:literal, $f:path)),* $(,)?]) => {
+        const _: () = assert!($crate::component_table_ok(&[$(($id, $ver)),*]), "component table: at most 8 distinct positive IDs");
+        #[cfg(not(feature = "gpu"))]
+        #[used]
+        #[link_section = ".xip_comp"]
+        static XIP_COMPONENTS: [(i32, u32); [$($id),*].len()] = [$(($id, $ver)),*];
+        #[cfg(not(feature = "gpu"))]
+        #[no_mangle]
+        pub unsafe extern "C" fn xip_handle(host: *const $crate::Host, _state: *mut u8, call: *const $crate::Call) -> i32 {
+            let Some(hw) = $crate::Hw::new(host) else { return $crate::ERR_ARG };
+            let (ctx_id, gen) = $crate::CallView::call_context(call);
+            let hw = hw.with_context(ctx_id, gen);
+            let Some(view) = $crate::CallView::new(call) else { return $crate::ERR_ARG };
+            let packet = (view.pkt != 0).then(|| $crate::Packet::from_raw(hw, view.pkt));
+            let mut module = <$ty as Default>::default();
+            let saved = $crate::heap::enter(host);
+            let rc = if view.component == $crate::HOST_COMPONENT as i32 {
+                <$ty as $crate::Module>::handle_owned(&mut module, &hw, &view, packet)
+            } else {
+                match view.component {
+                    $($id => $f(&mut module, &hw, &view, packet),)*
+                    _ => <$ty as $crate::Module>::handle_owned(&mut module, &hw, &view, packet),
+                }
+            };
+            $crate::heap::leave(saved);
+            rc
+        }
+        #[cfg(feature = "gpu")]
+        #[no_mangle]
+        pub unsafe extern "C" fn gpu_mod_step(
+            bus: *mut $crate::bus::BusHeader,
+            _ctx: *mut u8,
+            mod_id: u32,
+            lane: u32,
+        ) {
+            let inb = $crate::bus::inbox_ptr(bus, mod_id);
+            let cnt = (*inb).count.load(core::sync::atomic::Ordering::Acquire);
+            if lane >= cnt {
+                return;
+            }
+            let ev = $crate::bus::ring_events_mut(inb).add(lane as usize).read();
+            let hw = $crate::Hw::from_bus(bus, mod_id, ev.dst_component, ev.context_id, ev.generation);
+            let view = $crate::bus::call_view_from_event(bus, mod_id, &ev);
+            let packet = (view.pkt != 0).then(|| $crate::Packet::from_raw(hw, view.pkt));
+            let mut module = <$ty as Default>::default();
+            let _ = match view.component {
+                $($id => $f(&mut module, &hw, &view, packet),)*
+                _ => <$ty as $crate::Module>::handle_owned(&mut module, &hw, &view, packet),
+            };
+        }
+    };
+    ($ty:ty, stateless) => {
+        #[cfg(not(feature = "gpu"))]
+        #[no_mangle]
+        pub unsafe extern "C" fn xip_handle(host: *const $crate::Host, _state: *mut u8, call: *const $crate::Call) -> i32 {
+            let Some(hw) = $crate::Hw::new(host) else { return $crate::ERR_ARG };
+            let (ctx_id, gen) = $crate::CallView::call_context(call);
+            let hw = hw.with_context(ctx_id, gen);
+            let Some(view) = $crate::CallView::new(call) else { return $crate::ERR_ARG };
+            let packet = (view.pkt != 0).then(|| $crate::Packet::from_raw(hw, view.pkt));
+            let mut module = <$ty as Default>::default();
+            let saved = $crate::heap::enter(host);
+            let rc = <$ty as $crate::Module>::handle_owned(&mut module, &hw, &view, packet);
+            $crate::heap::leave(saved);
+            rc
+        }
+        #[cfg(feature = "gpu")]
+        #[no_mangle]
+        pub unsafe extern "C" fn gpu_mod_step(
+            bus: *mut $crate::bus::BusHeader,
+            _ctx: *mut u8,
+            mod_id: u32,
+            lane: u32,
+        ) {
+            let inb = $crate::bus::inbox_ptr(bus, mod_id);
+            let cnt = (*inb).count.load(core::sync::atomic::Ordering::Acquire);
+            if lane >= cnt {
+                return;
+            }
+            let ev = $crate::bus::ring_events_mut(inb).add(lane as usize).read();
+            let hw = $crate::Hw::from_bus(bus, mod_id, ev.dst_component, ev.context_id, ev.generation);
+            let view = $crate::bus::call_view_from_event(bus, mod_id, &ev);
+            let packet = (view.pkt != 0).then(|| $crate::Packet::from_raw(hw, view.pkt));
+            let mut module = <$ty as Default>::default();
+            let _ = <$ty as $crate::Module>::handle_owned(&mut module, &hw, &view, packet);
+        }
+    };
+    ($ty:ty, context = $stride:expr, components = [$(($id:literal, $ver:literal, $f:path)),* $(,)?]) => {
+        const _: () = assert!(core::mem::size_of::<$ty>() <= $stride && core::mem::align_of::<$ty>() <= 64);
+        const _: () = assert!($crate::component_table_ok(&[$(($id, $ver)),*]), "component table: at most 8 distinct positive IDs");
+        #[cfg(not(feature = "gpu"))]
+        #[used]
+        #[link_section = ".xip_comp"]
+        static XIP_COMPONENTS: [(i32, u32); [$($id),*].len()] = [$(($id, $ver)),*];
+        #[cfg(not(feature = "gpu"))]
+        #[no_mangle]
+        pub unsafe extern "C" fn xip_handle(host: *const $crate::Host, state: *mut u8, call: *const $crate::Call) -> i32 {
+            let Some(hw) = $crate::Hw::new(host) else { return $crate::ERR_ARG };
+            let (ctx_id, gen) = $crate::CallView::call_context(call);
+            let hw = hw.with_context(ctx_id, gen);
+            let Some(view) = $crate::CallView::new(call) else { return $crate::ERR_ARG };
+            if state.is_null() { return $crate::ERR_ARG; }
+            let module = &mut *(state.add((ctx_id as usize) * ($stride as usize)) as *mut $ty);
+            let packet = (view.pkt != 0).then(|| $crate::Packet::from_raw(hw, view.pkt));
+            let saved = $crate::heap::enter(host);
+            let rc = if view.component == $crate::HOST_COMPONENT as i32 {
+                <$ty as $crate::Module>::handle_owned(module, &hw, &view, packet)
+            } else {
+                match view.component {
+                    $($id => $f(module, &hw, &view, packet),)*
+                    _ => <$ty as $crate::Module>::handle_owned(module, &hw, &view, packet),
+                }
+            };
+            $crate::heap::leave(saved);
+            rc
+        }
+        #[cfg(feature = "gpu")]
+        #[no_mangle]
+        pub unsafe extern "C" fn gpu_mod_step(
+            bus: *mut $crate::bus::BusHeader,
+            ctx_base: *mut u8,
+            mod_id: u32,
+            lane: u32,
+        ) {
+            let inb = $crate::bus::inbox_ptr(bus, mod_id);
+            let cnt = (*inb).count.load(core::sync::atomic::Ordering::Acquire);
+            if lane >= cnt {
+                return;
+            }
+            let ev = $crate::bus::ring_events_mut(inb).add(lane as usize).read();
+            let hw = $crate::Hw::from_bus(bus, mod_id, ev.dst_component, ev.context_id, ev.generation);
+            let view = $crate::bus::call_view_from_event(bus, mod_id, &ev);
+            let packet = (view.pkt != 0).then(|| $crate::Packet::from_raw(hw, view.pkt));
+            let slot = (ev.context_id as usize) & ($crate::bus::MAX_CTXS - 1);
+            let module = &mut *(ctx_base.add(slot * ($stride as usize)) as *mut $ty);
+            let _ = match view.component {
+                $($id => $f(module, &hw, &view, packet),)*
+                _ => <$ty as $crate::Module>::handle_owned(module, &hw, &view, packet),
+            };
+        }
+    };
+    ($ty:ty, context = $stride:expr) => {
+        const _: () = assert!(core::mem::size_of::<$ty>() <= $stride && core::mem::align_of::<$ty>() <= 64);
+        #[cfg(not(feature = "gpu"))]
+        #[no_mangle]
+        pub unsafe extern "C" fn xip_handle(host: *const $crate::Host, state: *mut u8, call: *const $crate::Call) -> i32 {
+            let Some(hw) = $crate::Hw::new(host) else { return $crate::ERR_ARG };
+            let (ctx_id, gen) = $crate::CallView::call_context(call);
+            let hw = hw.with_context(ctx_id, gen);
+            let Some(view) = $crate::CallView::new(call) else { return $crate::ERR_ARG };
+            if state.is_null() { return $crate::ERR_ARG; }
+            let module = &mut *(state.add((ctx_id as usize) * ($stride as usize)) as *mut $ty);
+            let packet = (view.pkt != 0).then(|| $crate::Packet::from_raw(hw, view.pkt));
+            let saved = $crate::heap::enter(host);
+            let rc = <$ty as $crate::Module>::handle_owned(module, &hw, &view, packet);
+            $crate::heap::leave(saved);
+            rc
+        }
+        #[cfg(feature = "gpu")]
+        #[no_mangle]
+        pub unsafe extern "C" fn gpu_mod_step(
+            bus: *mut $crate::bus::BusHeader,
+            ctx_base: *mut u8,
+            mod_id: u32,
+            lane: u32,
+        ) {
+            let inb = $crate::bus::inbox_ptr(bus, mod_id);
+            let cnt = (*inb).count.load(core::sync::atomic::Ordering::Acquire);
+            if lane >= cnt {
+                return;
+            }
+            let ev = $crate::bus::ring_events_mut(inb).add(lane as usize).read();
+            let hw = $crate::Hw::from_bus(bus, mod_id, ev.dst_component, ev.context_id, ev.generation);
+            let view = $crate::bus::call_view_from_event(bus, mod_id, &ev);
+            let packet = (view.pkt != 0).then(|| $crate::Packet::from_raw(hw, view.pkt));
+            let slot = (ev.context_id as usize) & ($crate::bus::MAX_CTXS - 1);
+            let module = &mut *(ctx_base.add(slot * ($stride as usize)) as *mut $ty);
+            let _ = <$ty as $crate::Module>::handle_owned(module, &hw, &view, packet);
+        }
+    };
     ($ty:ty, state = dynamic, components = [$(($id:literal, $ver:literal, $field:ident, $f:path)),* $(,)?]) => {
         const _: () = assert!(core::mem::align_of::<$ty>() <= 16);
         #[used]

@@ -135,8 +135,8 @@
             meta.priority = 1;
           };
           # The service catalogs of this repository's components and modules (scripts/gen.sh), published as
-          # <service>/<VERSION>/tools.json. Not checked in: the store build generates them (fixed VERSION for reproducibility)
-          # and the dmesh-cli package installs them under its etc/schemas, the layout `mesh::catalog` searches.
+          # <service>/<VERSION>/*. Not checked in: the store build generates them (fixed VERSION for reproducibility)
+          # and the dmesh-cli package installs them under share/mesh/schemas, the passive immutable package layout.
           xip-schemas = pkgs.stdenvNoCC.mkDerivation {
             pname = "xip-schemas";
             version = "0.1.0";
@@ -157,9 +157,9 @@
             '';
             installPhase = ''
               runHook preInstall
-              mkdir -p $out/etc/schemas
-              cp -r target/schemas/. $out/etc/schemas/
-              chmod -R u+w $out/etc/schemas
+              mkdir -p $out/share/mesh/schemas
+              cp -r target/schemas/. $out/share/mesh/schemas/
+              chmod -R u+w $out/share/mesh/schemas
               runHook postInstall
             '';
           };
@@ -187,13 +187,13 @@
               cp dmesh-cli/schemas/lmesh/tools.json "$NIX_BUILD_TOP/cargo-vendor-dir/lmesh/resources/tools.json"
             '';
             postInstall = ''
-              mkdir -p "$out/etc"
-              cp -r dmesh-cli/schemas "$out/etc/schemas"
+              mkdir -p "$out/share/mesh/schemas/lmesh/1"
+              cp dmesh-cli/schemas/lmesh/tools.json "$out/share/mesh/schemas/lmesh/1/tools.json"
               # the service catalogs of this repository's components and modules (scripts/gen.sh): xip-wifi, xip-sys, ...
-              # as <service>/<VERSION>/tools.json, the layout `mesh::catalog` searches (the wrapper's MESH_SCHEMA_DIR root).
-              cp -r ${self.packages.${system}.xip-schemas}/etc/schemas/. "$out/etc/schemas/"
-              chmod -R u+w "$out/etc/schemas"
-              wrapProgram "$out/bin/dmesh-cli" --set-default MESH_SCHEMA_DIR "$out/etc/schemas"
+              # as <service>/<VERSION>/*, the passive package layout.
+              cp -r ${self.packages.${system}.xip-schemas}/share/mesh/schemas/. "$out/share/mesh/schemas/"
+              chmod -R u+w "$out/share/mesh/schemas"
+              wrapProgram "$out/bin/dmesh-cli" --set-default MESH_SCHEMA_DIR "$out/share/mesh/schemas"
             '';
             meta.mainProgram = "dmesh-cli";
           };

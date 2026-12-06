@@ -183,7 +183,7 @@ impl Inventory {
         }
         if let Some(body)=rtc_panic {
             let mut e=minicbor::Encoder::new(Vec::new());e.map(3).unwrap().u8(16).unwrap().u8(5).unwrap().u8(1).unwrap().bytes(b"panic").unwrap().u8(2).unwrap().u32(body.len()as u32).unwrap();
-            let drained=(||->Result<(),String>{let mut s=files::request(&status.endpoint,4,&e.into_writer())?;s.write_all(&body).map_err(|e|e.to_string())?;s.shutdown(std::net::Shutdown::Write).map_err(|e|e.to_string())?;files::check(&files::metadata(&mut s)?)})();
+            let drained=(||->Result<(),String>{let mut s=files::request(&status.endpoint,4,&e.into_writer())?;s.write_all(&body).map_err(|e|e.to_string())?;s.shutdown_write()?;files::check(&files::metadata(&mut s)?)})();
             match drained{Ok(())=>d.rtc_panic_cleared=true,Err(e)=>d.errors.push(format!("RTC panic drain: {e}"))}
         }
         if virtual_supported {

@@ -1,6 +1,6 @@
 mod common;
 use common::module;
-use dmesh_cli::mux_cli::{ProbeDirection, ProbeServiceRequest};
+use quic_tools::{ProbeDirection, ProbeServiceRequest};
 use quic_base::{
     AEAD_TAG_LEN, CryptoError, CryptoProvider, CryptoRole, PUBLIC_KEY_COMPRESSED_LEN,
     TRAFFIC_IV_LEN, TRAFFIC_KEY_LEN, TransportParameters, derive_device_secret_with,

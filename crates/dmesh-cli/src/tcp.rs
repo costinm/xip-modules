@@ -142,7 +142,10 @@ pub(crate) enum FlashStream {
 }
 impl FlashStream {
     pub(crate) fn connect(endpoint: &str, wait: Duration) -> Result<Self, String> {
-        if endpoint.starts_with("/dev/") || endpoint.starts_with("udp://") {
+        if endpoint.starts_with("/dev/")
+            || endpoint.starts_with("udp://")
+            || endpoint.starts_with("via://")
+        {
             return Ok(Self::Quic(crate::node_client::open_flash_stream(endpoint)?));
         }
         let address = endpoint
@@ -185,6 +188,16 @@ impl FlashStream {
         stream.set_nodelay(true).map_err(|e| e.to_string())?;
         Ok(Self::Tcp(stream))
     }
+    pub(crate) fn write_header_fin(&mut self, data: &[u8]) -> Result<(), String> {
+        match self {
+            Self::Tcp(stream) => {
+                stream.write_all(data).map_err(|e| e.to_string())?;
+                self.shutdown_write()
+            }
+            Self::Quic(stream) => stream.write_all_and_finish(data),
+        }
+    }
+
     pub(crate) fn shutdown_write(&mut self) -> Result<(), String> {
         match self {
             Self::Tcp(stream) => stream
@@ -250,6 +263,15 @@ fn run_image(args: &[String], wait: Duration, report: bool) -> Result<(), String
                 if let Some(target) = args.first() {
                     crate::node_client::clear_cached_flash_session(target);
                 }
+                for (i, a) in args.iter().enumerate() {
+                    if let Some(v) = a.strip_prefix("--via=") {
+                        crate::node_client::clear_cached_flash_session(&format!("via://{v}"));
+                    } else if a == "--via" {
+                        if let Some(v) = args.get(i + 1) {
+                            crate::node_client::clear_cached_flash_session(&format!("via://{v}"));
+                        }
+                    }
+                }
                 eprintln!(
                     "image transfer interrupted; retrying the same image operation ({attempt}/3)"
                 );
@@ -272,10 +294,19 @@ fn run_wait(args: &[String], wait: Duration, report: bool) -> Result<(), String>
         .ok_or("invalid field catalog")?;
     let mut input = None;
     let mut output = None;
+    let mut via = None;
     let mut chunk = 8192usize;
     let mut chunk_delay_ms=0u64;
     let mut fields = Vec::new();
-    for arg in rest {
+    let mut idx = 0usize;
+    while idx < rest.len() {
+        let arg = &rest[idx];
+        if arg == "--via" {
+            idx += 1;
+            via = Some(rest.get(idx).ok_or("missing --via value")?.as_str());
+            idx += 1;
+            continue;
+        }
         let (k, v) = arg
             .strip_prefix("--")
             .and_then(|s| s.split_once('='))
@@ -283,10 +314,12 @@ fn run_wait(args: &[String], wait: Duration, report: bool) -> Result<(), String>
         match k {
             "input" => input = Some(v),
             "output" => output = Some(v),
+            "via" => via = Some(v),
             "chunk" => chunk = v.parse().map_err(|_| "invalid chunk")?,
             "chunk-delay-ms" => chunk_delay_ms=v.parse().map_err(|_| "invalid chunk-delay-ms")?,
             _ => fields.push((k, v)),
         }
+        idx += 1;
     }
     if chunk_delay_ms>1000 { return Err("chunk-delay-ms must be 0..1000".into()); }
     if chunk == 0 || chunk > 65536 {
@@ -380,9 +413,17 @@ fn run_wait(args: &[String], wait: Duration, report: bool) -> Result<(), String>
     if add_size {
         e.u8(2).unwrap().u64(auto_size.unwrap()).unwrap();
     }
-    let mut stream = FlashStream::connect(target, wait)?;
-    for b in e.into_writer().chunks(chunk) {
-        stream.write_all(b).map_err(|e| e.to_string())?;
+    let endpoint = via
+        .map(|v| format!("via://{v}"))
+        .unwrap_or_else(|| target.clone());
+    let mut stream = FlashStream::connect(&endpoint, wait)?;
+    let header_bytes = e.into_writer();
+    if file.is_none() {
+        stream.write_header_fin(&header_bytes)?;
+    } else {
+        for b in header_bytes.chunks(chunk) {
+            stream.write_all(b).map_err(|e| e.to_string())?;
+        }
     }
     if matches!(stream, FlashStream::Quic(_)) && matches!(method, 13 | 14) && file.is_some() {
         stream.flush().map_err(|e| e.to_string())?;
@@ -424,7 +465,7 @@ fn run_wait(args: &[String], wait: Duration, report: bool) -> Result<(), String>
     }
     .map_err(|e| e.to_string())?;
     if method == 14 {
-        crate::node_client::clear_cached_flash_session(target);
+        crate::node_client::clear_cached_flash_session(&endpoint);
     }
     if method == 3 && meta.get("5").and_then(|v| v.as_u64()) != Some(received) {
         return Err(format!("truncated read: received {received}"));

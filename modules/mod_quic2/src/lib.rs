@@ -243,7 +243,7 @@ struct AssocSlot {
     udp_peer: PeerRoute,
     serial_peer: PeerRoute,
     last_activity_us: u64,
-    last_pn1_hash: u64,
+    last_initial_hashes: [u64; 4],
 }
 
 impl AssocSlot {
@@ -260,7 +260,7 @@ impl AssocSlot {
             udp_peer: PeerRoute::default(),
             serial_peer: PeerRoute::default(),
             last_activity_us: 0,
-            last_pn1_hash: 0,
+            last_initial_hashes: [0; 4],
         }
     }
 
@@ -862,6 +862,8 @@ impl Context {
         self.sessions
             .iter()
             .any(|s| !s.closed && s.assoc == assoc)
+            || self.mux.association_rx_queued_packets(assoc).unwrap_or(0) > 0
+            || self.mux.next_deadline().is_some()
     }
 
     fn tcp_link_states(&self) -> Vec<(LinkId, bool, bool)> {
@@ -904,7 +906,7 @@ impl Context {
         self.slots[idx].udp_peer = PeerRoute::default();
         self.slots[idx].serial_peer = PeerRoute::default();
         self.slots[idx].last_activity_us = 0;
-        self.slots[idx].last_pn1_hash = 0;
+        self.slots[idx].last_initial_hashes = [0; 4];
     }
 
     #[inline(never)]
@@ -991,7 +993,7 @@ impl Context {
         Ok(())
     }
 
-    fn is_serial_link(&self, link_addr: u32, call_method: i32) -> bool {
+    fn link_route_info(&self, link_addr: u32, call_method: i32) -> (bool, u16) {
         if let Some(link_table) = self.hw.link() {
             if let Some(info_fn) = link_table.info {
                 let mut info: LinkInfo = unsafe { core::mem::zeroed() };
@@ -999,22 +1001,28 @@ impl Context {
                 if unsafe { info_fn(self.hw.ctx(), link_addr, &mut info) } == 0
                     && info.provider == LINK_NATIVE
                 {
+                    let mtu = (info.mtu as usize).min(links::UNIFIED_LINK_MTU) as u16;
                     let len = info
                         .name
                         .iter()
                         .position(|&b| b == 0)
                         .unwrap_or(info.name.len());
                     let name = &info.name[..len];
-                    if name == b"udp" || name == b"udp6" || name.starts_with(b"udp:") {
-                        return false;
+                    if name == b"udp"
+                        || name == b"udp6"
+                        || name.starts_with(b"udp:")
+                        || name == b"relay"
+                    {
+                        return (false, mtu);
                     }
                     if name == b"serial" || name == b"ppp" {
-                        return true;
+                        return (true, mtu);
                     }
+                    return (call_method != RX, mtu);
                 }
             }
         }
-        call_method != RX
+        (call_method != RX, 0)
     }
 
     fn slot_matches_route(
@@ -1055,6 +1063,11 @@ impl Context {
             }
         }
         if let Some(l) = self.slots[idx].assoc.link_mut(link_id) {
+            if let Some(route) = inbound_route {
+                if route.mtu >= 128 {
+                    l.profile.mtu = (route.mtu as usize).min(links::UNIFIED_LINK_MTU);
+                }
+            }
             l.enabled = true;
             l.driver_ready = true;
         }
@@ -1075,7 +1088,7 @@ impl Context {
         pkt.set_range(start..(start + call.data.len()))
             .map_err(|_| ERR_ARG)?;
 
-        let is_serial = self.is_serial_link(call.from, call.method);
+        let (is_serial, link_mtu) = self.link_route_info(call.from, call.method);
         let (link_id, route) = if is_serial {
             let token = if call.id == 0 {
                 QUIC2_SERIAL_PORT
@@ -1088,6 +1101,7 @@ impl Context {
                     active: true,
                     link: call.from,
                     token,
+                    mtu: link_mtu,
                 },
             )
         } else {
@@ -1097,6 +1111,7 @@ impl Context {
                     active: true,
                     link: call.from,
                     token: call.id,
+                    mtu: link_mtu,
                 },
             )
         };
@@ -1105,13 +1120,69 @@ impl Context {
         self.ingest_quic2_packet(link_id, Some(route), pkt, now_us)
     }
 
+    fn payload_opens_stream_zero(payload: &[u8]) -> bool {
+        let mut off = 0;
+        while off < payload.len() {
+            let Ok((ty, n_ty)) = quic_mux::wire::decode_varint(&payload[off..]) else {
+                return false;
+            };
+            match ty {
+                0x00 | 0x01 => off += n_ty,
+                0x02 => {
+                    let Ok((_, _, _, next_at)) =
+                        quic_mux::header::decode_ack_frame_body(payload, off + n_ty)
+                    else {
+                        return false;
+                    };
+                    off = next_at;
+                }
+                0x08..=0x0f => {
+                    return matches!(
+                        quic_mux::wire::decode_frame(payload, off),
+                        Ok((quic_mux::Frame::Stream(sf), _))
+                            if sf.stream_id == StreamId(0) && sf.offset == 0
+                    );
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    fn payload_touches_stream_zero(payload: &[u8]) -> bool {
+        let mut off = 0usize;
+        while off < payload.len() {
+            let Ok((ty, n_ty)) = quic_mux::wire::decode_varint(&payload[off..]) else {
+                return false;
+            };
+            match ty {
+                0x00 | 0x01 => off += n_ty,
+                0x02 => {
+                    let Ok((_, _, _, next_at)) =
+                        quic_mux::header::decode_ack_frame_body(payload, off + n_ty)
+                    else {
+                        return false;
+                    };
+                    off = next_at;
+                }
+                0x08..=0x0f => {
+                    return matches!(
+                        quic_mux::wire::decode_frame(payload, off),
+                        Ok((quic_mux::Frame::Stream(sf), _)) if sf.stream_id == StreamId(0)
+                    );
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
     fn should_reset_idle_slot(&self, idx: usize, wire: &[u8], now_us: u64) -> bool {
         let slot = &self.slots[idx];
         let Some(largest) = slot.assoc.rx_ack_ranges().largest() else {
             return false;
         };
         if self.slot_has_active_streams(slot.assoc_id)
-            || slot.assoc.outbound_queue_len() > 0
             || (idx == 0 && !self.drivers.tcp.iter().all(|t| t.is_tx_idle()))
         {
             return false;
@@ -1119,14 +1190,44 @@ impl Context {
         let Ok((hdr, hdr_len)) = ShortHeader::decode(wire) else {
             return false;
         };
-        if hdr.packet_number != 1 || hdr.packet_number_len != 1 || hdr_len >= wire.len() {
+        if hdr.packet_number_len != 1 || hdr_len >= wire.len() {
             return false;
         }
         let quiet = now_us.saturating_sub(slot.last_activity_us) >= EPOCH_REINJECT_MIN_QUIET_US;
-        if largest >= 250 && !quiet {
+        if (1..=4).contains(&hdr.packet_number) {
+            let prev_hash = slot.last_initial_hashes[(hdr.packet_number - 1) as usize];
+            if prev_hash != 0 {
+                if largest >= 250 && !quiet {
+                    return false;
+                }
+                if fnv1a64(wire) != prev_hash {
+                    return true;
+                }
+                return hdr.packet_number == 1 && quiet && slot.assoc.outbound_queue_len() == 0;
+            }
+            if hdr.packet_number == 1 {
+                return quiet && slot.assoc.outbound_queue_len() == 0;
+            }
+            // A reordered pn=2..=4 from a new client arriving before pn=1 right after
+            // a shorter previous epoch (e.g. a 1-packet request) already closed stream 0:
+            // QUIC never reuses a closed stream ID on the same connection.
+            if (hdr.flags & FLAG_PROTECTED) == 0
+                && largest >= 1
+                && Self::payload_touches_stream_zero(&wire[hdr_len..])
+            {
+                return true;
+            }
+        }
+        if slot.assoc.outbound_queue_len() > 0 {
             return false;
         }
-        fnv1a64(wire) != slot.last_pn1_hash || quiet
+        if (2..=8).contains(&hdr.packet_number)
+            && quiet
+            && (hdr.flags & FLAG_PROTECTED) == 0
+        {
+            return Self::payload_opens_stream_zero(&wire[hdr_len..]);
+        }
+        false
     }
 
     #[inline(never)]
@@ -1330,9 +1431,11 @@ impl Context {
         pkt: XipPacket,
         now_us: u64,
     ) -> Result<(), i32> {
-        let is_pn1_wire = ShortHeader::decode(pkt.bytes())
-            .is_ok_and(|(hdr, _)| hdr.packet_number == 1 && hdr.packet_number_len == 1);
-        let pn1_hash = if is_pn1_wire {
+        let initial_pn = ShortHeader::decode(pkt.bytes())
+            .ok()
+            .filter(|(hdr, _)| (1..=4).contains(&hdr.packet_number) && hdr.packet_number_len == 1)
+            .map(|(hdr, _)| hdr.packet_number as usize);
+        let initial_hash = if initial_pn.is_some() {
             fnv1a64(pkt.bytes())
         } else {
             0
@@ -1343,8 +1446,8 @@ impl Context {
         self.received_packets += 1;
         let mux_pkt = self.assoc_receive_mux_packet(slot_idx, link_id, pkt, now_us)?;
         self.slots[slot_idx].last_activity_us = self.slots[slot_idx].last_activity_us.max(now_us);
-        if is_pn1_wire {
-            self.slots[slot_idx].last_pn1_hash = pn1_hash;
+        if let Some(pn) = initial_pn {
+            self.slots[slot_idx].last_initial_hashes[pn - 1] = initial_hash;
         }
         let assoc_id = self.slots[slot_idx].assoc_id;
 
@@ -1545,6 +1648,15 @@ impl Context {
                 continue;
             }
             let assoc_id = self.slots[idx].assoc_id;
+            // Re-arm datagram links paused by a transient TX error on a previous tick so
+            // PTO / retransmit flushing resumes on the normal alarm cadence without spinning.
+            for lid in [LINK_UDP, LINK_SERIAL] {
+                if let Some(l) = self.slots[idx].assoc.link_mut(lid) {
+                    if l.enabled {
+                        l.driver_ready = true;
+                    }
+                }
+            }
             let _ = self
                 .mux
                 .flush_control(assoc_id, &mut *self.slots[idx].assoc);
@@ -1565,15 +1677,30 @@ impl Context {
                 }
             }
 
-            let udp_peer = self.slots[idx].udp_peer;
-            let serial_peer = self.slots[idx].serial_peer;
-            self.drivers.flush_outbound_for_slot(
-                &mut *self.slots[idx].assoc,
-                udp_peer,
-                serial_peer,
-                idx == 0,
-                now_us,
-            );
+            let flush_err = {
+                let slot = &mut self.slots[idx];
+                self.drivers.flush_outbound_for_slot(
+                    &mut *slot.assoc,
+                    &mut slot.udp_peer,
+                    &mut slot.serial_peer,
+                    idx == 0,
+                    now_us,
+                )
+            };
+            if let Some(err) = flush_err {
+                self.errors += 1;
+                self.last_error = err;
+                if err == xip_abi::ERR_NOTFOUND
+                    && !self.slots[idx].udp_peer.active
+                    && !self.slots[idx].serial_peer.active
+                    && (idx != 0 || self.drivers.tcp.is_empty())
+                {
+                    // All egress routes on this slot are permanently gone (e.g. relay
+                    // circuit deleted): release orphaned stream handles and reset the slot
+                    // so the next fresh circuit recovers without a manual quic2.reset.
+                    self.reinit_slot(idx);
+                }
+            }
         }
 
         self.sessions.retain(|s| !s.closed);

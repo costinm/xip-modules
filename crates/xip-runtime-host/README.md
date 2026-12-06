@@ -1,6 +1,6 @@
 # xip-runtime-host
 
-Run and test modules on Linux/Android using the same module API as the ESP runtimes.
+Full host/WASM runtime and device simulator for testing and validating modules on Linux/Android using the same module API as the ESP runtimes (`wasm` feature enabled by default via `xip-wasm`). For a small, zero-dependency, size-optimized pure host runtime executing native PIC modules on low-end Linux (`arm32`, `arm64`, `amd64`), use [`crates/xip-runtime-pic`](../xip-runtime-pic/README.md).
 
 From the repository root:
 

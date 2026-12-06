@@ -36,8 +36,8 @@ pub use runtime::{Config, Event, Instance, MainMsg, Runtime, Trace, TraceKind};
 pub use xip_abi;
 /// Where the device identity persists (call before the first use; see `xip_psa::set_identity_dir`).
 pub use xip_psa::set_identity_dir;
+#[cfg(feature = "wasm")]
 pub use xip_wasm as wasm;
-use xip_wasm::SLOTS;
 
 /// A module handler: what a module exports as `xip_handle`.
 pub type HandlerFn = unsafe extern "C" fn(*const xip_abi::Host, *mut u8, *const xip_abi::Call) -> i32;
@@ -49,8 +49,35 @@ pub type HandlerFn = unsafe extern "C" fn(*const xip_abi::Host, *mut u8, *const 
 #[derive(Clone, serde::Deserialize)]
 pub struct ModuleMetadata { pub state_bytes: usize, pub manifest: Vec<u8> }
 
+/// Read-only `PROT_READ | PROT_EXEC` mapping of a native flat PIC XIP module (`amd64` / `arm64`, zero relocations).
+pub struct MappedXip {
+    ptr: *mut core::ffi::c_void,
+    len: usize,
+    entry: HandlerFn,
+}
+
+impl MappedXip {
+    pub fn entry(&self) -> HandlerFn {
+        self.entry
+    }
+}
+
+#[cfg(unix)]
+impl Drop for MappedXip {
+    fn drop(&mut self) {
+        extern "C" {
+            fn munmap(addr: *mut core::ffi::c_void, len: usize) -> core::ffi::c_int;
+        }
+        if !self.ptr.is_null() && self.len > 0 {
+            unsafe { munmap(self.ptr, self.len) };
+        }
+    }
+}
+
 pub(crate) enum Kind {
     Native(HandlerFn),
+    MappedXip(std::sync::Arc<MappedXip>),
+    #[cfg(feature = "wasm")]
     Wasm { stem: std::path::PathBuf },
 }
 
@@ -60,22 +87,80 @@ pub struct Loaded {
 }
 
 impl Loaded {
-    /// Find the wasm module `path` (`NAME.wasm`, with `NAME.s1.wasm` ... beside it) and its generated metadata `NAME.json`.
+    /// Open a module image: `.xip`/`.dmod` as native flat PIC XIP (`open_xip`), or `.wasm` when the `wasm` feature is enabled.
     pub fn open(path: impl AsRef<std::path::Path>) -> Result<Loaded, String> {
         let path = path.as_ref();
-        if path.extension().is_none_or(|e| e != "wasm") {
-            return Err(format!("{}: modules are WebAssembly files (.wasm)", path.display()));
+        #[cfg(unix)]
+        if matches!(path.extension().and_then(|e| e.to_str()), Some("xip" | "dmod")) {
+            return Self::open_xip(path);
         }
-        let stem = path.with_extension("");
-        let first = slot_file(&stem, 1);
-        if !first.exists() {
-            return Err(format!("{}: missing, run scripts/build-host-modules.sh", first.display()));
+        #[cfg(feature = "wasm")]
+        {
+            if path.extension().is_none_or(|e| e != "wasm") {
+                return Err(format!("{}: expected a .wasm or .xip/.dmod module", path.display()));
+            }
+            let stem = path.with_extension("");
+            let first = slot_file(&stem, 1);
+            if !first.exists() {
+                return Err(format!("{}: missing, run scripts/build-host-modules.sh", first.display()));
+            }
+            let sidecar = path.with_extension("json");
+            let metadata = if sidecar.exists() {
+                Some(serde_json::from_slice(&std::fs::read(&sidecar).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?)
+            } else { None };
+            Ok(Loaded { kind: Kind::Wasm { stem }, metadata })
         }
+        #[cfg(not(feature = "wasm"))]
+        {
+            Err(format!("{}: wasm support disabled (rebuild xip-runtime-host with --features wasm, or load a .xip/.dmod image)", path.display()))
+        }
+    }
+    /// Map a native flat PIC XIP image (`.xip` or `.dmod` with `DmodHeader`) read-only executable (`PROT_READ | PROT_EXEC`).
+    /// No dynamic linker, relocations, `.data`, or init constructors are run.
+    #[cfg(unix)]
+    pub fn open_xip(path: impl AsRef<std::path::Path>) -> Result<Loaded, String> {
+        use std::os::unix::io::AsRawFd;
+        extern "C" {
+            fn mmap(
+                addr: *mut core::ffi::c_void,
+                len: usize,
+                prot: core::ffi::c_int,
+                flags: core::ffi::c_int,
+                fd: core::ffi::c_int,
+                offset: i64,
+            ) -> *mut core::ffi::c_void;
+        }
+        const PROT_READ: core::ffi::c_int = 1;
+        const PROT_EXEC: core::ffi::c_int = 4;
+        const MAP_PRIVATE: core::ffi::c_int = 2;
+        const MAP_FAILED: *mut core::ffi::c_void = !0usize as *mut core::ffi::c_void;
+
+        let path = path.as_ref();
+        let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let len = file.metadata().map_err(|e| format!("{}: {e}", path.display()))?.len() as usize;
+        if len == 0 {
+            return Err(format!("{}: empty XIP image", path.display()));
+        }
+        let ptr = unsafe { mmap(core::ptr::null_mut(), len, PROT_READ | PROT_EXEC, MAP_PRIVATE, file.as_raw_fd(), 0) };
+        if ptr == MAP_FAILED || ptr.is_null() {
+            return Err(format!("{}: mmap(PROT_READ|PROT_EXEC) failed", path.display()));
+        }
+        let bytes = unsafe { core::slice::from_raw_parts(ptr as *const u8, len) };
+        let entry_offset = if len >= xip_abi::DMOD_HEADER_SIZE as usize && bytes[0] == xip_abi::DMOD_KIND_MODULE {
+            u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize
+        } else {
+            0
+        };
+        if entry_offset >= len {
+            let _ = MappedXip { ptr, len, entry: unsafe { core::mem::transmute::<usize, HandlerFn>(ptr as usize) } };
+            return Err(format!("{}: entry_offset {entry_offset} >= image length {len}", path.display()));
+        }
+        let entry: HandlerFn = unsafe { core::mem::transmute::<usize, HandlerFn>((ptr as usize) + entry_offset) };
         let sidecar = path.with_extension("json");
         let metadata = if sidecar.exists() {
             Some(serde_json::from_slice(&std::fs::read(&sidecar).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?)
         } else { None };
-        Ok(Loaded { kind: Kind::Wasm { stem }, metadata })
+        Ok(Loaded { kind: Kind::MappedXip(std::sync::Arc::new(MappedXip { ptr, len, entry })), metadata })
     }
     /// The same module description (metadata) with `handler`, linked into this process, instead of the wasm code: a test checks the
     /// ABI with native Rust allocations in the place of a module.
@@ -102,6 +187,7 @@ impl Loaded {
     }
 }
 
+#[cfg(feature = "wasm")]
 pub(crate) fn slot_file(stem: &std::path::Path, slot: usize) -> std::path::PathBuf {
     let mut name = stem.file_name().unwrap_or_default().to_os_string();
     name.push(format!(".s{slot}.wasm"));

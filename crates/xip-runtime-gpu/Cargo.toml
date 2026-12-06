@@ -13,4 +13,4 @@ name = "xip-gpu-probe"
 path = "src/main.rs"
 
 [dependencies]
-xip-gpu-abi = { path = "../xip-gpu-abi" }
+xip-abi = { path = "../xip-abi", default-features = false }

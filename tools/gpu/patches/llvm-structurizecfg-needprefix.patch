@@ -1,0 +1,36 @@
+From: esp-xip-modules <local-patch>
+Subject: [PATCH] [StructurizeCFG] Do not reuse non-Flow basic blocks as LoopStart in needPrefix
+
+StructurizeCFG::handleLoops() calls needPrefix(true) to obtain an empty loop
+header (LoopStart). Previously, needPrefix(true) reused PrevNode whenever it
+had no non-terminator instructions left after killTerminator(), even when
+PrevNode was an original basic block (not in FlowSet) such as an empty loop
+preheader.
+
+Promoting an original preheader into LoopStart causes setPhiValues() to
+shadow the new loop backedge: SSAUpdater already has the preheader's initial
+PHI value registered for that block, so GetValueAtEndOfBlock(preheader)
+returns the initial value unconditionally and drops the backedge value,
+freezing loop induction variables and causing silent infinite loops.
+
+Fix: only allow needPrefix(true) to reuse synthetic Flow blocks already in
+FlowSet.
+---
+ llvm/lib/Transforms/Scalar/StructurizeCFG.cpp | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/llvm/lib/Transforms/Scalar/StructurizeCFG.cpp b/llvm/lib/Transforms/Scalar/StructurizeCFG.cpp
+index d94052d28..9f82c2c44 100644
+--- a/llvm/lib/Transforms/Scalar/StructurizeCFG.cpp
++++ b/llvm/lib/Transforms/Scalar/StructurizeCFG.cpp
+@@ -1071,7 +1071,8 @@ std::pair<BasicBlock *, DebugLoc> StructurizeCFG::needPrefix(bool NeedEmpty) {
+ 
+   if (!PrevNode->isSubRegion()) {
+     DebugLoc DL = killTerminator(Entry);
+-    if (!NeedEmpty || Entry->getFirstInsertionPt() == Entry->end())
++    if (!NeedEmpty ||
++        (FlowSet.contains(Entry) && Entry->getFirstInsertionPt() == Entry->end()))
+       return {Entry, DL};
+   }
+ 
+-- 

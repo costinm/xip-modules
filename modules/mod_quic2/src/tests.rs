@@ -55,6 +55,8 @@ struct FakeHost {
     next_hash: u32,
     replies: Vec<Vec<u8>>,
     now_us: u64,
+    pkt_tx_error: i32,
+    pkt_tx_attempts: usize,
 }
 
 unsafe fn fh<'a>(u: *mut c_void) -> &'a mut FakeHost {
@@ -199,6 +201,11 @@ unsafe extern "C" fn h_pkt_tx(
     let f = fh(u);
     if !f.held.contains_key(&pkt) {
         return ERR_ARG;
+    }
+    f.pkt_tx_attempts += 1;
+    if f.pkt_tx_error != 0 {
+        f.release_pkt(pkt);
+        return f.pkt_tx_error;
     }
     let data = f.held[&pkt].bytes[start as usize..(start + len) as usize].to_vec();
     f.link_tx.push((link, peer, data));
@@ -1039,6 +1046,101 @@ fn quic2_resets_idle_association_for_fresh_client_pn1_epoch() {
     dispatch(&host, &mut state, &tick_call);
     assert!(!fake.link_tx.is_empty());
     fake.link_tx.clear();
+
+    assert_eq!(call_host(&mut state, &host, HOST_STOP), 0);
+    assert!(fake.held.is_empty(), "leaked packets: {:?}", fake.held.keys());
+    assert!(fake.allocations.is_empty());
+}
+
+#[test]
+fn quic2_resets_idle_association_when_fresh_client_pn1_is_dropped() {
+    let mut fake = FakeHost::default();
+    let host = make_host(&mut fake);
+    let mut state = State::default();
+    assert_eq!(call_host(&mut state, &host, HOST_START), 0);
+
+    let tick_call = Call {
+        size: core::mem::size_of::<Call>() as u32,
+        component: COMPONENT,
+        method: TICK,
+        ..unsafe { core::mem::zeroed() }
+    };
+
+    // First client session uses pn=1 and pn=2 so rx_ack_ranges contains both 1 and 2.
+    let pool1: StaticPacketPool<32> = StaticPacketPool::new();
+    let mut c1_mux = QuicMux::new(&pool1, embedded_mux_limits());
+    c1_mux.add_association(OWNER_ASSOC, true).unwrap();
+    let mut c1_assoc: QuicLinkAssoc<StaticPacketLease<'_, 32>> =
+        QuicLinkAssoc::new(default_assoc_config());
+    c1_assoc.upsert_link(LINK_SERIAL, serial_link_profile());
+    let s1 = c1_mux.open_stream(OWNER_ASSOC, true).unwrap();
+    c1_mux
+        .write_stream(OWNER_ASSOC, s1, TxStreamData::Bytes(b"first-"), false, &mut c1_assoc)
+        .unwrap();
+    let p1a = c1_assoc.pop_outbound_packet().unwrap();
+    assert_eq!(
+        call_link(&mut state, &host, &mut fake, 0, ADDR_LINK + 1, QUIC2_SERIAL_PORT, p1a.packet.bytes()),
+        0
+    );
+    c1_mux
+        .write_stream(OWNER_ASSOC, s1, TxStreamData::Bytes(b"req"), true, &mut c1_assoc)
+        .unwrap();
+    let p1b = c1_assoc.pop_outbound_packet().unwrap();
+    assert_eq!(
+        call_link(&mut state, &host, &mut fake, 0, ADDR_LINK + 1, QUIC2_SERIAL_PORT, p1b.packet.bytes()),
+        0
+    );
+    assert_eq!(fake.consumers[&1].received, b"first-req");
+    fake.queue_consumer_reply(1, b"first-resp", true);
+    dispatch(&host, &mut state, &tick_call);
+    assert!(!fake.link_tx.is_empty());
+    fake.link_tx.clear();
+
+    // Advance host clock past EPOCH_REINJECT_MIN_QUIET_US (20 ms).
+    fake.now_us += 50_000;
+
+    // Second client session opens StreamId(0), drops pn=1, and retransmits StreamId(0) offset 0 as pn=2.
+    let pool2: StaticPacketPool<32> = StaticPacketPool::new();
+    let mut c2_mux = QuicMux::new(&pool2, embedded_mux_limits());
+    c2_mux.add_association(OWNER_ASSOC, true).unwrap();
+    let mut c2_assoc: QuicLinkAssoc<StaticPacketLease<'_, 32>> =
+        QuicLinkAssoc::new(default_assoc_config());
+    c2_assoc.upsert_link(LINK_SERIAL, serial_link_profile());
+    let s2 = c2_mux.open_stream(OWNER_ASSOC, true).unwrap();
+    c2_mux
+        .write_stream(OWNER_ASSOC, s2, TxStreamData::Bytes(b"second-req"), true, &mut c2_assoc)
+        .unwrap();
+    let dropped_pn1 = c2_assoc.pop_outbound_packet().unwrap();
+    assert_eq!(ShortHeader::decode(dropped_pn1.packet.bytes()).unwrap().0.packet_number, 1);
+    drop(dropped_pn1);
+
+    // Trigger RTO retransmission on c2_assoc -> emits pn=2 carrying StreamId(0) offset 0.
+    let mut pool2_ref = &pool2;
+    let _ = c2_assoc.poll_timers(&mut pool2_ref, 1_000_000);
+    let retx_pn2 = c2_assoc.pop_outbound_packet().unwrap();
+    assert_eq!(ShortHeader::decode(retx_pn2.packet.bytes()).unwrap().0.packet_number, 2);
+
+    assert_eq!(
+        call_link(&mut state, &host, &mut fake, 0, ADDR_LINK + 1, QUIC2_SERIAL_PORT, retx_pn2.packet.bytes()),
+        0
+    );
+    assert_eq!(fake.consumers[&2].received, b"second-req");
+    fake.queue_consumer_reply(2, b"second-resp", true);
+    dispatch(&host, &mut state, &tick_call);
+    assert!(!fake.link_tx.is_empty());
+    fake.link_tx.clear();
+
+    // Verify zero errors on mod_quic2 status.
+    let status_call = Call {
+        size: core::mem::size_of::<Call>() as u32,
+        component: COMPONENT,
+        method: 1,
+        flags: 1,
+        ..unsafe { core::mem::zeroed() }
+    };
+    dispatch(&host, &mut state, &status_call);
+    let reply = fake.replies.pop().unwrap();
+    assert_eq!(cbor::get_int(&reply, 7).unwrap(), Some(0));
 
     assert_eq!(call_host(&mut state, &host, HOST_STOP), 0);
     assert!(fake.held.is_empty(), "leaked packets: {:?}", fake.held.keys());
@@ -2244,4 +2346,179 @@ fn bench_mod_quic2_crypto_and_abi() {
             );
         }
     }
+}
+
+#[test]
+fn out_of_order_fin_before_pn1_is_not_wiped_by_idle_slot_reset() {
+    let mut fake = FakeHost::default();
+    let host = make_host(&mut fake);
+    let mut state = State::default();
+    assert_eq!(call_host(&mut state, &host, HOST_START), 0);
+
+    let pool: StaticPacketPool<16> = StaticPacketPool::new();
+    let mut c_mux = QuicMux::new(&pool, embedded_mux_limits());
+    c_mux.add_association(OWNER_ASSOC, true).unwrap();
+    let mut c_assoc: QuicLinkAssoc<StaticPacketLease<'_, 16>> =
+        QuicLinkAssoc::new(default_assoc_config());
+    c_assoc.upsert_link(LINK_UDP, udp_link_profile_with_encrypt(false));
+
+    // Client emits pn=1 (10-byte CBOR header, fin=false) then pn=2 (0-byte fin=true),
+    // matching `flash.fs.info` over UDP -> ESP-NOW where pn=2 arrives 5ms before pn=1.
+    let s0 = c_mux.open_stream(OWNER_ASSOC, true).unwrap();
+    let hdr_bytes = b"\xa4\x01\x18\x2c\x02\x08\x03\x01\x05\xa0";
+    c_mux
+        .write_stream(OWNER_ASSOC, s0, TxStreamData::Bytes(hdr_bytes), false, &mut c_assoc)
+        .unwrap();
+    let p1 = c_assoc.pop_outbound_packet().unwrap();
+    c_mux
+        .write_stream(OWNER_ASSOC, s0, TxStreamData::Bytes(&[]), true, &mut c_assoc)
+        .unwrap();
+    let p2 = c_assoc.pop_outbound_packet().unwrap();
+
+    // Deliver pn=2 (out-of-order zero-length FIN) FIRST.
+    fake.now_us = 13_000;
+    assert_eq!(
+        call_link(&mut state, &host, &mut fake, RX, ADDR_LINK + 2, 0x111, p2.packet.bytes()),
+        0
+    );
+    assert!(fake.consumers.is_empty());
+
+    // Deliver pn=1 5ms later: must NOT trigger idle-slot reset and must deliver both bytes + FIN.
+    fake.now_us = 18_000;
+    assert_eq!(
+        call_link(&mut state, &host, &mut fake, RX, ADDR_LINK + 2, 0x111, p1.packet.bytes()),
+        0
+    );
+    assert_eq!(fake.consumers[&1].received, hdr_bytes);
+    assert!(fake.consumers[&1].fin, "buffered out-of-order FIN must be delivered");
+    assert_eq!(call_host(&mut state, &host, HOST_STOP), 0);
+}
+
+#[test]
+fn relay_tx_notfound_and_busy_do_not_spin_flush_loop() {
+    let mut fake = FakeHost::default();
+    let host = make_host(&mut fake);
+    let mut state = State::default();
+    assert_eq!(call_host(&mut state, &host, HOST_START), 0);
+
+    let pool: StaticPacketPool<16> = StaticPacketPool::new();
+    let mut c_mux = QuicMux::new(&pool, embedded_mux_limits());
+    c_mux.add_association(OWNER_ASSOC, true).unwrap();
+    let mut c_assoc: QuicLinkAssoc<StaticPacketLease<'_, 16>> =
+        QuicLinkAssoc::new(default_assoc_config());
+    c_assoc.upsert_link(LINK_UDP, udp_link_profile_with_encrypt(false));
+
+    let s0 = c_mux.open_stream(OWNER_ASSOC, true).unwrap();
+    c_mux
+        .write_stream(OWNER_ASSOC, s0, TxStreamData::Bytes(b"ping"), true, &mut c_assoc)
+        .unwrap();
+    let p1 = c_assoc.pop_outbound_packet().unwrap();
+    fake.now_us = 1_000;
+    assert_eq!(
+        call_link(&mut state, &host, &mut fake, RX, ADDR_LINK + 2, 0x222, p1.packet.bytes()),
+        0
+    );
+    assert_eq!(fake.consumers[&1].received, b"ping");
+
+    // Simulate deleted relay circuit (`ERR_NOTFOUND = -7`) when flushing consumer reply.
+    fake.queue_consumer_reply(1, b"pong-reply", true);
+    fake.pkt_tx_error = xip_abi::ERR_NOTFOUND;
+    fake.pkt_tx_attempts = 0;
+    let tick_call = Call {
+        size: core::mem::size_of::<Call>() as u32,
+        component: COMPONENT,
+        method: TICK,
+        ..unsafe { core::mem::zeroed() }
+    };
+    fake.now_us = 10_000;
+    dispatch(&host, &mut state, &tick_call);
+    assert_eq!(fake.pkt_tx_attempts, 1, "must break immediately on ERR_NOTFOUND instead of spinning");
+    assert!(status_errors(&mut state, &host, &mut fake) >= 1);
+
+    // Subsequent tick must not spin on the disabled dead relay route either.
+    fake.now_us = 500_000;
+    dispatch(&host, &mut state, &tick_call);
+    assert_eq!(fake.pkt_tx_attempts, 1);
+
+    assert_eq!(call_host(&mut state, &host, HOST_STOP), 0);
+}
+
+#[test]
+fn back_to_back_clients_with_reordered_pn2_before_pn1_succeed() {
+    let mut fake = FakeHost::default();
+    let host = make_host(&mut fake);
+    let mut state = State::default();
+    assert_eq!(call_host(&mut state, &host, HOST_START), 0);
+
+    // Client 1 completes a 2-packet request (pn=1 header, pn=2 body+FIN) and closes stream 0.
+    let pool1: StaticPacketPool<16> = StaticPacketPool::new();
+    let mut c1_mux = QuicMux::new(&pool1, embedded_mux_limits());
+    c1_mux.add_association(OWNER_ASSOC, true).unwrap();
+    let mut c1_assoc: QuicLinkAssoc<StaticPacketLease<'_, 16>> =
+        QuicLinkAssoc::new(default_assoc_config());
+    c1_assoc.upsert_link(LINK_UDP, udp_link_profile_with_encrypt(false));
+    let s1 = c1_mux.open_stream(OWNER_ASSOC, true).unwrap();
+    c1_mux
+        .write_stream(OWNER_ASSOC, s1, TxStreamData::Bytes(b"req1-hdr"), false, &mut c1_assoc)
+        .unwrap();
+    let c1_p1 = c1_assoc.pop_outbound_packet().unwrap();
+    c1_mux
+        .write_stream(OWNER_ASSOC, s1, TxStreamData::Bytes(b"req1-end"), true, &mut c1_assoc)
+        .unwrap();
+    let c1_p2 = c1_assoc.pop_outbound_packet().unwrap();
+
+    fake.now_us = 10_000;
+    assert_eq!(
+        call_link(&mut state, &host, &mut fake, RX, ADDR_LINK + 2, 0x333, c1_p1.packet.bytes()),
+        0
+    );
+    fake.now_us = 12_000;
+    assert_eq!(
+        call_link(&mut state, &host, &mut fake, RX, ADDR_LINK + 2, 0x333, c1_p2.packet.bytes()),
+        0
+    );
+    fake.queue_consumer_reply(1, b"ok1", true);
+    let tick_call = Call {
+        size: core::mem::size_of::<Call>() as u32,
+        component: COMPONENT,
+        method: TICK,
+        ..unsafe { core::mem::zeroed() }
+    };
+    fake.now_us = 14_000;
+    dispatch(&host, &mut state, &tick_call);
+    assert_eq!(status_errors(&mut state, &host, &mut fake), 0);
+
+    // 10 ms later (well below EPOCH_REINJECT_MIN_QUIET_US), Client 2 starts a fresh
+    // connection at pn=1, pn=2, and ESP-NOW delivers pn=2 BEFORE pn=1.
+    let pool2: StaticPacketPool<16> = StaticPacketPool::new();
+    let mut c2_mux = QuicMux::new(&pool2, embedded_mux_limits());
+    c2_mux.add_association(OWNER_ASSOC, true).unwrap();
+    let mut c2_assoc: QuicLinkAssoc<StaticPacketLease<'_, 16>> =
+        QuicLinkAssoc::new(default_assoc_config());
+    c2_assoc.upsert_link(LINK_UDP, udp_link_profile_with_encrypt(false));
+    let s2 = c2_mux.open_stream(OWNER_ASSOC, true).unwrap();
+    c2_mux
+        .write_stream(OWNER_ASSOC, s2, TxStreamData::Bytes(b"req2-hdr"), false, &mut c2_assoc)
+        .unwrap();
+    let c2_p1 = c2_assoc.pop_outbound_packet().unwrap();
+    c2_mux
+        .write_stream(OWNER_ASSOC, s2, TxStreamData::Bytes(b"req2-body"), true, &mut c2_assoc)
+        .unwrap();
+    let c2_p2 = c2_assoc.pop_outbound_packet().unwrap();
+
+    fake.now_us = 24_000;
+    assert_eq!(
+        call_link(&mut state, &host, &mut fake, RX, ADDR_LINK + 2, 0x333, c2_p2.packet.bytes()),
+        0
+    );
+    fake.now_us = 29_000;
+    assert_eq!(
+        call_link(&mut state, &host, &mut fake, RX, ADDR_LINK + 2, 0x333, c2_p1.packet.bytes()),
+        0
+    );
+    assert_eq!(status_errors(&mut state, &host, &mut fake), 0);
+    assert_eq!(fake.consumers[&2].received, b"req2-hdrreq2-body");
+    assert!(fake.consumers[&2].fin, "Client 2 reordered pn=2 before pn=1 must deliver full data + FIN");
+
+    assert_eq!(call_host(&mut state, &host, HOST_STOP), 0);
 }

@@ -5,11 +5,12 @@ use std::path::Path;
 use std::ptr;
 use std::time::Instant;
 
-use xip_gpu_abi::{
-    init_pkt_pool, rebuild_route_lut, route_step, BusHeader, EventRingHeader, GpuEvent,
-    RouteEntry, ABI_VERSION, INBOX_CAP, INBOX_RING_BYTES, MAX_MODULES, MAX_ROUTER_IN, PKT_STRIDE,
+use xip_abi::bus::{
+    init_pkt_pool, rebuild_route_lut, ring_events_mut, route_step, BusHeader, EventRingHeader,
+    RouteEntry, INBOX_CAP, INBOX_RING_BYTES, MAX_MODULES, MAX_ROUTER_IN, PKT_STRIDE,
     ROUTER_INDIRECT_SLOT, ROUTER_SCRATCH_U32S, ROUTES_BUF_ENTRIES,
 };
+use xip_abi::{Event, ABI_VERSION};
 
 use crate::vk::{
     dispatch_kernel_transfers_rc, prepare_mod_call, submit_indirect_chain, CompiledModule,
@@ -61,7 +62,7 @@ impl Default for GpuRuntimeConfig {
         Self {
             max_pkts: DEFAULT_MAX_PKTS,
             ring_cap: DEFAULT_RING_CAP,
-            default_wg: 32,
+            default_wg: 1,
             scratch_stride: DEFAULT_SCRATCH_STRIDE,
             router_scratch_stride: DEFAULT_ROUTER_SCRATCH_STRIDE,
             max_hops: 12,
@@ -173,7 +174,7 @@ impl<'a> GpuRuntime<'a> {
             });
         }
 
-        let ring_bytes = size_of::<EventRingHeader>() + cfg.ring_cap * size_of::<GpuEvent>();
+        let ring_bytes = size_of::<EventRingHeader>() + cfg.ring_cap * size_of::<Event>();
         let d_bus = env.alloc_managed(4096, 0, false, resolved_mem);
         let d_pkts = env.alloc_managed(cfg.max_pkts * PKT_STRIDE, 0, false, resolved_mem);
         let d_pkts_meta = env.alloc_managed(cfg.max_pkts * 4, 0, false, resolved_mem);
@@ -556,8 +557,32 @@ impl<'a> GpuRuntime<'a> {
                 .count
                 .load(Ordering::Acquire) as usize
         };
-        let up_pkt_bytes = ((init_out + 1).min(self.cfg.max_pkts) * PKT_STRIDE) as u64;
-        let dn_pkt_bytes = ((init_out * 4 + 32).min(self.cfg.max_pkts) * PKT_STRIDE) as u64;
+        // Compute exact packet-buffer span covering every packet referenced in outbox (pkt_next_hint advances across batches).
+        let mut min_pkt = usize::MAX;
+        let mut max_pkt = 0usize;
+        unsafe {
+            let evs = ring_events_mut(self.d_outbox.host_ptr() as *mut EventRingHeader);
+            for i in 0..init_out {
+                let p = (*evs.add(i)).pkt_id as usize;
+                if p != 0 && p < self.cfg.max_pkts {
+                    if p < min_pkt {
+                        min_pkt = p;
+                    }
+                    if p > max_pkt {
+                        max_pkt = p;
+                    }
+                }
+            }
+        }
+        let up_pkt_span = if min_pkt <= max_pkt {
+            CopySpan::range(
+                &self.d_pkts,
+                (min_pkt * PKT_STRIDE) as u64,
+                ((max_pkt - min_pkt + 1) * PKT_STRIDE) as u64,
+            )
+        } else {
+            CopySpan::range(&self.d_pkts, 0, 0)
+        };
 
         let mut submits = 0u32;
         loop {
@@ -567,7 +592,7 @@ impl<'a> GpuRuntime<'a> {
                     CopySpan::range(&self.d_outbox, 0, (64 + init_out * 64) as u64),
                     CopySpan::range(&self.d_egress, 0, 64),
                     CopySpan::full(&self.d_pkts_meta),
-                    CopySpan::range(&self.d_pkts, 0, up_pkt_bytes),
+                    up_pkt_span,
                 ]
             } else {
                 Vec::new()
@@ -577,7 +602,7 @@ impl<'a> GpuRuntime<'a> {
                 CopySpan::range(&self.d_outbox, 0, 64),
                 CopySpan::full(&self.d_egress),
                 CopySpan::full(&self.d_pkts_meta),
-                CopySpan::range(&self.d_pkts, 0, dn_pkt_bytes),
+                CopySpan::full(&self.d_pkts),
             ];
             for m in &self.mods {
                 downloads.push(CopySpan::range(
@@ -750,10 +775,6 @@ mod tests {
             MemMode::Auto.resolve(VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU),
             MemMode::Cached
         );
-        assert_eq!(
-            MemMode::Legacy.resolve(VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU),
-            MemMode::Legacy
-        );
     }
 
     #[test]
@@ -765,9 +786,10 @@ mod tests {
     }
 
     #[test]
-    fn default_runtime_config_uses_auto_mem_and_parallel_router() {
+    fn default_runtime_config_uses_auto_mem_wg1_and_parallel_router() {
         let cfg = GpuRuntimeConfig::default();
         assert_eq!(cfg.mem_mode, MemMode::Auto);
+        assert_eq!(cfg.default_wg, 1);
         assert!(cfg.parallel_router);
         assert_eq!(cfg.max_pkts, DEFAULT_MAX_PKTS);
         assert_eq!(cfg.ring_cap, DEFAULT_RING_CAP);

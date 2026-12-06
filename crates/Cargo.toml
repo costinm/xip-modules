@@ -3,21 +3,18 @@
 # Nothing that needs the ESP toolchain or esp-idf-sys unconditionally belongs here: firmware (partitions, startup, transport glue) is
 # under fw/, the no_std modules under modules/ (each its own project with its own target); they depend on these crates by path.
 [workspace]
-members = ["berry-c", "hw", "sys", "wasm3-c", "xip-abi", "xip-gpu-abi", "xip-psa", "xip-runtime-esp", "xip-runtime-gpu", "xip-runtime-host", "xip-wasm", "dmesh-cli"]
+members = ["berry-c", "hw", "sys", "wasm3-c", "xip-abi", "xip-portable-echo", "xip-psa", "xip-runtime-esp", "xip-runtime-gpu", "xip-runtime-host", "xip-runtime-pic", "xip-wasm", "dmesh-cli", "xip-serial"]
 resolver = "2"
 
-# Local cross-repository protocol development; refresh Git pins after publication.
-[patch."https://github.com/costinm/dmesh"]
-dmesh-discovery = { path = "../../dmesh/crates/dmesh-discovery" }
-dmesh-rawnan = { path = "../../dmesh/crates/rawnan" }
-uart-codec = { path = "../../dmesh/crates/uart-codec" }
-lmesh = { path = "../../dmesh/crates/lmesh" }
-
-[patch."https://github.com/costinm/ssh-mesh"]
-mesh-api = { path = "../../rust/ssh-mesh/crates/mesh-api" }
-mesh = { path = "../../rust/ssh-mesh/crates/mesh" }
-quic-base = { path = "../../rust/ssh-mesh/crates/quic-base" }
-quic-link = { path = "../../rust/ssh-mesh/crates/quic-link" }
-quic-mux = { path = "../../rust/ssh-mesh/crates/quic-mux" }
-quic-relay = { path = "../../rust/ssh-mesh/crates/quic-relay" }
-quic-tools = { path = "../../rust/ssh-mesh/crates/quic-tools" }
+[workspace.dependencies]
+dmesh-discovery = { git = "https://github.com/costinm/dmesh" }
+dmesh-rawnan = { git = "https://github.com/costinm/dmesh" }
+uart-codec = { git = "https://github.com/costinm/dmesh" }
+mesh-uart = { git = "https://github.com/costinm/dmesh" }
+mesh = { git = "https://github.com/costinm/ssh-mesh" }
+mesh-api = { git = "https://github.com/costinm/ssh-mesh", default-features = false }
+quic-base = { git = "https://github.com/costinm/ssh-mesh", default-features = false }
+quic-link = { git = "https://github.com/costinm/ssh-mesh", default-features = false }
+quic-mux = { git = "https://github.com/costinm/ssh-mesh", default-features = false }
+quic-relay = { git = "https://github.com/costinm/ssh-mesh", default-features = false }
+quic-tools = { git = "https://github.com/costinm/ssh-mesh", default-features = false }

@@ -74,28 +74,14 @@ for api in modules/*/API.md; do
 done
 
 rm -rf api/generated/schemas
-for api in api/*.API.md modules/*/API.md crates/*/API.md; do
-    [ -f "$api" ] || continue
-    head -1 "$api" | grep -qE '^# `[a-z0-9_-]+` API \([0-9]+\)$' || continue
-    case "$api" in
-        api/*) name=$(basename "$api" .API.md) ;;
-        crates/*) name=$(basename "$(dirname "$api")") ;;
-        *) name=$(basename "$(dirname "$api")"); name=${name#mod_} ;;
-    esac
-    mkdir -p "api/generated/schemas/xip-$name"
-    "$gen" --api "$api" --rustdoc "$layout" --pointer-width 4 \
-        --out-api-cbor "api/generated/schemas/xip-$name/api.cbor" \
-        --out-tools "api/generated/schemas/xip-$name/tools.json" --out-schema "api/generated/schemas/xip-$name/schema.json"
-done
 fi
 for api in crates/*/API.md; do
     [ -f "$api" ] || continue
     head -1 "$api" | grep -qE '^# `[a-z0-9_-]+` API \([0-9]+\)$' || { echo "$api: the title must be # \`name\` API (id)" >&2; exit 1; }
 done
 
-# the service catalogs for mesh clients (mesh, dmesh-cli): one directory per component or module, as `mesh::catalog` resolves them:
-# `MESH_SCHEMA_DIR/<service>/<VERSION>/` (the resolver takes the highest numeric VERSION), and the package layout `PACKAGE/etc/schemas/`
-# installed by the flake's dmesh-cli package. Not checked in; the build artifact is `target/schemas/xip-<name>/<VERSION>/tools.json`.
+# Unified service schema cache layout for mesh, dmesh-cli, and mesh-schema:
+# `target/schemas/<service>/<VERSION>/{api.cbor,tools.json,schema.json,API.md}`.
 version=${XIP_RUNTIME_VERSION:-$(( $(date +%s) - 1735689600 ))}
 [[ $version =~ ^[0-9]+$ ]] || { echo "XIP_RUNTIME_VERSION must be a number (got $version)" >&2; exit 2; }
 for api in api/*.API.md modules/*/API.md crates/*/API.md; do
@@ -106,8 +92,24 @@ for api in api/*.API.md modules/*/API.md crates/*/API.md; do
         crates/*) name=$(basename "$(dirname "$api")") ;;
         *) name=$(basename "$(dirname "$api")"); name=${name#mod_} ;;
     esac
-    mkdir -p "target/schemas/xip-$name/$version"
-    "$gen" --api "$api" --out-tools "target/schemas/xip-$name/$version/tools.json"
+    dest="target/schemas/xip-$name/$version"
+    mkdir -p "$dest"
+    if [ -n "${layout:-}" ] && [ -f "$layout" ]; then
+        "$gen" --api "$api" --rustdoc "$layout" --pointer-width 4 \
+            --out-api-cbor "$dest/api.cbor" \
+            --out-tools "$dest/tools.json" \
+            --out-schema "$dest/schema.json"
+    else
+        "$gen" --api "$api" \
+            --out-tools "$dest/tools.json" \
+            --out-schema "$dest/schema.json"
+        "$gen" --api "$api" --out-api-cbor "$dest/api.cbor" >/dev/null 2>&1 || true
+    fi
+    cp "$api" "$dest/API.md"
 done
 mkdir -p "target/schemas/lmesh/$version"
 cp crates/dmesh-cli/schemas/lmesh/tools.json "target/schemas/lmesh/$version/tools.json"
+if command -v mesh-schema >/dev/null; then
+    mesh-schema import --force --component lmesh --version "$version" \
+        --dir "target/schemas" "target/schemas/lmesh/$version/tools.json" >/dev/null
+fi

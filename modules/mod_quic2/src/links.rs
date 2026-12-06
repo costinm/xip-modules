@@ -7,7 +7,7 @@ use quic_link::{
 };
 use quic_mux::{PacketPool, PoolPacket, StreamPriority};
 pub use quic_mux::OWNER_ASSOC;
-use xip_abi::{Hw, ERR_AGAIN, ERR_ARG, ERR_BUSY, PKT_HEADROOM, PKT_MAX};
+use xip_abi::{Hw, ERR_AGAIN, ERR_ARG, ERR_BUSY, ERR_NOTFOUND, PKT_HEADROOM, PKT_MAX};
 
 use crate::pool::{XipPacket, XipPool};
 
@@ -98,6 +98,7 @@ pub struct PeerRoute {
     pub active: bool,
     pub link: u32,
     pub token: u64,
+    pub mtu: u16,
 }
 
 pub(crate) struct TcpSocketBearer {
@@ -429,12 +430,18 @@ impl Quic2Drivers {
     pub fn flush_outbound_for_slot(
         &mut self,
         assoc: &mut QuicLinkAssoc<XipPacket>,
-        udp_peer: PeerRoute,
-        serial_peer: PeerRoute,
+        udp_peer: &mut PeerRoute,
+        serial_peer: &mut PeerRoute,
         allow_tcp: bool,
         now_us: u64,
-    ) {
-        while let Some(out) = assoc.pop_outbound_packet() {
+    ) -> Option<i32> {
+        let mut last_err = None;
+        let mut budget = 32usize;
+        while budget > 0 {
+            let Some(out) = assoc.pop_outbound_packet() else {
+                break;
+            };
+            budget -= 1;
             if allow_tcp {
                 if let Some(idx) = self.tcp.iter().position(|t| t.link_id == out.link_id) {
                     if self.tcp[idx].tx_inflight_pkt_num.is_none()
@@ -451,7 +458,8 @@ impl Quic2Drivers {
                                     .pending_tx
                                     .push((out.packet_number, returned));
                             }
-                            Err((_rc, _dropped)) => {
+                            Err((rc, _dropped)) => {
+                                last_err = Some(rc);
                                 let dead = self.tcp[idx].socket;
                                 assoc.on_driver_complete(
                                     out.link_id,
@@ -479,18 +487,23 @@ impl Quic2Drivers {
             }
 
             let peer = match out.link_id {
-                LINK_UDP if udp_peer.active => udp_peer,
-                LINK_SERIAL if serial_peer.active => serial_peer,
-                _ if udp_peer.active => udp_peer,
-                _ if serial_peer.active => serial_peer,
+                LINK_UDP if udp_peer.active => *udp_peer,
+                LINK_SERIAL if serial_peer.active => *serial_peer,
+                _ if udp_peer.active => *udp_peer,
+                _ if serial_peer.active => *serial_peer,
                 _ => {
+                    if let Some(l) = assoc.link_mut(out.link_id) {
+                        l.driver_ready = false;
+                        l.enabled = false;
+                    }
                     assoc.on_driver_complete(
                         out.link_id,
                         out.packet_number,
                         LinkTxOutcome::Failed,
                         now_us,
                     );
-                    continue;
+                    last_err = Some(ERR_NOTFOUND);
+                    break;
                 }
             };
             match self.send_datagram_link(peer, out.packet) {
@@ -502,16 +515,45 @@ impl Quic2Drivers {
                         now_us,
                     );
                 }
-                Err(_) => {
+                Err(rc) => {
+                    last_err = Some(rc);
+                    // Pause the failing link BEFORE `on_driver_complete(Failed)` so
+                    // `flush_pending_retransmits()` never loops synchronously on the same
+                    // link (which previously starved the single-threaded `xip` task WDT).
+                    if let Some(l) = assoc.link_mut(out.link_id) {
+                        l.driver_ready = false;
+                        if rc == ERR_NOTFOUND {
+                            l.enabled = false;
+                        }
+                    }
+                    if rc == ERR_NOTFOUND {
+                        if udp_peer.active
+                            && udp_peer.link == peer.link
+                            && udp_peer.token == peer.token
+                        {
+                            udp_peer.active = false;
+                        }
+                        if serial_peer.active
+                            && serial_peer.link == peer.link
+                            && serial_peer.token == peer.token
+                        {
+                            serial_peer.active = false;
+                        }
+                    }
                     assoc.on_driver_complete(
                         out.link_id,
                         out.packet_number,
                         LinkTxOutcome::Failed,
                         now_us,
                     );
+                    if rc == ERR_NOTFOUND {
+                        assoc.fail_link(out.link_id, false, now_us);
+                    }
+                    break;
                 }
             }
         }
+        last_err
     }
 
     fn send_datagram_link(&mut self, peer: PeerRoute, mut pkt: XipPacket) -> Result<(), i32> {

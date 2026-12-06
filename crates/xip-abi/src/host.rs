@@ -2,32 +2,8 @@
 
 use core::ffi::c_void;
 
-pub const ABI_VERSION: u32 = 4;
-
-/// Success.
-pub const OK: i32 = 0;
-/// Invalid argument.
-pub const ERR_ARG: i32 = -1;
-/// The host does not implement this call (or the pin or bus is not allowed).
-pub const ERR_UNSUPPORTED: i32 = -2;
-/// The peripheral failed.
-pub const ERR_IO: i32 = -3;
-/// A bounded wait expired.
-pub const ERR_TIMEOUT: i32 = -4;
-/// The resource is in use (pin owned by another module, no free handle, previous request not yet dispatched).
-pub const ERR_BUSY: i32 = -5;
-/// Out of memory.
-pub const ERR_NOMEM: i32 = -6;
-/// No such setting, handle or service.
-pub const ERR_NOTFOUND: i32 = -7;
-/// The buffer is too small (`*len` says how much is needed).
-pub const ERR_SIZE: i32 = -8;
-/// A module ended holding managed memory (`mem_alloc`: not recoverable, the slot needs a reboot to be replaced). The stop is reported as failed.
-pub const ERR_LEAK: i32 = -9;
-/// A nonblocking socket operation would block; wait for another readiness event.
-pub const ERR_AGAIN: i32 = -10;
-/// A signature or authentication tag did not verify.
-pub const ERR_AUTH: i32 = -11;
+// Core ABI_VERSION, OK/ERR_*, PKT_*, ADDR_*, EV_* and Event live in `mesh-api` (`crates/mesh-api/src/abi.rs`)
+// and are re-exported from the crate root.
 
 // HOST: Methods of component 0, which only the host uses. A module's own components are 1 and up.
 /// The host's component number.
@@ -92,27 +68,6 @@ pub const ALARM_FLEXIBLE: u32 = 1;
 pub const ALARM_CONNECTED: u32 = 2;
 /// Also deliver `HOST_WAKE` whenever a wake window opens (a module that batches its work on windows).
 pub const ALARM_WINDOW: u32 = 4;
-
-// PKT: Packets: the unit of every message between modules, and between a module and the application. A packet is a fixed buffer from the host's pool with room in front of the payload for whoever frames it next (a network header, an envelope) and behind it for a tag; a module writes only the payload window. The numbers are the contract of every host, whatever its pool (the C pool of this repository, QUIC-lite's pool in a Rust host): see `docs/packets.md`.
-/// Ethernet II + IPv6 + UDP require 62 bytes (66 with one VLAN tag), within this reserve.
-/// Bytes in front of the payload window: 80 for link and relay headers, 13 short header, 3 frame header, 36 tagged-CBOR envelope, rounded up to 16.
-pub const PKT_HEADROOM: u32 = 144;
-/// Largest payload a module can write or send. Larger records are refused with `ERR_SIZE`.
-pub const PKT_MAX: u32 = 1500;
-/// Smallest pool slot that holds `HEADROOM`, `MAX` and a 60-byte tail (AEAD tag, FCS).
-pub const PKT_SLOT_MIN: u32 = 1704;
-
-// ADDR: Where a packet is sent. A module is addressed by its component (the slot tag), which is also the `from` of what it sends.
-/// The application (its packet hook). As `from`: the message came from the application, or the sender cannot be answered.
-pub const ADDR_MAIN: u32 = 0;
-/// The first address of a link (`link` component): `ADDR_LINK + n`. Frames arrive `from` it, and `send` to it transmits. It is below 2^31 so that
-/// `link.open` can return an address like a result, positive, and an error stays negative. Module addresses (component numbers) are below it.
-pub const ADDR_LINK: u32 = 0x4000_0000;
-/// `send` to this address hands the runtime a CBOR envelope `{1: component, 2: method, 3: id, 5: fields}` to dispatch, the way it dispatches a 0x444d0002 datagram: parsed
-/// by the runtime, delivered to the module of the component (or to the sys module, the native fallback, for a native component) as an ordinary request (`CALL_ENVELOPE`), with `from` the
-/// sender and `id` the `id` argument of the `send`. The answer comes back to the sender as a message from the module, wrapped as `{1, 2, 3, 6: result}` or `{.., 7: error}`,
-/// with the request's component and method and the same `id`. `ERR_ARG` if it is not a valid request envelope, `ERR_NOTFOUND` if no module serves it.
-pub const ADDR_ENVELOPE: u32 = 0x3fff_fff0;
 
 // SOCKET_MODE: `SOCKET_MODE`
 /// Readiness callback; the module calls nonblocking `socket_read` or `socket_write`.
@@ -217,9 +172,14 @@ pub struct Call {
     pub src_ip: [u8; 16],
     pub src_port: u16,
     pub src_scope: u32,
+    /// Logical context/flow slot identifier for per-context parallel execution (`0` on legacy hosts).
+    /// Appended: a host with a shorter `size` does not have it.
+    pub context_id: u32,
+    /// Context generation counter (stale events with mismatched generation may be dropped).
+    pub generation: u32,
 }
 #[cfg(target_pointer_width = "32")]
-const _: () = assert!(core::mem::size_of::<Call>() == 88);
+const _: () = assert!(core::mem::size_of::<Call>() == 96);
 
 /// first 64 bytes of a module image
 #[repr(C, packed)]

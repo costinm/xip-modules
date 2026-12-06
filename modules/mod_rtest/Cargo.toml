@@ -18,12 +18,6 @@ quic-tools = { git = "https://github.com/costinm/ssh-mesh", default-features = f
 quic-tools = { git = "https://github.com/costinm/ssh-mesh", default-features = false, features = ["tokio"] }
 tokio = { version = "1", default-features = false, features = ["io-util", "macros", "rt"] }
 
-[patch."https://github.com/costinm/ssh-mesh"]
-mesh-api = { path = "../../../rust/ssh-mesh/crates/mesh-api" }
-quic-base = { path = "../../../rust/ssh-mesh/crates/quic-base" }
-quic-mux = { path = "../../../rust/ssh-mesh/crates/quic-mux" }
-quic-tools = { path = "../../../rust/ssh-mesh/crates/quic-tools" }
-
 [package.metadata]
 # Options for tools/mkmod.py (scripts/build.sh). 
 mkmod = "--stack 4096 --state 512 --port 3 --stream 3 --wire 8"

@@ -568,10 +568,10 @@ def translate_v2(ir_text: str, only_kernels: list[str] | None = None) -> tuple[s
                         hname = "llvm_" + callee[len("@llvm."):].replace(".", "_")
                         out_lines.append(f"    {vm.get(lhs)} = {hname}({', '.join(vals)});")
                         continue
-                    if callee in ("@llvm.bswap.i32", "@llvm.bswap.i64"):
-                        ity = "i32" if callee.endswith(".i32") else "i64"
+                    if callee in ("@llvm.bswap.i16", "@llvm.bswap.i32", "@llvm.bswap.i64"):
+                        ity = "i16" if callee.endswith(".i16") else ("i32" if callee.endswith(".i32") else "i64")
                         _, xv = ir2c.clean_param_attrs_or_val(raw_args[0], ts)
-                        hname = "llvm_bswap_u32" if ity == "i32" else "llvm_bswap_u64"
+                        hname = "llvm_bswap_u16" if ity == "i16" else ("llvm_bswap_u32" if ity == "i32" else "llvm_bswap_u64")
                         out_lines.append(f"    {vm.get(lhs)} = {hname}({fmt_val(ity, xv, vm)});")
                         continue
                     if callee in ("@llvm.ctlz.i32", "@llvm.ctlz.i64", "@llvm.cttz.i32", "@llvm.cttz.i64"):
@@ -823,6 +823,7 @@ def translate_v2(ir_text: str, only_kernels: list[str] | None = None) -> tuple[s
         "static inline uint llvm_fshr_i32(uint a, uint b, uint s) { uint sh = s & 31U; return sh == 0U ? b : ((b >> sh) | (a << (32U - sh))); }",
         "static inline ulong llvm_fshl_i64(ulong a, ulong b, ulong s) { ulong sh = s & 63UL; return sh == 0UL ? a : ((a << sh) | (b >> (64UL - sh))); }",
         "static inline ulong llvm_fshr_i64(ulong a, ulong b, ulong s) { ulong sh = s & 63UL; return sh == 0UL ? b : ((b >> sh) | (a << (64UL - sh))); }",
+        "static inline ushort llvm_bswap_u16(ushort x) { return (ushort)(((x & 0x00ffU) << 8) | ((x & 0xff00U) >> 8)); }",
         "static inline uint llvm_bswap_u32(uint x) { return ((x & 0x000000ffU) << 24) | ((x & 0x0000ff00U) << 8) | ((x & 0x00ff0000U) >> 8) | ((x & 0xff000000U) >> 24); }",
         "static inline ulong llvm_bswap_u64(ulong x) { return ((x & 0x00000000000000ffUL) << 56) | ((x & 0x000000000000ff00UL) << 40) | ((x & 0x0000000000ff0000UL) << 24) | ((x & 0x00000000ff000000UL) << 8) | ((x & 0x000000ff00000000UL) >> 8) | ((x & 0x0000ff0000000000UL) >> 24) | ((x & 0x00ff000000000000UL) >> 40) | ((x & 0xff00000000000000UL) >> 56); }",
         "static inline uint llvm_ctlz_u32(uint x) { return x == 0U ? 32U : (uint)clz(x); }",

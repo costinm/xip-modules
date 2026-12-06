@@ -10,13 +10,147 @@
 //! Never hardcodes any board name, serial path, MAC, or IP address.
 
 use dmesh_cli::{
-    mux_cli::{
-        MuxClientTarget, PPP_MUX_MTU, ProbeDirection, ProbeServiceRequest, TokioMuxConfig,
-        connect_mux_client, mux_exchange, mux_probe,
-    },
     run_dmesh_cli_args,
     xip_wire::{Event, Reader, XipPort, encode_record, unwrap_answer, wrap_request},
 };
+use mux_helper::{
+    MuxClientTarget, PPP_MUX_MTU, ProbeDirection, ProbeServiceRequest, TokioMuxConfig,
+    connect_mux_client, mux_exchange, mux_probe,
+};
+
+mod mux_helper {
+    use dmesh_cli::xip_wire::{Event, PORT_MUX, Reader, XipPort, encode_record};
+    pub use quic_mux::{TokioMux, TokioMuxAcceptor, TokioMuxConfig};
+    pub use quic_tools::{
+        PROBE_REQUEST_MAX, ProbeDirection, ProbeServiceRequest, StreamProbeResult,
+        encode_probe_handler_request, stream_client,
+    };
+    use std::net::SocketAddr;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    use tokio::sync::mpsc;
+
+    pub const PPP_MUX_MTU: usize = 1500;
+
+    #[derive(Clone, Debug, Default)]
+    pub struct MuxClientTarget {
+        pub tcp: Option<SocketAddr>,
+        pub uds: Option<PathBuf>,
+        pub serial: Option<String>,
+        pub baud: Option<u32>,
+    }
+
+    pub struct SerialMuxGuard {
+        stop: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<Result<(), String>>>,
+    }
+
+    impl SerialMuxGuard {
+        pub fn shutdown(&mut self) -> Result<(), String> {
+            self.stop.store(true, Ordering::Release);
+            if let Some(handle) = self.handle.take() {
+                return handle
+                    .join()
+                    .map_err(|_| "serial mux thread panicked".to_owned())?;
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for SerialMuxGuard {
+        fn drop(&mut self) {
+            let _ = self.shutdown();
+        }
+    }
+
+    pub async fn connect_mux_client(
+        target: &MuxClientTarget,
+        cfg: TokioMuxConfig,
+    ) -> Result<(TokioMux, TokioMuxAcceptor, Option<SerialMuxGuard>), String> {
+        if let Some(addr) = target.tcp {
+            let stream = tokio::net::TcpStream::connect(addr)
+                .await
+                .map_err(|e| e.to_string())?;
+            let _ = stream.set_nodelay(true);
+            let (mux, acc) = TokioMux::client(stream, cfg);
+            return Ok((mux, acc, None));
+        }
+        if let Some(path) = &target.uds {
+            let stream = tokio::net::UnixStream::connect(path)
+                .await
+                .map_err(|e| e.to_string())?;
+            let (mux, acc) = TokioMux::client(stream, cfg);
+            return Ok((mux, acc, None));
+        }
+        if let Some(serial_path) = &target.serial {
+            let mut port = XipPort::open_baud(serial_path, target.baud).map_err(|e| e.to_string())?;
+            let (to_link_tx, mut to_link_rx) = mpsc::channel::<Vec<u8>>(64);
+            let (from_link_tx, from_link_rx) = mpsc::channel::<Vec<u8>>(64);
+            let (mux, acc) = TokioMux::spawn(true, cfg);
+            mux.add_packet_link(to_link_tx, from_link_rx, PPP_MUX_MTU, 10);
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_flag = stop.clone();
+            let handle = std::thread::spawn(move || -> Result<(), String> {
+                let mut reader = Reader::default();
+                while !stop_flag.load(Ordering::Acquire) {
+                    let mut progress = false;
+                    while let Ok(frame) = to_link_rx.try_recv() {
+                        port.write_all(&encode_record(PORT_MUX, &frame))
+                            .map_err(|e| e.to_string())?;
+                        progress = true;
+                    }
+                    let bytes = port.read().map_err(|e| e.to_string())?;
+                    if !bytes.is_empty() {
+                        progress = true;
+                        for ev in reader.feed(&bytes) {
+                            if let Event::Record(PORT_MUX, data) = ev
+                                && from_link_tx.blocking_send(data).is_err()
+                            {
+                                return Ok(());
+                            }
+                        }
+                        reader.take_text();
+                    }
+                    if !progress {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+                Ok(())
+            });
+            return Ok((
+                mux,
+                acc,
+                Some(SerialMuxGuard {
+                    stop,
+                    handle: Some(handle),
+                }),
+            ));
+        }
+        Err("MuxClientTarget requires tcp, uds, or serial".into())
+    }
+
+    pub async fn mux_exchange(mux: &TokioMux, payload: &[u8]) -> Result<Vec<u8>, String> {
+        let mut stream = mux.open_bidi().await.map_err(|e| e.to_string())?;
+        stream_client::exchange(&mut stream, &[payload])
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn mux_probe(
+        mux: &TokioMux,
+        request: ProbeServiceRequest,
+        request_id: u64,
+    ) -> Result<StreamProbeResult, String> {
+        let mut header = [0_u8; PROBE_REQUEST_MAX];
+        let len = encode_probe_handler_request(request, request_id, &mut header)
+            .ok_or_else(|| "probe header overflow".to_owned())?;
+        stream_client::probe_mux(mux, &header[..len], request)
+            .await
+            .map_err(|e| e.to_string())
+    }
+}
 use quic_tools::{ProbeResponseReader, encode_probe_handler_request};
 use quic_base::wire::StreamPacketPlan;
 use quic_link::{

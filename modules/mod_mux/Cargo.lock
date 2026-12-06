@@ -32,3 +32,6 @@ dependencies = [
 [[package]]
 name = "xip-abi"
 version = "0.1.0"
+dependencies = [
+ "mesh-api",
+]

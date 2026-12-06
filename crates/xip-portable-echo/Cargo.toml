@@ -1,0 +1,20 @@
+[package]
+name = "xip-portable-echo"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[lib]
+crate-type = ["rlib"]
+
+[features]
+default = []
+gpu = ["xip-abi/gpu"]
+flat-image = []
+
+[[bin]]
+name = "mod_echo"
+required-features = ["flat-image"]
+
+[dependencies]
+xip-abi = { path = "../xip-abi", default-features = false }

@@ -1,10 +1,6 @@
 //! Managed master files and the device-side configuration commit marker.
 use super::*;
-use std::{
-    io::Read,
-    net::{TcpStream, ToSocketAddrs},
-    time::Duration,
-};
+use std::{io::Read, time::Duration};
 
 pub const EPOCH_FILE: &str = "cfg_ep";
 const MAX_FILE: u32 = 65504;
@@ -39,24 +35,12 @@ pub struct ManagedFile {
     pub sha256: String,
 }
 
-pub(super) fn request(endpoint: &str, method: u32, fields: &[u8]) -> Result<TcpStream, String> {
-    let address = endpoint
-        .strip_prefix("tcp://")
-        .ok_or("expected tcp://HOST:PORT")?;
-    let mut stream = None;
-    for address in address.to_socket_addrs().map_err(|e| e.to_string())? {
-        if let Ok(s) = TcpStream::connect_timeout(&address, Duration::from_secs(5)) {
-            stream = Some(s);
-            break;
-        }
-    }
-    let mut stream = stream.ok_or("cannot connect to mod_flash")?;
-    stream
-        .set_read_timeout(Some(Duration::from_secs(60)))
-        .map_err(|e| e.to_string())?;
-    stream
-        .set_write_timeout(Some(Duration::from_secs(5)))
-        .map_err(|e| e.to_string())?;
+pub(super) fn request(
+    endpoint: &str,
+    method: u32,
+    fields: &[u8],
+) -> Result<crate::tcp::FlashStream, String> {
+    let mut stream = crate::tcp::FlashStream::connect(endpoint, Duration::from_secs(5))?;
     let mut e = minicbor::Encoder::new(Vec::new());
     e.map(4)
         .unwrap()
@@ -77,9 +61,10 @@ pub(super) fn request(endpoint: &str, method: u32, fields: &[u8]) -> Result<TcpS
     let mut envelope = e.into_writer();
     envelope.extend_from_slice(fields);
     stream.write_all(&envelope).map_err(|e| e.to_string())?;
+    stream.flush().map_err(|e| e.to_string())?;
     Ok(stream)
 }
-pub(super) fn metadata(stream: &mut TcpStream) -> Result<serde_json::Value, String> {
+pub(super) fn metadata(stream: &mut crate::tcp::FlashStream) -> Result<serde_json::Value, String> {
     let mut bytes = Vec::new();
     loop {
         let mut byte = [0];

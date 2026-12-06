@@ -15,7 +15,7 @@ env:
   # CI uses locked tool dependencies, never sibling development checkouts.
   XIP_NIX_LOCKED: '1'
   CARGO_TARGET_DIR: ${{ github.workspace }}/target/ci-host
-  MESH_TOOLS: ${{ github.workspace }}/crates/dmesh-cli/schemas/lmesh/tools.json
+  MESH_SCHEMA_DIR: ${{ github.workspace }}/target/schemas
 
 jobs:
   host-tests:

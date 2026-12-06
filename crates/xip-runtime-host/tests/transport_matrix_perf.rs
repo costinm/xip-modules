@@ -13,7 +13,7 @@
 
 mod common;
 use common::module;
-use dmesh_cli::mux_cli::{
+use common::mux_test::{
     MuxClientTarget, PPP_MUX_MTU, ProbeDirection, ProbeServiceRequest, TokioMux, TokioMuxConfig,
     connect_mux_client, mux_exchange, mux_probe,
 };

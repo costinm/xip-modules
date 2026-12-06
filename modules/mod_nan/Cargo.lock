@@ -407,12 +407,35 @@ checksum = "ccf3ec651a847eb01de73ccad15eb7d99f80485de043efb2f370cd654f4ea44b"
 [[package]]
 name = "xip-abi"
 version = "0.1.0"
+dependencies = [
+ "mesh-api",
+]
 
 [[package]]
 name = "zeroize"
 version = "1.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e13084392c5e4bc371903e2935a5eaeed24905a7511356b883835e18a78f6879"
+
+[[patch.unused]]
+name = "lmesh"
+version = "0.0.1"
+
+[[patch.unused]]
+name = "mesh-uart"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "uart-codec"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "mesh"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "micro-cel"
+version = "0.1.0"
 
 [[patch.unused]]
 name = "quic-base"
@@ -423,5 +446,17 @@ name = "quic-link"
 version = "0.1.0"
 
 [[patch.unused]]
+name = "quic-mux"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "quic-relay"
+version = "0.1.0"
+
+[[patch.unused]]
 name = "quic-tools"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "ssh-mesh"
 version = "0.1.0"

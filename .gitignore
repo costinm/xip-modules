@@ -4,5 +4,6 @@ build/
 sdkconfig
 sdkconfig.old
 target/
+/.cargo/config.toml
 /notes
 fw

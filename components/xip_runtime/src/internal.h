@@ -61,7 +61,7 @@ bool xip_serial_usb_selected(void);
 /* A worker event. Interrupts, alarm timers and other tasks only ever queue these; module code runs on the worker. */
 /* the id of a request a task waits for (xip_instance_request): the answer is a message to the application that carries it */
 #define XIP_REQUEST_ID 0x5249440000000001ull
-enum { XIP_EV_CALL = 1, XIP_EV_REQUEST, XIP_EV_START, XIP_EV_ALARM, XIP_EV_NETWORK, XIP_EV_WAKE, XIP_EV_PACKET, XIP_EV_WIFI, XIP_EV_IO, XIP_EV_LINK, XIP_EV_SLEEP };
+enum { XIP_EV_CALL = 1, XIP_EV_REQ, XIP_EV_START, XIP_EV_ALARM, XIP_EV_NETWORK, XIP_EV_WAKE, XIP_EV_PACKET, XIP_EV_WIFI, XIP_EV_IO, XIP_EV_LINK, XIP_EV_SLEEP };
 typedef struct {
     uint8_t kind;
     uint32_t inst;                /* instance id (not a pointer: the instance may be gone by the time it is read) */

@@ -25,9 +25,13 @@ cpus="${1:-all}"
 part="${2:-all}"
 [[ $# -le 2 ]] || { echo "usage: scripts/build.sh [CHIP|all|host] [PART]" >&2; exit 2; }
 build_host() {
+    local locked=(--locked)
+    if [[ -f .cargo/config.toml ]] && grep -q '^# BEGIN LOCAL DEV OVERRIDE$' .cargo/config.toml 2>/dev/null; then
+        locked=()
+    fi
     if [[ $1 == all || $1 == cli ]]; then scripts/build-cli.sh; fi
     if [[ $1 == all || $1 == runtime ]]; then
-        cargo build --locked --manifest-path crates/xip-runtime-host/Cargo.toml --bin xip-host
+        cargo build "${locked[@]}" --manifest-path crates/xip-runtime-host/Cargo.toml --bin xip-host
     fi
     if [[ $1 == all || $1 == modules ]]; then scripts/build-host-modules.sh; fi
 }

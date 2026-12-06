@@ -73,6 +73,8 @@ fn invoke(sh: &Shared, t: Target, event: i32, data: &[u8]) -> i32 {
         src_ip: [0; 16],
         src_port: 0,
         src_scope: 0,
+        context_id: 0,
+        generation: 0,
     };
     me.run(&c)
 }

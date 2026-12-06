@@ -2529,7 +2529,7 @@ static void worker(void *arg)
                 settle(in, dispatch(in, ev.component, ev.method, ev.value, 0, NULL, 0));
             }
             break;
-        case XIP_EV_REQUEST: handle_request(in, &ev); break;
+        case XIP_EV_REQ: handle_request(in, &ev); break;
         case XIP_EV_LINK: {
             xip_call call = {.size = sizeof(call), .component = ev.component, .method = ev.method, .value = ev.value, .from = ev.from,
                                 .id = ev.id, .flags = ev.flags};
@@ -2796,7 +2796,7 @@ static int post_locked_copy(struct xip_instance *in, int component, int method, 
     }
     portEXIT_CRITICAL(&registry_lock);
     if (rc) return rc;
-    xip_event_t ev = {.kind = XIP_EV_REQUEST, .inst = id, .component = component, .method = method};
+    xip_event_t ev = {.kind = XIP_EV_REQ, .inst = id, .component = component, .method = method};
     if (xQueueSend(worker_queue, &ev, 0) != pdTRUE) {
         portENTER_CRITICAL(&registry_lock);
         if (known_locked(in)) { in->inbox_full = false; if (sem) in->waiter_sem = NULL; }
