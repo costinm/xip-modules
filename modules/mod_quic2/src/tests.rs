@@ -1,19 +1,18 @@
 use super::*;
 use core::ffi::{c_char, c_int, c_void, CStr};
 use links::{serial_link_profile, tcp_link_profile, udp_link_profile, LINK_TCP_BASE};
-use quic_base::{StaticPacketLease, StaticPacketPool};
+use quic_base::{StaticPacketLease, StaticPool};
+use quic_link::{
+    decode_tls_record_header, encode_tls_record_header, TLS_RECORD_HEADER_LEN,
+};
 use quic_mux::{
     AssociationBrokenReason, AssociationId, MuxCallbacks, PacketPool, PoolPacket, QuicMux, RxMeta,
     RxOutcome, RxStreamChunk, StreamCloseReason, StreamError, StreamId, TxStreamData,
 };
 use std::collections::{BTreeMap, VecDeque};
 use std::{boxed::Box, vec, vec::Vec};
-use xip_abi::{
-    cbor, Call, Crypto, Host, Identity, PacketPoolInfo, Stream, StreamPacket, ABI_VERSION,
-    ADDR_LINK, CALL_LINK, CRYPTO_VERSION, ERR_AGAIN, ERR_ARG, ERR_AUTH, ERR_BUSY, ERR_NOTFOUND,
-    ERR_UNSUPPORTED, HOST_COMPONENT, HOST_START, HOST_STOP, IDENTITY_VERSION, PKT_HEADROOM,
-    PKT_MAX, PKT_SLOT_MIN, SOCKET_EVENT_OPEN, SOCKET_EVENT_READABLE, SOCKET_EVENT_WRITE_DONE, STREAM_VERSION,
-};
+use fval::compat as cbor;
+use xip_abi::{Call, Crypto, Host, Identity, PacketPoolInfo, Stream, StreamPacket, ABI_VERSION, ADDR_LINK, CALL_LINK, CRYPTO_VERSION, ERR_AGAIN, ERR_ARG, ERR_AUTH, ERR_BUSY, ERR_NOTFOUND, ERR_UNSUPPORTED, HOST_COMPONENT, HOST_START, HOST_STOP, IDENTITY_VERSION, PKT_HEADROOM, PKT_MAX, PKT_SLOT_MIN, SOCKET_EVENT_OPEN, SOCKET_EVENT_READABLE, SOCKET_EVENT_WRITE_DONE, STREAM_VERSION};
 
 struct Slot {
     bytes: Box<[u8]>,
@@ -812,7 +811,7 @@ fn quic2_multiplexed_streams_across_serial_and_tcp() {
 
     assert_eq!(call_host(&mut state, &host, HOST_START), 0);
 
-    let pool: StaticPacketPool<32> = StaticPacketPool::new();
+    let pool: StaticPool<32> = StaticPool::new();
     let mut client_mux = QuicMux::new(&pool, embedded_mux_limits());
     client_mux.add_association(OWNER_ASSOC, true).unwrap();
     let mut client_assoc: QuicLinkAssoc<StaticPacketLease<'_, 32>> =
@@ -898,11 +897,10 @@ fn quic2_multiplexed_streams_across_serial_and_tcp() {
         )
         .unwrap();
     while let Some(out) = client_assoc.pop_outbound_packet() {
-        fake.sockets
-            .get_mut(&sock_id)
-            .unwrap()
-            .rx_bytes
-            .extend(out.packet.bytes());
+        let tls_hdr = encode_tls_record_header(out.packet.bytes().len()).unwrap();
+        let rx_bytes = &mut fake.sockets.get_mut(&sock_id).unwrap().rx_bytes;
+        rx_bytes.extend(tls_hdr);
+        rx_bytes.extend(out.packet.bytes());
     }
     assert_eq!(
         call_socket(&mut state, &host, sock_id, SOCKET_EVENT_READABLE),
@@ -919,8 +917,12 @@ fn quic2_multiplexed_streams_across_serial_and_tcp() {
             call_socket(&mut state, &host, sock_id, SOCKET_EVENT_WRITE_DONE),
             0
         );
+        let payload_len = decode_tls_record_header(&wire, PKT_MAX as usize)
+            .unwrap()
+            .unwrap();
+        assert_eq!(wire.len(), TLS_RECORD_HEADER_LEN + payload_len);
         let mut p = (&pool).alloc().unwrap();
-        p.append(&wire).unwrap();
+        p.append(&wire[TLS_RECORD_HEADER_LEN..]).unwrap();
         let demux = client_assoc.receive_packet(tcp_lid, p, 3_000).unwrap();
         if let Some(mux_pkt) = demux.mux_packet {
             client_mux
@@ -1004,7 +1006,7 @@ fn quic2_resets_idle_association_for_fresh_client_pn1_epoch() {
     };
 
     // First client session at pn=1, StreamId(0).
-    let pool1: StaticPacketPool<32> = StaticPacketPool::new();
+    let pool1: StaticPool<32> = StaticPool::new();
     let mut c1_mux = QuicMux::new(&pool1, embedded_mux_limits());
     c1_mux.add_association(OWNER_ASSOC, true).unwrap();
     let mut c1_assoc: QuicLinkAssoc<StaticPacketLease<'_, 32>> =
@@ -1026,7 +1028,7 @@ fn quic2_resets_idle_association_for_fresh_client_pn1_epoch() {
     fake.link_tx.clear();
 
     // Fresh client session restarts at pn=1, StreamId(0) without calling quic2.reset.
-    let pool2: StaticPacketPool<32> = StaticPacketPool::new();
+    let pool2: StaticPool<32> = StaticPool::new();
     let mut c2_mux = QuicMux::new(&pool2, embedded_mux_limits());
     c2_mux.add_association(OWNER_ASSOC, true).unwrap();
     let mut c2_assoc: QuicLinkAssoc<StaticPacketLease<'_, 32>> =
@@ -1067,7 +1069,7 @@ fn quic2_resets_idle_association_when_fresh_client_pn1_is_dropped() {
     };
 
     // First client session uses pn=1 and pn=2 so rx_ack_ranges contains both 1 and 2.
-    let pool1: StaticPacketPool<32> = StaticPacketPool::new();
+    let pool1: StaticPool<32> = StaticPool::new();
     let mut c1_mux = QuicMux::new(&pool1, embedded_mux_limits());
     c1_mux.add_association(OWNER_ASSOC, true).unwrap();
     let mut c1_assoc: QuicLinkAssoc<StaticPacketLease<'_, 32>> =
@@ -1100,7 +1102,7 @@ fn quic2_resets_idle_association_when_fresh_client_pn1_is_dropped() {
     fake.now_us += 50_000;
 
     // Second client session opens StreamId(0), drops pn=1, and retransmits StreamId(0) offset 0 as pn=2.
-    let pool2: StaticPacketPool<32> = StaticPacketPool::new();
+    let pool2: StaticPool<32> = StaticPool::new();
     let mut c2_mux = QuicMux::new(&pool2, embedded_mux_limits());
     c2_mux.add_association(OWNER_ASSOC, true).unwrap();
     let mut c2_assoc: QuicLinkAssoc<StaticPacketLease<'_, 32>> =
@@ -1183,7 +1185,7 @@ fn initial_handshake_and_coalesced_stream_on_esp32() {
     };
 
     let client_cid = ConnectionId::new(7).unwrap();
-    let pool: StaticPacketPool<32> = StaticPacketPool::new();
+    let pool: StaticPool<32> = StaticPool::new();
     let mut c_mux = QuicMux::new(&pool, embedded_mux_limits());
     c_mux.add_association(OWNER_ASSOC, true).unwrap();
     let mut c_assoc: QuicLinkAssoc<StaticPacketLease<'_, 32>> =
@@ -1310,7 +1312,7 @@ fn single_owner_assoc_rejects_when_busy_and_replaces_when_idle() {
     };
 
     // Owner Client A (`client_cid = 7`, route token `0x101`) opens a stream on slot 0.
-    let pool_a: StaticPacketPool<32> = StaticPacketPool::new();
+    let pool_a: StaticPool<32> = StaticPool::new();
     let mut mux_a = QuicMux::new(&pool_a, embedded_mux_limits());
     mux_a.add_association(OWNER_ASSOC, true).unwrap();
     let mut assoc_a: QuicLinkAssoc<StaticPacketLease<'_, 32>> =
@@ -1329,7 +1331,7 @@ fn single_owner_assoc_rejects_when_busy_and_replaces_when_idle() {
     assert_eq!(fake.consumers[&1].received, b"peer-a");
 
     // Client B (`client_cid = 9`, route token `0x202`) arrives while Client A still has an open stream -> ERR_BUSY.
-    let pool_b: StaticPacketPool<32> = StaticPacketPool::new();
+    let pool_b: StaticPool<32> = StaticPool::new();
     let mut mux_b = QuicMux::new(&pool_b, embedded_mux_limits());
     mux_b.add_association(OWNER_ASSOC, true).unwrap();
     let mut assoc_b: QuicLinkAssoc<StaticPacketLease<'_, 32>> =
@@ -1440,7 +1442,7 @@ fn phase_a_psa_crypto_and_per_link_optional_encryption_on_esp32() {
     };
 
     // Part 1: PPP serial (`LINK_SERIAL`) must NEVER encrypt even when `node_secret` is configured!
-    let pool0: StaticPacketPool<32> = StaticPacketPool::new();
+    let pool0: StaticPool<32> = StaticPool::new();
     let mut m0 = QuicMux::new(&pool0, embedded_mux_limits());
     m0.add_association(OWNER_ASSOC, true).unwrap();
     let mut a0: QuicLinkAssoc<StaticPacketLease<'_, 32>> = QuicLinkAssoc::new(default_assoc_config());
@@ -1487,7 +1489,7 @@ fn phase_a_psa_crypto_and_per_link_optional_encryption_on_esp32() {
 
     // Part 2: Pre-keyed ShortHeader-only PSA AES-128-GCM over Wi-Fi/UDP (`LINK_UDP`, `encrypt: true`).
     let owner_api_key = derive_peer_api_key_with(&psa_provider, &node_secret, &[]).unwrap();
-    let pool1: StaticPacketPool<32> = StaticPacketPool::new();
+    let pool1: StaticPool<32> = StaticPool::new();
     let mut m1 = QuicMux::new(&pool1, embedded_mux_limits());
     m1.add_association(OWNER_ASSOC, true).unwrap();
     let mut a1: QuicLinkAssoc<StaticPacketLease<'_, 32>> = QuicLinkAssoc::new(default_assoc_config());
@@ -1556,7 +1558,7 @@ fn phase_a_psa_crypto_and_per_link_optional_encryption_on_esp32() {
     // Part 3: Wrong verifier in Initial is rejected without opening any stream.
     let mut bad_cfg = client_handshake_config(21);
     bad_cfg.local_params.public_key = Some(owner_pub);
-    let pool_bad: StaticPacketPool<32> = StaticPacketPool::new();
+    let pool_bad: StaticPool<32> = StaticPool::new();
     let mut a_bad: QuicLinkAssoc<StaticPacketLease<'_, 32>> = QuicLinkAssoc::new(bad_cfg);
     a_bad
         .set_crypto_config(AssocCryptoConfig {
@@ -1580,7 +1582,7 @@ fn phase_a_psa_crypto_and_per_link_optional_encryption_on_esp32() {
     // Part 4: Valid per-caller api_key authenticates Initial, derives vip6, and encrypts ShortHeader via PSA.
     let caller_api_key =
         derive_peer_api_key_with(&psa_provider, &node_secret, &owner_pub).unwrap();
-    let pool2: StaticPacketPool<32> = StaticPacketPool::new();
+    let pool2: StaticPool<32> = StaticPool::new();
     let mut m2 = QuicMux::new(&pool2, embedded_mux_limits());
     m2.add_association(OWNER_ASSOC, true).unwrap();
     let mut a2: QuicLinkAssoc<StaticPacketLease<'_, 32>> = QuicLinkAssoc::new(client_handshake_config(22));
@@ -1645,7 +1647,7 @@ fn phase_a_psa_crypto_and_per_link_optional_encryption_on_esp32() {
     state.set_udp_encryption(true);
     let mut cfg_req = [0u8; 16];
     let mut cw = Writer::new(&mut cfg_req);
-    cw.map(1).uint(1).boolean(false);
+    cw.begin_tagged().uint(1).boolean(false).end();
     let cfg_bytes = cw.finish().unwrap();
     let cfg_call = Call {
         size: core::mem::size_of::<Call>() as u32,
@@ -1665,21 +1667,21 @@ fn phase_a_psa_crypto_and_per_link_optional_encryption_on_esp32() {
     );
 
     // After resetting active streams, `LINK_UDP` sends/accepts cleartext even though `node_secret` is set!
-    let reset_req = [0xa0u8];
+    let reset_req = [0xf4u8, 0xff];
     let reset_call = Call {
         size: core::mem::size_of::<Call>() as u32,
         component: COMPONENT,
         method: 2,
         flags: 1,
         data: reset_req.as_ptr(),
-        len: 1,
+        len: reset_req.len(),
         ..unsafe { core::mem::zeroed() }
     };
     fake.replies.clear();
     assert_eq!(dispatch(&host, &mut state, &reset_call), 0);
     fake.replies.clear();
 
-    let pool3: StaticPacketPool<32> = StaticPacketPool::new();
+    let pool3: StaticPool<32> = StaticPool::new();
     let mut m3 = QuicMux::new(&pool3, embedded_mux_limits());
     m3.add_association(OWNER_ASSOC, true).unwrap();
     let mut a3: QuicLinkAssoc<StaticPacketLease<'_, 32>> = QuicLinkAssoc::new(default_assoc_config());
@@ -1737,7 +1739,7 @@ fn phase_a_psa_crypto_and_per_link_optional_encryption_on_esp32() {
 
     let mut cfg_ppp_buf = [0u8; 24];
     let mut cw2 = Writer::new(&mut cfg_ppp_buf);
-    cw2.map(2).uint(4).boolean(true).uint(5).boolean(true);
+    cw2.begin_tagged().uint(4).boolean(true).uint(5).boolean(true).end();
     let cfg_ppp_bytes = cw2.finish().unwrap();
     let cfg_ppp_call = Call {
         size: core::mem::size_of::<Call>() as u32,
@@ -1763,7 +1765,7 @@ fn phase_a_psa_crypto_and_per_link_optional_encryption_on_esp32() {
     assert_eq!(dispatch(&host, &mut state, &reset_call), 0);
     fake.replies.clear();
 
-    let pool4: StaticPacketPool<32> = StaticPacketPool::new();
+    let pool4: StaticPool<32> = StaticPool::new();
     let mut m4 = QuicMux::new(&pool4, embedded_mux_limits());
     m4.add_association(OWNER_ASSOC, true).unwrap();
     let mut a4: QuicLinkAssoc<StaticPacketLease<'_, 32>> =
@@ -1938,7 +1940,7 @@ fn packet_borrow_gcm_and_ccm_roundtrip_and_config_tag6() {
     assert_eq!(call_host(&mut st, &host, HOST_START), 0);
     let mut cbuf = [0u8; 64];
     let mut w = cbor::Writer::new(&mut cbuf);
-    w.map(2).uint(2).bytes(&[0x77; 32]).uint(6).uint(1);
+    w.begin_tagged().uint(2).bytes(&[0x77; 32]).uint(6).uint(1).end();
     let req = w.finish().unwrap();
     let cfg_call = Call {
         size: core::mem::size_of::<Call>() as u32,
@@ -2165,7 +2167,7 @@ fn bench_mod_quic2_crypto_and_abi() {
                 st2.set_udp_encryption(!link_is_serial && encrypt);
                 st2.set_serial_encryption(link_is_serial && encrypt);
 
-                let pool: StaticPacketPool<32> = StaticPacketPool::new();
+                let pool: StaticPool<32> = StaticPool::new();
                 let mut mux = QuicMux::new(&pool, embedded_mux_limits());
                 mux.add_association(OWNER_ASSOC, true).unwrap();
                 let mut cfg = if use_initial {
@@ -2355,7 +2357,7 @@ fn out_of_order_fin_before_pn1_is_not_wiped_by_idle_slot_reset() {
     let mut state = State::default();
     assert_eq!(call_host(&mut state, &host, HOST_START), 0);
 
-    let pool: StaticPacketPool<16> = StaticPacketPool::new();
+    let pool: StaticPool<16> = StaticPool::new();
     let mut c_mux = QuicMux::new(&pool, embedded_mux_limits());
     c_mux.add_association(OWNER_ASSOC, true).unwrap();
     let mut c_assoc: QuicLinkAssoc<StaticPacketLease<'_, 16>> =
@@ -2401,7 +2403,7 @@ fn relay_tx_notfound_and_busy_do_not_spin_flush_loop() {
     let mut state = State::default();
     assert_eq!(call_host(&mut state, &host, HOST_START), 0);
 
-    let pool: StaticPacketPool<16> = StaticPacketPool::new();
+    let pool: StaticPool<16> = StaticPool::new();
     let mut c_mux = QuicMux::new(&pool, embedded_mux_limits());
     c_mux.add_association(OWNER_ASSOC, true).unwrap();
     let mut c_assoc: QuicLinkAssoc<StaticPacketLease<'_, 16>> =
@@ -2451,7 +2453,7 @@ fn back_to_back_clients_with_reordered_pn2_before_pn1_succeed() {
     assert_eq!(call_host(&mut state, &host, HOST_START), 0);
 
     // Client 1 completes a 2-packet request (pn=1 header, pn=2 body+FIN) and closes stream 0.
-    let pool1: StaticPacketPool<16> = StaticPacketPool::new();
+    let pool1: StaticPool<16> = StaticPool::new();
     let mut c1_mux = QuicMux::new(&pool1, embedded_mux_limits());
     c1_mux.add_association(OWNER_ASSOC, true).unwrap();
     let mut c1_assoc: QuicLinkAssoc<StaticPacketLease<'_, 16>> =
@@ -2490,7 +2492,7 @@ fn back_to_back_clients_with_reordered_pn2_before_pn1_succeed() {
 
     // 10 ms later (well below EPOCH_REINJECT_MIN_QUIET_US), Client 2 starts a fresh
     // connection at pn=1, pn=2, and ESP-NOW delivers pn=2 BEFORE pn=1.
-    let pool2: StaticPacketPool<16> = StaticPacketPool::new();
+    let pool2: StaticPool<16> = StaticPool::new();
     let mut c2_mux = QuicMux::new(&pool2, embedded_mux_limits());
     c2_mux.add_association(OWNER_ASSOC, true).unwrap();
     let mut c2_assoc: QuicLinkAssoc<StaticPacketLease<'_, 16>> =

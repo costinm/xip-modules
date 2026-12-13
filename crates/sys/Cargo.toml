@@ -8,3 +8,4 @@ publish = false
 
 [dependencies]
 xip-abi = { path = "../xip-abi" }
+fval = { workspace = true }

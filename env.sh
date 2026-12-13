@@ -15,6 +15,7 @@ export DEV_ROOT="${DEV_ROOT:-$HOME/opt}"
 export RUST_SDK_ROOT="${RUST_SDK_ROOT:-$DEV_ROOT/rust}"
 export WASM_DEV="${WASM_DEV:-$DEV_ROOT/wasm-dev}"
 export GPU_DEV="${GPU_DEV:-$DEV_ROOT/gpu-dev}"
+export SIM_DEV="${SIM_DEV:-$DEV_ROOT/sim-dev}"
 export CLSPV_ROOT="${CLSPV_ROOT:-$DEV_ROOT/clspv}"
 _em_target="$XIP_REPO/target"
 mkdir -p "$_em_target" 2>/dev/null || true
@@ -46,7 +47,7 @@ export CARGO_HOME="${CARGO_HOME:-$([ -d "${SSH_MESH_DEV}/cargo" ] && echo "${SSH
 export RUSTUP_HOME="${RUSTUP_HOME:-$([ -d "$RUST_SDK_ROOT/rustup" ] && echo "$RUST_SDK_ROOT/rustup" || echo "$XIP_ESP_ROOT/rustup")}"
 export ESP_DEV="${ESP_DEV:-$DEV_ROOT/esp-dev}"
 _em_path=""
-for _em_d in "$SSH_MESH_DEV/bin" "$SSH_MESH_DEV/nix/musl-armv7-toolchain/bin" "$SSH_MESH_DEV/nix/musl-aarch64-toolchain/bin" "$RUST_SDK_ROOT/cargo/bin" "$CARGO_HOME/bin" "$RUSTUP_HOME/toolchains/stable-x86_64-unknown-linux-gnu/bin" "$ESP_DEV/bin" "$ESP_DEV-dmesh/bin" "$XIP_ESP_ROOT/rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin" "$WASM_DEV/bin" "$GPU_DEV/bin" "$CLSPV_ROOT/bin" "/nix/var/nix/profiles/default/bin" "$_em_target"/nix/*/bin; do
+for _em_d in "$SSH_MESH_DEV/bin" "$SSH_MESH_DEV/nix/musl-armv7-toolchain/bin" "$SSH_MESH_DEV/nix/musl-aarch64-toolchain/bin" "$RUST_SDK_ROOT/cargo/bin" "$CARGO_HOME/bin" "$RUSTUP_HOME/toolchains/stable-x86_64-unknown-linux-gnu/bin" "$ESP_DEV/bin" "$ESP_DEV-dmesh/bin" "$XIP_ESP_ROOT/rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin" "$WASM_DEV/bin" "$GPU_DEV/bin" "$SIM_DEV/bin" "$CLSPV_ROOT/bin" "/nix/var/nix/profiles/default/bin" "$_em_target"/nix/*/bin; do
     [ -d "$_em_d" ] && _em_path="$_em_path:$_em_d"
 done
 if [ -z "$_em_path" ]; then
@@ -100,7 +101,7 @@ fi
 # Discover sibling dmesh / ssh-mesh checkouts if not already configured by setup-env.sh.
 if [ -z "${SSH_MESH_DIR:-}" ]; then
     for _em_cand in "$XIP_REPO/../rust/ssh-mesh" "$XIP_REPO/../ssh-mesh"; do
-        if [ -f "$_em_cand/crates/mesh-api/Cargo.toml" ]; then
+        if [ -f "$_em_cand/crates/mesh/Cargo.toml" ]; then
             export SSH_MESH_DIR="$(cd "$_em_cand" && pwd -P)"
             break
         fi

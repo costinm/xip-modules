@@ -144,28 +144,40 @@ int xip_rt_device_info(const xip_host_hooks_t *hooks, uint8_t *out, size_t cap)
         xip_cbor_uint(&w,8);xip_cbor_uint(&w,image_base);
         xip_cbor_uint(&w,9);xip_cbor_uint(&w,image_span);
     }
-    /* Let each existing encoder use the unused tail of the caller's buffer. */
+    /* Let each existing encoder write a sub-object directly into the unused tail of `out`. */
+#define SUB_BUF(ptr, rem) xip_cbor_w_tail(&w, &(ptr), &(rem))
+#define SUB_COMMIT(n)     xip_cbor_w_advance(&w, (size_t)(n))
+#define SUB_FAIL(err)     return (err)
+    uint8_t *tail = NULL;
+    size_t tail_cap = 0;
     xip_cbor_uint(&w, 2);
-    if (w.overflow) return XIP_ERR_SIZE;
-    int n = hooks->wifi_state ? xip_wifi_info(hooks, out + w.len, cap - w.len) : XIP_ERR_UNSUPPORTED;
+    if (xip_cbor_w_overflow(&w)) SUB_FAIL(XIP_ERR_SIZE);
+    SUB_BUF(tail, tail_cap);
+    int n = hooks->wifi_state ? xip_wifi_info(hooks, tail, tail_cap) : XIP_ERR_UNSUPPORTED;
     if (n == XIP_ERR_UNSUPPORTED) xip_cbor_map(&w, 0);
-    else if (n < 0) return n; else w.len += (size_t)n;
+    else if (n < 0) SUB_FAIL(n); else SUB_COMMIT(n);
     xip_cbor_uint(&w, 3);
-    if (w.overflow) return XIP_ERR_SIZE;
-    n = xip_heap_info(out + w.len, cap - w.len);
-    if (n < 0) return n;
-    w.len += (size_t)n;
+    if (xip_cbor_w_overflow(&w)) SUB_FAIL(XIP_ERR_SIZE);
+    SUB_BUF(tail, tail_cap);
+    n = xip_heap_info(tail, tail_cap);
+    if (n < 0) SUB_FAIL(n);
+    SUB_COMMIT(n);
     xip_cbor_uint(&w, 4);
-    if (w.overflow) return XIP_ERR_SIZE;
-    n = hooks->modules_info ? hooks->modules_info(out + w.len, cap - w.len) : XIP_ERR_UNSUPPORTED;
+    if (xip_cbor_w_overflow(&w)) SUB_FAIL(XIP_ERR_SIZE);
+    SUB_BUF(tail, tail_cap);
+    n = hooks->modules_info ? hooks->modules_info(tail, tail_cap) : XIP_ERR_UNSUPPORTED;
     if (n == XIP_ERR_UNSUPPORTED) xip_cbor_array(&w, 0);
-    else if (n < 0) return n; else w.len += (size_t)n;
+    else if (n < 0) SUB_FAIL(n); else SUB_COMMIT(n);
     xip_cbor_uint(&w, 5); info_components(&w);
-    xip_cbor_uint(&w,7); device_power_info(&w);
-    xip_cbor_uint(&w,6);
-    if(w.overflow)return XIP_ERR_SIZE;
-    n=xip_packet_queue_info(out+w.len,cap-w.len);
-    if(n<0)return n;
-    w.len+=(size_t)n;
+    xip_cbor_uint(&w, 7); device_power_info(&w);
+    xip_cbor_uint(&w, 6);
+    if (xip_cbor_w_overflow(&w)) SUB_FAIL(XIP_ERR_SIZE);
+    SUB_BUF(tail, tail_cap);
+    n = xip_packet_queue_info(tail, tail_cap);
+    if (n < 0) SUB_FAIL(n);
+    SUB_COMMIT(n);
+#undef SUB_BUF
+#undef SUB_COMMIT
+#undef SUB_FAIL
     return xip_cbor_done(&w);
 }

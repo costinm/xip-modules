@@ -17,7 +17,7 @@ use quic_link::{
     LinkId, LinkProfile, LinkTxOutcome, QuicLinkAssoc,
     flow::StreamPriority,
     link::OWNER_ASSOC,
-    pool::{PacketPool as LinkPacketPool, PoolPacket as LinkPoolPacket, StaticPacketLease, StaticPacketPool},
+    pool::{PacketPool as LinkPacketPool, PoolPacket as LinkPoolPacket, StaticPacketLease, StaticPool},
 };
 use quic_mux::{
     AssociationBrokenReason, AssociationId, MuxCallbacks, MuxLimits, QuicMux, RxMeta,
@@ -30,7 +30,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
     time::{Duration, Instant},
 };
-use xip_abi::cbor;
+use fval::compat as cbor;
 
 const PORT_QUIC: u32 = 247;
 const PORT_QUIC2: u32 = 243;
@@ -130,7 +130,7 @@ fn serial_native_call(
     let req_id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut ebuf = [0u8; 256];
     let mut ew = cbor::Writer::new(&mut ebuf);
-    ew.map(4)
+    ew.begin_tagged()
         .uint(1)
         .uint(component)
         .uint(2)
@@ -138,7 +138,8 @@ fn serial_native_call(
         .uint(3)
         .uint(req_id)
         .uint(5)
-        .raw(fields_cbor);
+        .raw(fields_cbor)
+        .end();
     let env = ew.finish().ok_or("request envelope too large")?;
     let wire = encode_record(PORT_QUIC, &wrap_request(env));
 
@@ -187,11 +188,11 @@ fn serial_native_call(
 fn wait_module_running(serial_path: &str, name: &[u8], want_running: bool) -> Result<(), String> {
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
-        let status = serial_native_call(serial_path, 49, 5, &[0xa0])?;
+        let status = serial_native_call(serial_path, 49, 5, &[0xf4, 0xff])?;
         let mut found_running = None;
         if let Ok(Some(mut mods_r)) = cbor::get(&status, 4) {
-            if let Some(cbor::Item::Array(count)) = mods_r.next() {
-                for _ in 0..count {
+            if let Some(cbor::Item::BeginList) = mods_r.next() {
+                while !mods_r.at_end() {
                     let slot_rest = mods_r.rest();
                     if !mods_r.skip() {
                         break;
@@ -222,9 +223,9 @@ fn sys_start(serial_path: &str, name: &str, request: &[u8]) -> Result<(), String
     let mut fbuf = [0u8; 128];
     let mut fw = cbor::Writer::new(&mut fbuf);
     if request.is_empty() {
-        fw.map(1).uint(1).text(name);
+        fw.begin_tagged().uint(1).text(name).end();
     } else {
-        fw.map(2).uint(1).text(name).uint(2).bytes(request);
+        fw.begin_tagged().uint(1).text(name).uint(2).bytes(request).end();
     }
     let fields = fw.finish().unwrap();
     match serial_native_call(serial_path, 49, 6, fields) {
@@ -234,7 +235,7 @@ fn sys_start(serial_path: &str, name: &str, request: &[u8]) -> Result<(), String
     }
     wait_module_running(serial_path, name.as_bytes(), true)?;
     if name == "test" && request == b"probe" {
-        let _ = serial_native_call(serial_path, 2, 2, &[0xa0]);
+        let _ = serial_native_call(serial_path, 2, 2, &[0xf4, 0xff]);
     }
     std::thread::sleep(Duration::from_millis(20));
     Ok(())
@@ -243,7 +244,7 @@ fn sys_start(serial_path: &str, name: &str, request: &[u8]) -> Result<(), String
 fn sys_stop(serial_path: &str, name: &str) -> Result<(), String> {
     let mut fbuf = [0u8; 64];
     let mut fw = cbor::Writer::new(&mut fbuf);
-    fw.map(1).uint(1).text(name);
+    fw.begin_tagged().uint(1).text(name).end();
     let fields = fw.finish().unwrap();
     match serial_native_call(serial_path, 49, 7, fields) {
         Ok(_) => wait_module_running(serial_path, name.as_bytes(), false),
@@ -261,7 +262,7 @@ fn configure_quic2_device(
 ) -> Result<(), String> {
     let mut buf = [0u8; 96];
     let mut w = cbor::Writer::new(&mut buf);
-    w.map(6)
+    w.begin_tagged()
         .uint(1)
         .boolean(udp_encrypt)
         .uint(2)
@@ -273,7 +274,8 @@ fn configure_quic2_device(
         .uint(5)
         .boolean(udp_encrypt)
         .uint(6)
-        .uint(cipher as u64);
+        .uint(cipher as u64)
+        .end();
     let resp = serial_native_call(serial_path, 55, 3, w.finish().unwrap())?;
     if cbor::get(&resp, 1).ok().flatten().and_then(|mut r| r.next())
         != Some(cbor::Item::Bool(udp_encrypt))
@@ -297,7 +299,7 @@ fn discover_device_ip(serial_path: &str) -> Result<IpAddr, String> {
     }
     let deadline = Instant::now() + Duration::from_secs(12);
     while Instant::now() < deadline {
-        let status = serial_native_call(serial_path, 49, 5, &[0xa0])?;
+        let status = serial_native_call(serial_path, 49, 5, &[0xf4, 0xff])?;
         if let Ok(Some(mut wifi_r)) = cbor::get(&status, 2) {
             let wifi_rest = wifi_r.rest();
             if wifi_r.skip() {
@@ -534,8 +536,8 @@ impl DeviceCryptoMode {
 }
 
 struct Quic2CryptoClient {
-    pool_ref: &'static StaticPacketPool<32>,
-    mux: QuicMux<&'static StaticPacketPool<32>>,
+    pool_ref: &'static StaticPool<32>,
+    mux: QuicMux<&'static StaticPool<32>>,
     assoc: QuicLinkAssoc<StaticPacketLease<'static, 32>>,
     link_id: LinkId,
     io: PacketIo,
@@ -550,8 +552,8 @@ impl Quic2CryptoClient {
         mode: DeviceCryptoMode,
         node_secret: Option<[u8; 32]>,
     ) -> Self {
-        let pool_ref: &'static StaticPacketPool<32> =
-            Box::leak(Box::new(StaticPacketPool::<32>::new()));
+        let pool_ref: &'static StaticPool<32> =
+            Box::leak(Box::new(StaticPool::<32>::new()));
         let limits = MuxLimits {
             initial_max_data: 64 * 1024,
             initial_max_stream_data: 32 * 1024,
@@ -922,7 +924,7 @@ struct DeviceCleanupGuard {
 impl Drop for DeviceCleanupGuard {
     fn drop(&mut self) {
         if std::thread::panicking() {
-            if let Ok(st) = serial_native_call(&self.serial_path, 55, 1, &[0xa0]) {
+            if let Ok(st) = serial_native_call(&self.serial_path, 55, 1, &[0xf4, 0xff]) {
                 let rx = cbor::get_int(&st, 4).ok().flatten();
                 let tx = cbor::get_int(&st, 5).ok().flatten();
                 let err = cbor::get_int(&st, 7).ok().flatten();
@@ -933,13 +935,13 @@ impl Drop for DeviceCleanupGuard {
             }
         }
         let _ = configure_quic2_device(&self.serial_path, true, false, 0, None);
-        let _ = serial_native_call(&self.serial_path, 55, 2, &[0xa0]);
+        let _ = serial_native_call(&self.serial_path, 55, 2, &[0xf4, 0xff]);
         let _ = sys_stop(&self.serial_path, "quic2");
         let _ = sys_stop(&self.serial_path, "test");
         let _ = sys_start(&self.serial_path, "quic", &[]);
         let mut sw = [0u8; 32];
         let mut cw = cbor::Writer::new(&mut sw);
-        cw.map(1).uint(1).boolean(true);
+        cw.begin_tagged().uint(1).boolean(true).end();
         let _ = serial_native_call(&self.serial_path, 46, 6, cw.finish().unwrap());
     }
 }
@@ -959,11 +961,11 @@ fn live_esp32_mod_quic2_crypto_off_vs_on_benchmarks() {
     let _ = sys_start(&serial_path, "nan", &[]);
     let mut sleepy_buf = [0u8; 32];
     let mut sw = cbor::Writer::new(&mut sleepy_buf);
-    sw.map(2).uint(1).boolean(false).uint(4).boolean(true);
+    sw.begin_tagged().uint(1).boolean(false).uint(4).boolean(true).end();
     let _ = serial_native_call(&serial_path, 46, 6, sw.finish().unwrap());
     let mut awake_buf = [0u8; 32];
     let mut aw = cbor::Writer::new(&mut awake_buf);
-    aw.map(1).uint(1).uint(300_000);
+    aw.begin_tagged().uint(1).uint(300_000).end();
     let _ = serial_native_call(&serial_path, 46, 10, aw.finish().unwrap());
 
     sys_stop(&serial_path, "mux").expect("stop mux");
@@ -997,7 +999,7 @@ fn live_esp32_mod_quic2_crypto_off_vs_on_benchmarks() {
         (DeviceCryptoMode::PrekeyedGcm, "GCM(prekey)", true, true),
         (DeviceCryptoMode::PrekeyedCcm, "CCM(prekey)", true, true),
     ] {
-        serial_native_call(&serial_path, 55, 2, &[0xa0]).expect("quic2.reset");
+        serial_native_call(&serial_path, 55, 2, &[0xf4, 0xff]).expect("quic2.reset");
         configure_quic2_device(
             &serial_path,
             false,
@@ -1048,7 +1050,7 @@ fn live_esp32_mod_quic2_crypto_off_vs_on_benchmarks() {
                 }
             }
         }
-        let status = serial_native_call(&serial_path, 55, 1, &[0xa0]).expect("quic2.status");
+        let status = serial_native_call(&serial_path, 55, 1, &[0xf4, 0xff]).expect("quic2.status");
         let errs = cbor::get_int(&status, 7).ok().flatten().unwrap_or(-1);
         let last_err = cbor::get_int(&status, 8).ok().flatten().unwrap_or(0);
         println!("  [quic2.status PPP {label}] errors={errs} last_error={last_err}");
@@ -1066,7 +1068,7 @@ fn live_esp32_mod_quic2_crypto_off_vs_on_benchmarks() {
         (DeviceCryptoMode::InitialGcm, "GCM(initial)", true, true, init_sizes),
         (DeviceCryptoMode::InitialCcm, "CCM(initial)", true, true, init_sizes),
     ] {
-        serial_native_call(&serial_path, 55, 2, &[0xa0]).expect("quic2.reset");
+        serial_native_call(&serial_path, 55, 2, &[0xf4, 0xff]).expect("quic2.reset");
         configure_quic2_device(
             &serial_path,
             encrypt,
@@ -1091,7 +1093,7 @@ fn live_esp32_mod_quic2_crypto_off_vs_on_benchmarks() {
                 let cli = if let Some(c) = reusable_cli.as_mut() {
                     c
                 } else {
-                    serial_native_call(&serial_path, 55, 2, &[0xa0]).expect("quic2.reset");
+                    serial_native_call(&serial_path, 55, 2, &[0xf4, 0xff]).expect("quic2.reset");
                     per_conn_cli = Quic2CryptoClient::new(
                         PacketIo::new_udp(SocketAddr::new(device_ip, 3339)),
                         1472,
@@ -1139,7 +1141,7 @@ fn live_esp32_mod_quic2_crypto_off_vs_on_benchmarks() {
             }
         }
 
-        let status = serial_native_call(&serial_path, 55, 1, &[0xa0]).expect("quic2.status");
+        let status = serial_native_call(&serial_path, 55, 1, &[0xf4, 0xff]).expect("quic2.status");
         let errs = cbor::get_int(&status, 7).ok().flatten().unwrap_or(-1);
         let last_err = cbor::get_int(&status, 8).ok().flatten().unwrap_or(0);
         println!("  [quic2.status {label}] errors={errs} last_error={last_err}");
@@ -1161,11 +1163,11 @@ fn live_esp32_mod_quic2_10m_benchmark() {
     let _ = sys_start(&serial_path, "nan", &[]);
     let mut sleepy_buf = [0u8; 32];
     let mut sw = cbor::Writer::new(&mut sleepy_buf);
-    sw.map(2).uint(1).boolean(false).uint(4).boolean(true);
+    sw.begin_tagged().uint(1).boolean(false).uint(4).boolean(true).end();
     let _ = serial_native_call(&serial_path, 46, 6, sw.finish().unwrap());
     let mut awake_buf = [0u8; 32];
     let mut aw = cbor::Writer::new(&mut awake_buf);
-    aw.map(1).uint(1).uint(600_000);
+    aw.begin_tagged().uint(1).uint(600_000).end();
     let _ = serial_native_call(&serial_path, 46, 10, aw.finish().unwrap());
 
     sys_stop(&serial_path, "mux").expect("stop mux");
@@ -1231,7 +1233,7 @@ fn live_esp32_mod_quic2_10m_benchmark() {
         (DeviceCryptoMode::PrekeyedGcm, "GCM(prekey)", true, true),
         (DeviceCryptoMode::PrekeyedCcm, "CCM(prekey)", true, true),
     ] {
-        serial_native_call(&serial_path, 55, 2, &[0xa0]).expect("quic2.reset");
+        serial_native_call(&serial_path, 55, 2, &[0xf4, 0xff]).expect("quic2.reset");
         configure_quic2_device(
             &serial_path,
             encrypt,
@@ -1282,7 +1284,7 @@ fn live_esp32_mod_quic2_10m_benchmark() {
                 st.rx_wire_bytes
             );
         }
-        let status = serial_native_call(&serial_path, 55, 1, &[0xa0]).expect("quic2.status");
+        let status = serial_native_call(&serial_path, 55, 1, &[0xf4, 0xff]).expect("quic2.status");
         let errs = cbor::get_int(&status, 7).ok().flatten().unwrap_or(-1);
         let last_err = cbor::get_int(&status, 8).ok().flatten().unwrap_or(0);
         println!("  [quic2.status {label}] errors={errs} last_error={last_err}");
@@ -1308,11 +1310,11 @@ fn live_esp32_ppp_high_baud_crypto_bench() {
     let _ = sys_start(&serial_path, "nan", &[]);
     let mut sbuf = [0u8; 32];
     let mut sw = cbor::Writer::new(&mut sbuf);
-    sw.map(1).uint(1).boolean(false);
+    sw.begin_tagged().uint(1).boolean(false).end();
     let _ = serial_native_call(&serial_path, 46, 6, sw.finish().unwrap());
     let mut abuf = [0u8; 32];
     let mut aw = cbor::Writer::new(&mut abuf);
-    aw.map(1).uint(1).uint(300_000);
+    aw.begin_tagged().uint(1).uint(300_000).end();
     let _ = serial_native_call(&serial_path, 46, 10, aw.finish().unwrap());
 
     sys_stop(&serial_path, "mux").expect("stop mux");
@@ -1367,7 +1369,7 @@ fn live_esp32_ppp_high_baud_crypto_bench() {
             ctrl_req_id += 1;
             let mut ebuf = [0u8; 256];
             let mut ew = cbor::Writer::new(&mut ebuf);
-            ew.map(4).uint(1).uint(component).uint(2).uint(method).uint(3).uint(id).uint(5).raw(fields);
+            ew.begin_tagged().uint(1).uint(component).uint(2).uint(method).uint(3).uint(id).uint(5).raw(fields).end();
             let env = ew.finish().ok_or("envelope too large")?;
             let wire = encode_record(PORT_QUIC, &wrap_request(env));
             let mut p = XipPort::open_baud(serial_path.clone(), Some(target_baud)).map_err(|e| e.to_string())?;
@@ -1407,16 +1409,17 @@ fn live_esp32_ppp_high_baud_crypto_bench() {
             (DeviceCryptoMode::PrekeyedGcm, "GCM(prekey)", true, true),
             (DeviceCryptoMode::PrekeyedCcm, "CCM(prekey)", true, true),
         ] {
-            req_at(55, 2, &[0xa0]).expect("quic2.reset");
+            req_at(55, 2, &[0xf4, 0xff]).expect("quic2.reset");
             let mut buf = [0u8; 96];
             let mut w = cbor::Writer::new(&mut buf);
-            w.map(6)
+            w.begin_tagged()
                 .uint(1).boolean(false)
                 .uint(2).bytes(if set_secret { node_secret.as_slice() } else { &[] })
                 .uint(3).bytes(&[])
                 .uint(4).boolean(serial_encrypt)
                 .uint(5).boolean(false)
-                .uint(6).uint(mode.cipher() as u64);
+                .uint(6).uint(mode.cipher() as u64)
+                .end();
             req_at(55, 3, w.finish().unwrap()).expect("quic2.config");
             {
                 let mut cli = Quic2CryptoClient::new(
@@ -1460,7 +1463,7 @@ fn live_esp32_ppp_high_baud_crypto_bench() {
                     }
                 }
             }
-            let status = req_at(55, 1, &[0xa0]).expect("quic2.status");
+            let status = req_at(55, 1, &[0xf4, 0xff]).expect("quic2.status");
             let errs = cbor::get_int(&status, 7).ok().flatten().unwrap_or(-1);
             let last_err = cbor::get_int(&status, 8).ok().flatten().unwrap_or(0);
             println!("  [quic2.status baud={target_baud} {label}] errors={errs} last_error={last_err}");

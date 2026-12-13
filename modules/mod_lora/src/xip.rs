@@ -3,7 +3,8 @@
 
 use crate::hal::{Hal, SpiSetup, MAX_PACKET};
 use crate::machine::{Radio, COMPONENT, M_IRQ, M_TIMER};
-use xip_abi::{cbor::Writer, CallView, Hw, Module, SpiConfig};
+use fval::compat::Writer;
+use xip_abi::{CallView, Hw, Module, SpiConfig};
 
 /// Event id of a received packet: a CBOR array `[rssi, snr, bytes]`.
 pub const EV_PACKET: u16 = 10;
@@ -11,14 +12,17 @@ pub const EV_PACKET: u16 = 10;
 /// The inverse of what `packet` emits: `(rssi, snr, bytes)` of an `EV_PACKET` value, for an application that
 /// receives the event (an empty packet or trailing bytes are not a packet).
 pub fn decode_packet(value: &[u8]) -> Option<(i16, i8, &[u8])> {
-    use xip_abi::cbor::{Item, Reader};
+    use fval::compat::{Item, Reader};
     let mut r = Reader::new(value);
-    if r.next()? != Item::Array(3) {
+    if r.next()? != Item::BeginList {
         return None;
     }
     let rssi = i16::try_from(r.next()?.as_int()?).ok()?;
     let snr = i8::try_from(r.next()?.as_int()?).ok()?;
     let Item::Bytes(packet) = r.next()? else { return None };
+    if !r.consume_break() {
+        return None;
+    }
     (r.rest().is_empty() && !packet.is_empty()).then_some((rssi, snr, packet))
 }
 
@@ -29,10 +33,10 @@ mod decode_tests {
     #[test]
     fn a_packet_event_decodes() {
         // [-60, 5, h'010203']
-        assert_eq!(decode_packet(&[0x83, 0x38, 0x3b, 0x05, 0x43, 1, 2, 3]), Some((-60, 5, &[1u8, 2, 3][..])));
-        assert!(decode_packet(&[0x83, 0x38, 0x3b, 0x05, 0x40]).is_none(), "empty packet");
-        assert!(decode_packet(&[0x82, 0x01, 0x02]).is_none());
-        assert!(decode_packet(&[0x83, 0x38, 0x3b, 0x05, 0x41, 1, 0]).is_none(), "trailing bytes");
+        assert_eq!(decode_packet(&[0xf1, 0xe4, 0x3b, 0x05, 0x83, 1, 2, 3, 0xff]), Some((-60, 5, &[1u8, 2, 3][..])));
+        assert!(decode_packet(&[0xf1, 0xe4, 0x3b, 0x05, 0x80, 0xff]).is_none(), "empty packet");
+        assert!(decode_packet(&[0xf1, 0x01, 0x02, 0xff]).is_none());
+        assert!(decode_packet(&[0xf1, 0xe4, 0x3b, 0x05, 0x81, 1, 0xff, 0]).is_none(), "trailing bytes");
     }
 }
 
@@ -112,7 +116,7 @@ impl Hal for EspmodHal<'_> {
     fn packet(&mut self, data: &[u8], rssi: i16, snr: i8) -> i32 {
         let mut out = [0u8; MAX_PACKET + 16];
         let mut w = Writer::new(&mut out);
-        w.array(3).int(rssi as i64).int(snr as i64).bytes(data);
+        w.array().int(rssi as i64).int(snr as i64).bytes(data).end();
         match w.finish() {
             Some(encoded) => self.hw.event(COMPONENT, EV_PACKET, encoded),
             None => -3,
@@ -169,7 +173,7 @@ impl Module for Lora {
             if let Some(rc) = answer {
                 let mut buf = [0u8; 16];
                 let mut w = Writer::new(&mut buf);
-                w.map(1).uint(1).int(rc as i64);
+                w.begin_tagged().uint(1).int(rc as i64).end();
                 if let Some(encoded) = w.finish() { let _ = hw.reply(call, encoded); }
             }
         }

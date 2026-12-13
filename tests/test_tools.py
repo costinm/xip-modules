@@ -192,39 +192,15 @@ class Packages(unittest.TestCase):
 
 
 def cbor_decode(data, pos=0):
-    """Just enough CBOR to read a manifest back: (value, next position)."""
-    major, info = data[pos] >> 5, data[pos] & 31
-    pos += 1
-    n = info
-    if info == 24:
-        n, pos = data[pos], pos + 1
-    elif info in (25, 26, 27):
-        width = {25: 2, 26: 4, 27: 8}[info]
-        n, pos = int.from_bytes(data[pos:pos + width], "big"), pos + width
-    if major == 0:
-        return n, pos
-    if major == 3:
-        return data[pos:pos + n].decode(), pos + n
-    if major == 4:
-        out = []
-        for _ in range(n):
-            v, pos = cbor_decode(data, pos)
-            out.append(v)
-        return out, pos
-    if major == 5:
-        out = {}
-        for _ in range(n):
-            k, pos = cbor_decode(data, pos)
-            out[k], pos = cbor_decode(data, pos)
-        return out, pos
-    raise ValueError(major)
+    """Just enough FVal2 (`fval::wire`) to read a manifest back: (value, next position)."""
+    return mkmod._cbor_item(data, pos)
 
 
 class Manifest(unittest.TestCase):
     DEMO = Path(ROOT, "tests", "data", "manifest-demo.hex").read_text().strip()
 
     def test_the_manifest_is_the_one_ssh_mesh_writes(self):
-        """mkmod adds what only the build knows to the manifest mesh-api-gen wrote (crates/mesh-api-gen/tests/data there)."""
+        """mkmod adds what only the build knows to the manifest fval-gen wrote (crates/fval-gen/tests/data there)."""
         data = os.path.join(ROOT, "tests", "data")
         base = bytes.fromhex(self.DEMO)
         self.assertEqual(mkmod.manifest_with(base), base)
@@ -290,12 +266,12 @@ class Manifest(unittest.TestCase):
 
 
 class GenVtables(unittest.TestCase):
-    """mesh-api-gen --out-xip-vtable/--out-xip-module: the table and the glue of a hosted component, from its API.md and the C types."""
+    """fval-gen --out-xip-vtable/--out-xip-module: the table and the glue of a hosted component, from its API.md and the C types."""
 
     def _gen_bin(self):
-        gen = shutil.which("mesh-api-gen")
+        gen = shutil.which("fval-gen") or shutil.which("mesh-api-gen")
         if not gen:
-            self.fail("mesh-api-gen not found on PATH")
+            self.fail("fval-gen not found on PATH")
         return gen
 
     def run_tool(self, api, types, directory):
@@ -318,7 +294,8 @@ class GenVtables(unittest.TestCase):
                             "--xip-dispatch-only", "--xip-methods", "powerinfo,powersleep,dump_locks", "--out-xip-module", mod], check=True, capture_output=True, cwd=ROOT)
             glue = Path(mod).read_text()
         self.assertEqual(glue, read("modules", "mod_nan", "src", "power_gen.rs"))
-        self.assertIn("w.map(27)", glue)
+        self.assertIn("w.begin_tagged();", glue)
+        self.assertIn("w.uint(27).", glue)
         self.assertNotIn("r.phase", glue)
         self.assertNotIn("pub struct Hosted", glue)
         self.assertNotIn("pub struct Power {", glue)

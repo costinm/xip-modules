@@ -138,7 +138,9 @@ void test_socket_poll(void) {
     assert(socket_ready(42,POLLOUT,peer->handle)==0);
     assert(event.value==XIP_SOCKET_EVENT_WRITE_DONE && peer->tx_slot==-1 && drops==1);
     socket_delivered(peer->handle,event.value);
-    assert(socket_ready(42,POLLHUP,peer->handle)==0 && event.value==XIP_SOCKET_EVENT_CLOSED);
+    assert(socket_ready(42,POLLHUP,peer->handle)==0 && event.value==XIP_SOCKET_EVENT_READABLE);
+    socket_delivered(peer->handle,event.value);
+    assert(socket_ready(42,POLLNVAL,peer->handle)==0 && event.value==XIP_SOCKET_EVENT_CLOSED);
     uint32_t old=peer->handle;
     assert(h_socket_close(&owner,old)==0);
     accepted_fd=42;

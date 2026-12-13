@@ -20,6 +20,32 @@ Call its binary handlers with `dmesh-cli`. See the
 |---:|---|---|---|
 | 1 | `value` | `string` | |
 
+## 3. `codec_bench` — on-device CBOR vs. `fval` (Part 1 `wire` & Part 2 `flat`) benchmark
+
+### Request
+
+| Tag | Field | Type | Description |
+|---:|---|---|---|
+| 1 | `iters` | `uint` | Iterations per measurement (default 500, max 50000). |
+
+### Response
+
+| Tag | Field | Type | Description |
+|---:|---|---|---|
+| 1 | `cbor_bytes` | `uint` | Encoded CBOR map size (16-field status payload). |
+| 2 | `cbor_enc_us` | `uint` | Total CBOR encode time (us). |
+| 3 | `cbor_dec_us` | `uint` | Total CBOR full walk time (us). |
+| 4 | `cbor_get_us` | `uint` | Total CBOR `get(15)` lookup time (us). |
+| 5 | `wire_bytes` | `uint` | Encoded `fval::wire` Part 1 `TAGGED` size. |
+| 6 | `wire_enc_us` | `uint` | Total `fval::wire` encode time (us). |
+| 7 | `wire_dec_us` | `uint` | Total `fval::wire` full walk time (us). |
+| 8 | `wire_get_us` | `uint` | Total `fval::wire` `find_tag(15)` lookup time (us). |
+| 9 | `flat_bytes` | `uint` | Built `fval::flat` Part 2 buffer size. |
+| 10 | `flat_build_us` | `uint` | Total Part 1 -> Part 2 build time (us). |
+| 11 | `flat_get_us` | `uint` | Total Part 2 `TAGGED` O(log N) `tag(15)` time (us). |
+| 12 | `flat_tuple_get_us` | `uint` | Total Part 2 dense `LIST` O(1) `tag(15)` time (us). |
+| 13 | `iters` | `uint` | Actual iteration count executed. |
+
 ## 20. `pkt_echo` — send a packet back to its sender, unchanged but for the first byte
 
 The packet itself goes back (no copy): `send(call.pkt, call.len, call.from, 2, 21, call.id)`. The answer is the call `21`.

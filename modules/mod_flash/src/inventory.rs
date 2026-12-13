@@ -1,6 +1,7 @@
 //! Read-only, one-image-per-page inventory; never allocates or retires flash.
 use crate::store::{Layout, PAGE};
-use xip_abi::{ERR_IO, ERR_SIZE, ERR_UNSUPPORTED, Hw, cbor};
+use fval::compat as cbor;
+use xip_abi::{ERR_IO, ERR_SIZE, ERR_UNSUPPORTED, Hw};
 
 pub fn write(hw: Hw, layout: Layout, cursor: u32, w: &mut cbor::Writer<'_>) -> Result<(), i32> {
     let running = crate::running_partition(hw).ok_or(ERR_UNSUPPORTED)?;
@@ -12,7 +13,7 @@ pub fn write(hw: Hw, layout: Layout, cursor: u32, w: &mut cbor::Writer<'_>) -> R
         Ok(())
     })?;
     let key = xip_abi::CryptoClient::from_host(hw).and_then(|c| c.identity_public_key().ok());
-    w.map(6).uint(1).array(if found.is_some() { 1 } else { 0 });
+    w.begin_tagged().uint(1).array();
     if let Some(a) = found {
         let mut name = [0; 32];
         let (mut len, mut version, mut live) = (0, 0u32, false);
@@ -63,7 +64,7 @@ pub fn write(hw: Hw, layout: Layout, cursor: u32, w: &mut cbor::Writer<'_>) -> R
                 return Err(ERR_IO);
             }
         }
-        w.map(8)
+        w.begin_tagged()
             .uint(1)
             .text(if a.kind == 0xe9 { "runtime" } else { "module" })
             .uint(2)
@@ -79,8 +80,9 @@ pub fn write(hw: Hw, layout: Layout, cursor: u32, w: &mut cbor::Writer<'_>) -> R
             .uint(7)
             .boolean(live).uint(8);
         if let Some(v)=quarantined {w.boolean(v);}else{w.null();}
+        w.end();
     }
-    w.uint(2).uint(found.map_or(0, |a| a.end) as u64).uint(3);
+    w.end().uint(2).uint(found.map_or(0, |a| a.end) as u64).uint(3);
     if let Some(k) = key {
         w.bytes(&k);
     } else {
@@ -98,12 +100,13 @@ pub fn write(hw: Hw, layout: Layout, cursor: u32, w: &mut cbor::Writer<'_>) -> R
         .is_some_and(|get| unsafe { get(hw.ctx(), &mut state) } >= 0);
     let sta = available && state.sta_mac != [0; 6];
     let ap = available && state.ap_mac != [0; 6] && (!sta || state.ap_mac != state.sta_mac);
-    w.uint(6).array(sta as usize + ap as usize);
+    w.uint(6).array();
     if sta {
         w.bytes(&state.sta_mac);
     }
     if ap {
         w.bytes(&state.ap_mac);
     }
+    w.end().end();
     Ok(())
 }

@@ -160,7 +160,7 @@ use quic_link::{
     link::OWNER_ASSOC,
     pool::{
         PacketPool as LinkPacketPool, PoolPacket as LinkPoolPacket, StaticPacketLease,
-        StaticPacketPool,
+        StaticPool,
     },
     streams::{RxStreamChunk as LinkRxStreamChunk, TxStreamData as LinkTxStreamData},
     wire::plan_short_header_stream_packet,
@@ -177,7 +177,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{io::AsyncWriteExt, net::TcpStream};
-use xip_abi::cbor;
+use fval::compat as cbor;
 
 const PORT_QUIC: u32 = 247;
 const PORT_QLINK: u32 = 242;
@@ -186,12 +186,12 @@ const PORT_QUIC2: u32 = 243;
 fn encode_flash_write_header(name: &[u8], size: usize, req_id: u64) -> Vec<u8> {
     let mut fbuf = [0u8; 64];
     let mut fw = cbor::Writer::new(&mut fbuf);
-    fw.map(2).uint(1).bytes(name).uint(2).uint(size as u64);
+    fw.begin_tagged().uint(1).bytes(name).uint(2).uint(size as u64).end();
     let fields = fw.finish().unwrap();
 
     let mut ebuf = [0u8; 128];
     let mut ew = cbor::Writer::new(&mut ebuf);
-    ew.map(4)
+    ew.begin_tagged()
         .uint(1)
         .uint(44)
         .uint(2)
@@ -199,19 +199,20 @@ fn encode_flash_write_header(name: &[u8], size: usize, req_id: u64) -> Vec<u8> {
         .uint(3)
         .uint(req_id)
         .uint(5)
-        .raw(fields);
+        .raw(fields)
+        .end();
     ew.finish().unwrap().to_vec()
 }
 
 fn encode_flash_read_header(name: &[u8], req_id: u64) -> Vec<u8> {
     let mut fbuf = [0u8; 64];
     let mut fw = cbor::Writer::new(&mut fbuf);
-    fw.map(1).uint(1).bytes(name);
+    fw.begin_tagged().uint(1).bytes(name).end();
     let fields = fw.finish().unwrap();
 
     let mut ebuf = [0u8; 128];
     let mut ew = cbor::Writer::new(&mut ebuf);
-    ew.map(4)
+    ew.begin_tagged()
         .uint(1)
         .uint(44)
         .uint(2)
@@ -219,7 +220,8 @@ fn encode_flash_read_header(name: &[u8], req_id: u64) -> Vec<u8> {
         .uint(3)
         .uint(req_id)
         .uint(5)
-        .raw(fields);
+        .raw(fields)
+        .end();
     ew.finish().unwrap().to_vec()
 }
 
@@ -246,7 +248,7 @@ fn serial_native_call(
     let req_id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut ebuf = [0u8; 256];
     let mut ew = cbor::Writer::new(&mut ebuf);
-    ew.map(4)
+    ew.begin_tagged()
         .uint(1)
         .uint(component)
         .uint(2)
@@ -254,7 +256,8 @@ fn serial_native_call(
         .uint(3)
         .uint(req_id)
         .uint(5)
-        .raw(fields_cbor);
+        .raw(fields_cbor)
+        .end();
     let env = ew.finish().ok_or("request envelope too large")?;
     let wire = encode_record(PORT_QUIC, &wrap_request(env));
 
@@ -303,11 +306,11 @@ fn serial_native_call(
 fn wait_module_running(serial_path: &str, name: &[u8], want_running: bool) -> Result<(), String> {
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
-        let status = serial_native_call(serial_path, 49, 5, &[0xa0])?;
+        let status = serial_native_call(serial_path, 49, 5, &[0xf4, 0xff])?;
         let mut found_running = None;
         if let Ok(Some(mut mods_r)) = cbor::get(&status, 4) {
-            if let Some(cbor::Item::Array(count)) = mods_r.next() {
-                for _ in 0..count {
+            if let Some(cbor::Item::BeginList) = mods_r.next() {
+                while !mods_r.at_end() {
                     let slot_rest = mods_r.rest();
                     if !mods_r.skip() {
                         break;
@@ -338,9 +341,9 @@ fn sys_start(serial_path: &str, name: &str, request: &[u8]) -> Result<(), String
     let mut fbuf = [0u8; 128];
     let mut fw = cbor::Writer::new(&mut fbuf);
     if request.is_empty() {
-        fw.map(1).uint(1).text(name);
+        fw.begin_tagged().uint(1).text(name).end();
     } else {
-        fw.map(2).uint(1).text(name).uint(2).bytes(request);
+        fw.begin_tagged().uint(1).text(name).uint(2).bytes(request).end();
     }
     let fields = fw.finish().unwrap();
     match serial_native_call(serial_path, 49, 6, fields) {
@@ -352,7 +355,7 @@ fn sys_start(serial_path: &str, name: &str, request: &[u8]) -> Result<(), String
     if name == "test" && request == b"probe" {
         // Trigger `HOST_START` synchronously by querying `rtest.info` (`2.2`) so `stream.listen(8, 2)`
         // and the 5ms tick alarm are initialized before the first TCP or stream request arrives.
-        let _ = serial_native_call(serial_path, 2, 2, &[0xa0]);
+        let _ = serial_native_call(serial_path, 2, 2, &[0xf4, 0xff]);
     }
     std::thread::sleep(Duration::from_millis(20));
     Ok(())
@@ -361,7 +364,7 @@ fn sys_start(serial_path: &str, name: &str, request: &[u8]) -> Result<(), String
 fn sys_stop(serial_path: &str, name: &str) -> Result<(), String> {
     let mut fbuf = [0u8; 64];
     let mut fw = cbor::Writer::new(&mut fbuf);
-    fw.map(1).uint(1).text(name);
+    fw.begin_tagged().uint(1).text(name).end();
     let fields = fw.finish().unwrap();
     match serial_native_call(serial_path, 49, 7, fields) {
         Ok(_) => wait_module_running(serial_path, name.as_bytes(), false),
@@ -381,7 +384,7 @@ fn discover_device_ip(serial_path: &str) -> Result<IpAddr, String> {
     }
     let deadline = Instant::now() + Duration::from_secs(12);
     while Instant::now() < deadline {
-        let status = serial_native_call(serial_path, 49, 5, &[0xa0])?;
+        let status = serial_native_call(serial_path, 49, 5, &[0xf4, 0xff])?;
         if let Ok(Some(mut wifi_r)) = cbor::get(&status, 2) {
             let wifi_rest = wifi_r.rest();
             if wifi_r.skip() {
@@ -528,7 +531,7 @@ impl PacketIo {
 }
 
 struct QlinkDeviceClient {
-    endpoint: SingleStreamEndpoint<&'static StaticPacketPool<32>>,
+    endpoint: SingleStreamEndpoint<&'static StaticPool<32>>,
     link_id: LinkId,
     io: PacketIo,
     next_stream_idx: u64,
@@ -537,8 +540,8 @@ struct QlinkDeviceClient {
 
 impl QlinkDeviceClient {
     fn new(io: PacketIo, mtu: usize, is_serial: bool) -> Self {
-        let pool_ref: &'static StaticPacketPool<32> =
-            Box::leak(Box::new(StaticPacketPool::<32>::new()));
+        let pool_ref: &'static StaticPool<32> =
+            Box::leak(Box::new(StaticPool::<32>::new()));
         let cid = ConnectionId::new(1).unwrap();
         let cfg = SingleStreamConfig {
             stream_id: StreamId(0),
@@ -831,8 +834,8 @@ impl<P: LinkPoolPacket> MuxCallbacks<P> for Quic2ClientRx {
 }
 
 struct Quic2DatagramDeviceClient {
-    pool_ref: &'static StaticPacketPool<32>,
-    mux: QuicMux<&'static StaticPacketPool<32>>,
+    pool_ref: &'static StaticPool<32>,
+    mux: QuicMux<&'static StaticPool<32>>,
     assoc: QuicLinkAssoc<StaticPacketLease<'static, 32>>,
     link_id: LinkId,
     io: PacketIo,
@@ -841,8 +844,8 @@ struct Quic2DatagramDeviceClient {
 
 impl Quic2DatagramDeviceClient {
     fn new(io: PacketIo, mtu: usize, is_serial: bool) -> Self {
-        let pool_ref: &'static StaticPacketPool<32> =
-            Box::leak(Box::new(StaticPacketPool::<32>::new()));
+        let pool_ref: &'static StaticPool<32> =
+            Box::leak(Box::new(StaticPool::<32>::new()));
         let limits = MuxLimits {
             initial_max_data: 64 * 1024,
             initial_max_stream_data: 32 * 1024,
@@ -1151,8 +1154,8 @@ impl Quic2DatagramDeviceClient {
 
 struct Quic2TcpDeviceClient {
     tcp: TcpStream,
-    pool_ref: &'static StaticPacketPool<32>,
-    mux: QuicMux<&'static StaticPacketPool<32>>,
+    pool_ref: &'static StaticPool<32>,
+    mux: QuicMux<&'static StaticPool<32>>,
     assoc: QuicLinkAssoc<StaticPacketLease<'static, 32>>,
     link_id: LinkId,
     rx_wire_buf: Vec<u8>,
@@ -1166,8 +1169,8 @@ impl Quic2TcpDeviceClient {
             .expect("connect mod_quic2 TCP");
         let _ = tcp.set_nodelay(true);
 
-        let pool_ref: &'static StaticPacketPool<32> =
-            Box::leak(Box::new(StaticPacketPool::<32>::new()));
+        let pool_ref: &'static StaticPool<32> =
+            Box::leak(Box::new(StaticPool::<32>::new()));
         let limits = MuxLimits {
             initial_max_data: 64 * 1024,
             initial_max_stream_data: 32 * 1024,
@@ -1514,11 +1517,11 @@ async fn live_device_all_5_transports_verification_and_benchmarks() {
     let _ = sys_start(&serial_path, "nan", &[]);
     let mut sleepy_buf = [0u8; 32];
     let mut sw = cbor::Writer::new(&mut sleepy_buf);
-    sw.map(1).uint(1).boolean(false);
+    sw.begin_tagged().uint(1).boolean(false).end();
     let _ = serial_native_call(&serial_path, 46, 6, sw.finish().unwrap());
     let mut awake_buf = [0u8; 32];
     let mut aw = cbor::Writer::new(&mut awake_buf);
-    aw.map(1).uint(1).uint(300_000);
+    aw.begin_tagged().uint(1).uint(300_000).end();
     let _ = serial_native_call(&serial_path, 46, 10, aw.finish().unwrap());
 
     sys_stop(&serial_path, "mux").expect("stop mux");
@@ -1852,7 +1855,7 @@ async fn live_device_all_5_transports_verification_and_benchmarks() {
             g.shutdown().expect("shutdown serial mux guard");
         }
 
-        let mux_status = serial_native_call(&serial_path, 52, 1, &[0xa0]).expect("mux.status");
+        let mux_status = serial_native_call(&serial_path, 52, 1, &[0xf4, 0xff]).expect("mux.status");
         assert_eq!(cbor::get_int(&mux_status, 7).unwrap(), Some(0)); // 0 errors
         sys_stop(&serial_path, "mux").expect("stop mux");
     }
@@ -1865,8 +1868,8 @@ async fn live_device_all_5_transports_verification_and_benchmarks() {
         sys_start(&serial_path, "test", b"probe").expect("start test in probe mode");
         let _ = sys_stop(&serial_path, "quic");
         sys_start(&serial_path, "qlink", &[]).expect("start qlink");
-        serial_native_call(&serial_path, 54, 2, &[0xa0]).expect("qlink.reset");
-        let _ = serial_native_call(&serial_path, 54, 1, &[0xa0]).expect("qlink.status");
+        serial_native_call(&serial_path, 54, 2, &[0xf4, 0xff]).expect("qlink.reset");
+        let _ = serial_native_call(&serial_path, 54, 1, &[0xf4, 0xff]).expect("qlink.status");
         let mut req_id = 4000u64;
 
         // (a) Wi-Fi UDP `:3339`
@@ -1938,8 +1941,8 @@ async fn live_device_all_5_transports_verification_and_benchmarks() {
 
         // Reset `qlink` before switching to PPP serial so packet numbers start at 0 cleanly.
         let _ = sys_stop(&serial_path, "quic");
-        serial_native_call(&serial_path, 54, 2, &[0xa0]).expect("qlink.reset");
-        let _ = serial_native_call(&serial_path, 54, 1, &[0xa0]).expect("qlink.status");
+        serial_native_call(&serial_path, 54, 2, &[0xf4, 0xff]).expect("qlink.reset");
+        let _ = serial_native_call(&serial_path, 54, 1, &[0xf4, 0xff]).expect("qlink.status");
 
         // (b) PPP serial (`--port 242`)
         {
@@ -2003,7 +2006,7 @@ async fn live_device_all_5_transports_verification_and_benchmarks() {
             });
         } // `cli` dropped here, releasing serial port before `serial_native_call`!
 
-        let qlink_status = serial_native_call(&serial_path, 54, 1, &[0xa0]).expect("qlink.status");
+        let qlink_status = serial_native_call(&serial_path, 54, 1, &[0xf4, 0xff]).expect("qlink.status");
         eprintln!(
             "qlink.status: rx={:?} tx={:?} retained={:?} errors={:?} last_error={:?}",
             cbor::get_int(&qlink_status, 2),
@@ -2025,8 +2028,8 @@ async fn live_device_all_5_transports_verification_and_benchmarks() {
         sys_start(&serial_path, "test", b"probe").expect("start test in probe mode");
         let _ = sys_stop(&serial_path, "quic");
         sys_start(&serial_path, "quic2", &[]).expect("start quic2");
-        serial_native_call(&serial_path, 55, 2, &[0xa0]).expect("quic2.reset");
-        let _ = serial_native_call(&serial_path, 55, 1, &[0xa0]).expect("quic2.status");
+        serial_native_call(&serial_path, 55, 2, &[0xf4, 0xff]).expect("quic2.reset");
+        let _ = serial_native_call(&serial_path, 55, 1, &[0xf4, 0xff]).expect("quic2.status");
         let mut req_id = 5000u64;
 
         // (a) Wi-Fi UDP `:3339`
@@ -2097,8 +2100,8 @@ async fn live_device_all_5_transports_verification_and_benchmarks() {
         }
 
         let _ = sys_stop(&serial_path, "quic");
-        serial_native_call(&serial_path, 55, 2, &[0xa0]).expect("quic2.reset");
-        let _ = serial_native_call(&serial_path, 55, 1, &[0xa0]).expect("quic2.status");
+        serial_native_call(&serial_path, 55, 2, &[0xf4, 0xff]).expect("quic2.reset");
+        let _ = serial_native_call(&serial_path, 55, 1, &[0xf4, 0xff]).expect("quic2.status");
 
         // (b) PPP serial (`--port 243`)
         {
@@ -2163,8 +2166,8 @@ async fn live_device_all_5_transports_verification_and_benchmarks() {
         } // `cli` dropped here, releasing serial port before `serial_native_call`!
 
         let _ = sys_stop(&serial_path, "quic");
-        serial_native_call(&serial_path, 55, 2, &[0xa0]).expect("quic2.reset");
-        let _ = serial_native_call(&serial_path, 55, 1, &[0xa0]).expect("quic2.status");
+        serial_native_call(&serial_path, 55, 2, &[0xf4, 0xff]).expect("quic2.reset");
+        let _ = serial_native_call(&serial_path, 55, 1, &[0xf4, 0xff]).expect("quic2.status");
 
         // (c) Wi-Fi TCP `:5231` (`--stream 6`)
         {
@@ -2231,7 +2234,7 @@ async fn live_device_all_5_transports_verification_and_benchmarks() {
             tcp_cli.close().await;
         }
 
-        let quic2_status = serial_native_call(&serial_path, 55, 1, &[0xa0]).expect("quic2.status");
+        let quic2_status = serial_native_call(&serial_path, 55, 1, &[0xf4, 0xff]).expect("quic2.status");
         eprintln!(
             "quic2.status: assocs={:?} streams={:?} tcp={:?} rx={:?} tx={:?} retained={:?} errors={:?} last_error={:?}",
             cbor::get_int(&quic2_status, 1),
@@ -2261,7 +2264,7 @@ async fn live_device_all_5_transports_verification_and_benchmarks() {
     ] {
         let mut fbuf = [0u8; 32];
         let mut fw = cbor::Writer::new(&mut fbuf);
-        fw.map(1).uint(1).bytes(fname);
+        fw.begin_tagged().uint(1).bytes(fname).end();
         let fields = fw.finish().unwrap();
         let _ = serial_native_call(&serial_path, 16, 5, fields);
     }

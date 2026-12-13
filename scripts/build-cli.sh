@@ -14,15 +14,19 @@ case ${1:-} in
     --help) echo "scripts/build-cli.sh [--release]"; exit 0 ;;
     *) echo "scripts/build-cli.sh [--release]" >&2; exit 2 ;;
 esac
-if ! command -v mesh-api-gen >/dev/null || ! mesh-api-gen --help 2>&1 | grep -q -- --out-xip-vtable; then
-    for _cand in /ws/rust/ssh-mesh/target/x86_64-unknown-linux-musl/release /ws/rust/ssh-mesh/target/x86_64-unknown-linux-musl/debug; do
-        if [ -x "$_cand/mesh-api-gen" ] && "$_cand/mesh-api-gen" --help 2>&1 | grep -q -- --out-xip-vtable; then
-            export PATH="$_cand:$PATH"
-            break
-        fi
+_gen=$(command -v fval-gen || command -v mesh-api-gen || true)
+if [ -z "$_gen" ] || ! "$_gen" --help 2>&1 | grep -q -- --out-xip-vtable || ! "$_gen" --help 2>&1 | grep -q -- --out-proto; then
+    for _cand in /ws/fval/target/release /ws/fval/target/debug /ws/rust/ssh-mesh/target/x86_64-unknown-linux-musl/release /ws/rust/ssh-mesh/target/x86_64-unknown-linux-musl/debug; do
+        for _bin in fval-gen mesh-api-gen; do
+            if [ -x "$_cand/$_bin" ] && "$_cand/$_bin" --help 2>&1 | grep -q -- --out-xip-vtable && "$_cand/$_bin" --help 2>&1 | grep -q -- --out-proto; then
+                export PATH="$_cand:$PATH"
+                _gen="$_cand/$_bin"
+                break 2
+            fi
+        done
     done
 fi
-if command -v cbindgen >/dev/null && command -v mesh-api-gen >/dev/null; then
+if command -v cbindgen >/dev/null && [ -n "$_gen" ]; then
     if [ -f "$ROOT/api/generated/host.api.json" ]; then
         XIP_RUNTIME_VERSION="${XIP_RUNTIME_VERSION:-1}" scripts/gen.sh --schemas-only
     else

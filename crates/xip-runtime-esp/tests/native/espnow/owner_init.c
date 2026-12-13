@@ -80,12 +80,13 @@ void test_c_wifi_intent(void) {
     assert(hooks.wifi_tuning_set(&t)==XIP_ERR_ARG && changed_count==3);
     t.raw_rx=XIP_TUNE_DEFAULT;t.driver_tx=XIP_TUNE_ON;
     assert(hooks.wifi_tuning_set(&t)==XIP_ERR_UNSUPPORTED && changed_count==3);
-    // Generic Rust adopts C's saved-credentials behavior, including NOW.
+    // Saved credentials populate the intent without starting the radio; the caller chooses when to activate it.
     desired=(xip_wifi_intent){0};generation=0;saved_settings=true;
     hooks=(xip_host_hooks_t){.wifi_state=owner_state};
     xip_wifi_intent_install(&hooks);
-    assert(hooks.wifi_get(&back,&gen)==0 && back.radio && back.sta && back.now);
+    assert(hooks.wifi_get(&back,&gen)==0 && !back.radio && !back.sta && !back.now);
     assert(back.sta_ssid_len==4 && !memcmp(back.sta_ssid,"home",4));
+    assert(back.sta_psk_len==14 && !memcmp(back.sta_psk,"test-only-pass",14));
     hooks=(xip_host_hooks_t){.wifi_set=owner_set,.wifi_get=owner_get};
     xip_wifi_intent_install(&hooks);
     assert(hooks.wifi_set==owner_set && hooks.wifi_get==owner_get);

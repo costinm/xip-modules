@@ -29,9 +29,8 @@ mod psa_test;
 use state::{FlashOps, StateLog};
 use upload::{Action, Auth, Policy, Session};
 use wire::{target, Reject};
-use xip_abi::{
-    cbor, CallView, Hw, Module, ERR_AGAIN, ERR_BUSY, ERR_NOMEM, HOST_START, HOST_STOP,
-};
+use fval::compat as cbor;
+use xip_abi::{CallView, Hw, Module, ERR_AGAIN, ERR_BUSY, ERR_NOMEM, HOST_START, HOST_STOP};
 /// The component number of this module (`API.md`; `tools/mkmod.py` checks it against the manifest).
 const COMPONENT: i32 = 44;
 /// The loader scans the module partition (`data`) on pages of this size; a page that starts with the image header is a module.
@@ -136,7 +135,12 @@ impl PageSet {
 /// none, which is version 0). `None` when the manifest does not start `{1: name`.
 fn manifest_ident(m: &[u8]) -> Option<(&[u8], u32)> {
     let mut r = cbor::Reader::new(m);
-    let (Some(cbor::Item::Map(_)), Some(cbor::Item::Uint(1)), Some(cbor::Item::Text(name))) = (r.next(), r.next(), r.next()) else {
+    let (
+        Some(cbor::Item::BeginMap | cbor::Item::BeginTagged),
+        Some(cbor::Item::Uint(1)),
+        Some(cbor::Item::Bytes(name)),
+    ) = (r.next(), r.next(), r.next())
+    else {
         return None;
     };
     let mut peek = r;
@@ -291,22 +295,22 @@ fn for_module_status(hw: Hw, mut f: impl FnMut(&[u8], u64, bool, Option<u64>, Op
         return false;
     }
     let mut r = cbor::Reader::new(&bytes[..n as usize]);
-    let Some(cbor::Item::Array(count)) = r.next() else {
+    let Some(cbor::Item::BeginList) = r.next() else {
         return false;
     };
-    for _ in 0..count {
-        let Some(cbor::Item::Map(fields)) = r.next() else {
+    while !r.at_end() {
+        let Some(cbor::Item::BeginMap | cbor::Item::BeginTagged) = r.next() else {
             return false;
         };
         let (mut tag, mut running, mut name, mut page, mut quarantined) = (0, false, &[][..], None, None);
-        for _ in 0..fields {
+        while !r.at_end() {
             let Some(cbor::Item::Uint(key)) = r.next() else {
                 return false;
             };
             match key {
                 14 => { quarantined=match r.next(){Some(cbor::Item::Bool(v))=>Some(v),_=>None}; }
                 1 | 2 | 4 | 12 => match (key, r.next()) {
-                    (1, Some(cbor::Item::Text(v))) => name = v,
+                    (1, Some(cbor::Item::Bytes(v))) => name = v,
                     (2, Some(cbor::Item::Uint(v))) => tag = v,
                     (4, Some(cbor::Item::Bool(v))) => running = v,
                     (12, Some(cbor::Item::Uint(v))) => page = Some(v),
@@ -364,12 +368,17 @@ fn running_partition(hw: Hw) -> Option<(u32, u32)> {
     let mut bytes = [0u8; 3072]; // the whole status, the modules list included
     let n = hw.device_info(&mut bytes).ok()?;
     let mut r = cbor::Reader::new(&bytes[..n]);
-    let (Some(cbor::Item::Map(_)), Some(cbor::Item::Uint(1)), Some(cbor::Item::Map(fields))) = (r.next(), r.next(), r.next()) else {
+    let (
+        Some(cbor::Item::BeginMap | cbor::Item::BeginTagged),
+        Some(cbor::Item::Uint(1)),
+        Some(cbor::Item::BeginMap | cbor::Item::BeginTagged),
+    ) = (r.next(), r.next(), r.next())
+    else {
         return None;
     };
     let (mut offset, mut size) = (None, None);
     let (mut image_offset, mut image_size) = (None, None);
-    for _ in 0..fields {
+    while !r.at_end() {
         let Some(cbor::Item::Uint(key)) = r.next() else {
             return None;
         };
@@ -378,7 +387,7 @@ fn running_partition(hw: Hw) -> Option<(u32, u32)> {
             (6, cbor::Item::Uint(v)) => size = Some(v as u32),
             (8, cbor::Item::Uint(v)) => image_offset = Some(v as u32),
             (9, cbor::Item::Uint(v)) => image_size = Some(v as u32),
-            (_, cbor::Item::Array(_) | cbor::Item::Map(_)) => return None,
+            (_, cbor::Item::BeginList | cbor::Item::BeginSet | cbor::Item::BeginMap | cbor::Item::BeginTagged) => return None,
             _ => {}
         }
     }
@@ -1027,8 +1036,8 @@ impl Connection {
         if now.saturating_sub(self.trace_at) < 5000 { return; }
         self.trace_at = now;
         let mut data=[0;64];let mut w=cbor::Writer::new(&mut data);
-        w.map(7).uint(0).uint(16).uint(1).uint(self.work as u64).uint(2).boolean(self.waiting)
-         .uint(3).uint(self.fed as u64).uint(4).uint(self.base as u64).uint(5).uint(self.at as u64).uint(6).uint(self.job);
+        w.map().uint(0).uint(16).uint(1).uint(self.work as u64).uint(2).boolean(self.waiting)
+         .uint(3).uint(self.fed as u64).uint(4).uint(self.base as u64).uint(5).uint(self.at as u64).uint(6).uint(self.job).end();
         if let Some(data)=w.finish(){let _=hw.info_publish(COMPONENT,101,data);}
 
     }
@@ -1146,7 +1155,7 @@ impl State {
         if self.status_published && self.status_busy == busy { return; }
         let mut map = [0u8; 32];
         let mut w = cbor::Writer::new(&mut map);
-        w.map(3).uint(1).uint(wire::PORT as u64).uint(2).boolean(self.started).uint(3).boolean(busy);
+        w.begin_tagged().uint(1).uint(wire::PORT as u64).uint(2).boolean(self.started).uint(3).boolean(busy).end();
         if let Some(map) = w.finish() {
             if hw.info_publish(COMPONENT, 0, map) == 0 {
                 self.status_published = true;
@@ -1174,7 +1183,7 @@ impl Module for State {
     fn handle(&mut self, hw: &Hw, call: &CallView) -> i32 {
         if self.panic_inflight && call.component==15 && call.method==18 && call.id==panic_log::PREPARE_ID {
             self.panic_inflight=false;
-            if matches!(xip_abi::cbor::Reader::new(call.data).next(),Some(xip_abi::cbor::Item::Map(_))){self.panic_occupied=panic_log::arm_existing(*hw);}
+            if matches!(fval::compat::Reader::new(call.data).next(),Some(fval::compat::Item::BeginMap | fval::compat::Item::BeginTagged)){self.panic_occupied=panic_log::arm_existing(*hw);}
             return 0;
         }
         if self.panic_inflight && panic_log::acknowledge(*hw, call) { self.panic_inflight=false; return 0; }
@@ -1282,7 +1291,7 @@ impl Module for State {
                 let closed=call.method==IO && call.id as u32==unsafe{(*self.tcp).socket()} && call.value==xip_abi::SOCKET_EVENT_CLOSED as i32;
                 if closed || self.files.is_null(){network::event(*hw,15);self.close_tcp(*hw);}else{
                     match unsafe{(*self.tcp).pump(*hw,&mut *self.files)} {
-                        Ok(false)=>{},Ok(true)=>self.close_tcp(*hw),Err(e)=>{let mut data=[0;16];let mut w=cbor::Writer::new(&mut data);w.map(2).uint(0).uint(2).uint(1).int(e as i64);if let Some(data)=w.finish(){hw.info_publish(COMPONENT,101,data);}self.close_tcp(*hw);}
+                        Ok(false)=>{},Ok(true)=>self.close_tcp(*hw),Err(e)=>{let mut data=[0;16];let mut w=cbor::Writer::new(&mut data);w.map().uint(0).uint(2).uint(1).int(e as i64).end();if let Some(data)=w.finish(){hw.info_publish(COMPONENT,101,data);}self.close_tcp(*hw);}
                     }
                 }
             }

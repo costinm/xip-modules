@@ -1,158 +1,230 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-/* A small CBOR (RFC 8949) encoder and decoder for modules and hosts: header-only, freestanding (no libc), nothing
- * to link. Requests and answers of a module are one CBOR map whose keys are the field tags of its API.md, as in
- * the ssh-mesh envelope. Supported: unsigned and negative integers up to 64 bits, byte and text strings, arrays,
- * maps, booleans and null; definite lengths only. Floats, tags and indefinite lengths are rejected by the
- * decoder (`xip_cbor_next` returns -1) rather than guessed at.
- *
- *   uint8_t buf[64];
- *   xip_cbor_w w;
- *   xip_cbor_init(&w, buf, sizeof(buf));
- *   xip_cbor_map(&w, 2);
- *   xip_cbor_uint(&w, 1); xip_cbor_int(&w, -68);          // field 1: rssi
- *   xip_cbor_uint(&w, 2); xip_cbor_text(&w, "ok", 2);     // field 2: text
- *   int n = xip_cbor_done(&w);                           // length, or XIP_ERR_SIZE if buf was too small
- *
- *   uint64_t tag;  xip_cbor_item it;  xip_cbor_r v;
- *   if (xip_cbor_get(req, len, 1, &v) == 0 && xip_cbor_next(&v, &it) == 0 && xip_cbor_as_int(&it, &x) == 0) ...
- */
+/* Unified freestanding FVal2 codec wrapper for C runtime, loader, and C modules. */
 #pragma once
 
 #include <stddef.h>
 #include <stdint.h>
 
+#include "framed.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-#define XIP_CBOR_UINT 0
+#define XIP_CBOR_UINT   0
 #define XIP_CBOR_NEGINT 1
-#define XIP_CBOR_BYTES 2
-#define XIP_CBOR_TEXT 3
-#define XIP_CBOR_ARRAY 4
-#define XIP_CBOR_MAP 5
-#define XIP_CBOR_BOOL 6    /* `arg` is 0 or 1 */
-#define XIP_CBOR_NULL 7    /* null and undefined */
+#define XIP_CBOR_BYTES  2
+#define XIP_CBOR_TEXT   2   /* Unified bytes/text primitive in FVal */
+#define XIP_CBOR_ARRAY  4
+#define XIP_CBOR_MAP    5
+#define XIP_CBOR_BOOL   6   /* `arg` is 0 or 1 */
+#define XIP_CBOR_NULL   7   /* NONE */
 
-/* ---- encoder: writes into a caller buffer; an overflow is remembered and reported by xip_cbor_done ---- */
-typedef struct { uint8_t *p; size_t cap, len; int overflow; } xip_cbor_w;
+/* =========================================================================
+ * FVal2 (`fval::wire`) backend via `include/framed.h`
+ * ========================================================================= */
+
+#define XIP_CBOR_EMPTY_MAP_BYTES { FVAL_OP_TAGGED, FVAL_OP_BREAK }
+#define XIP_CBOR_EMPTY_MAP_LEN   2u
+
+typedef struct {
+    fval_w fw;
+    uint16_t rem[16];
+    uint8_t depth;
+} xip_cbor_w;
 
 static inline void xip_cbor_init(xip_cbor_w *w, uint8_t *buf, size_t cap)
 {
-    w->p = buf; w->cap = cap; w->len = 0; w->overflow = 0;
+    fval_init(&w->fw, buf, cap);
+    w->depth = 0;
 }
 
-static inline void xip_cbor_put(xip_cbor_w *w, const void *data, size_t n)
+static inline void xip_cbor_step(xip_cbor_w *w)
 {
-    if (w->len + n > w->cap) { w->overflow = 1; return; }
-    const uint8_t *s = data;
-    for (size_t i = 0; i < n; i++) w->p[w->len + i] = s[i];
-    w->len += n;
-}
-
-/* 32-bit word operations only: a module links no libgcc, and 64-bit shifts by a variable are library calls. */
-static inline void xip_cbor_head(xip_cbor_w *w, uint8_t major, uint64_t arg)
-{
-    uint8_t h[9];
-    size_t n = 1;
-    const uint32_t hi = (uint32_t)(arg >> 32), lo = (uint32_t)arg;
-    if (hi == 0 && lo < 24) h[0] = (uint8_t)(major << 5 | lo);
-    else if (hi == 0 && lo <= 0xff) { h[0] = (uint8_t)(major << 5 | 24); h[1] = (uint8_t)lo; n = 2; }
-    else if (hi == 0 && lo <= 0xffff) { h[0] = (uint8_t)(major << 5 | 25); h[1] = (uint8_t)(lo >> 8); h[2] = (uint8_t)lo; n = 3; }
-    else if (hi == 0) {
-        h[0] = (uint8_t)(major << 5 | 26);
-        h[1] = (uint8_t)(lo >> 24); h[2] = (uint8_t)(lo >> 16); h[3] = (uint8_t)(lo >> 8); h[4] = (uint8_t)lo;
-        n = 5;
-    } else {
-        h[0] = (uint8_t)(major << 5 | 27);
-        h[1] = (uint8_t)(hi >> 24); h[2] = (uint8_t)(hi >> 16); h[3] = (uint8_t)(hi >> 8); h[4] = (uint8_t)hi;
-        h[5] = (uint8_t)(lo >> 24); h[6] = (uint8_t)(lo >> 16); h[7] = (uint8_t)(lo >> 8); h[8] = (uint8_t)lo;
-        n = 9;
+    while (w->depth > 0 && w->rem[w->depth - 1] > 0) {
+        w->rem[w->depth - 1]--;
+        if (w->rem[w->depth - 1] == 0) {
+            fval_end(&w->fw);
+            w->depth--;
+        } else {
+            break;
+        }
     }
-    xip_cbor_put(w, h, n);
 }
 
-static inline void xip_cbor_uint(xip_cbor_w *w, uint64_t v) { xip_cbor_head(w, 0, v); }
-static inline void xip_cbor_int(xip_cbor_w *w, int64_t v)
+static inline void xip_cbor_open_container(xip_cbor_w *w, uint8_t op, size_t count)
 {
-    if (v >= 0) xip_cbor_head(w, 0, (uint64_t)v); else xip_cbor_head(w, 1, (uint64_t)(-(v + 1)));
+    fval_put1(&w->fw, op);
+    if (count == 0) {
+        fval_end(&w->fw);
+        xip_cbor_step(w);
+        return;
+    }
+    if (w->depth >= 16u || count > 0xFFFFu) {
+        w->fw.overflow = 1;
+        return;
+    }
+    w->rem[w->depth++] = (uint16_t)count;
 }
-static inline void xip_cbor_bytes(xip_cbor_w *w, const void *data, size_t n) { xip_cbor_head(w, 2, n); xip_cbor_put(w, data, n); }
-static inline void xip_cbor_text(xip_cbor_w *w, const char *s, size_t n) { xip_cbor_head(w, 3, n); xip_cbor_put(w, s, n); }
-static inline void xip_cbor_array(xip_cbor_w *w, size_t items) { xip_cbor_head(w, 4, items); }
-static inline void xip_cbor_map(xip_cbor_w *w, size_t pairs) { xip_cbor_head(w, 5, pairs); }
-static inline void xip_cbor_bool(xip_cbor_w *w, int v) { uint8_t b = v ? 0xf5 : 0xf4; xip_cbor_put(w, &b, 1); }
-static inline void xip_cbor_null(xip_cbor_w *w) { uint8_t b = 0xf6; xip_cbor_put(w, &b, 1); }
 
-/* The encoded length, or -8 (XIP_ERR_SIZE) if the buffer was too small. */
-static inline int xip_cbor_done(const xip_cbor_w *w) { return w->overflow ? -8 : (int)w->len; }
+static inline void xip_cbor_uint(xip_cbor_w *w, uint64_t v)  { fval_uint(&w->fw, v); xip_cbor_step(w); }
+static inline void xip_cbor_int(xip_cbor_w *w, int64_t v)    { fval_int(&w->fw, v);  xip_cbor_step(w); }
+static inline void xip_cbor_bytes(xip_cbor_w *w, const void *data, size_t n) { fval_bytes(&w->fw, data, n); xip_cbor_step(w); }
+static inline void xip_cbor_text(xip_cbor_w *w, const char *s, size_t n)     { fval_bytes(&w->fw, s, n);    xip_cbor_step(w); }
+static inline void xip_cbor_bool(xip_cbor_w *w, int v)       { fval_bool(&w->fw, v); xip_cbor_step(w); }
+static inline void xip_cbor_null(xip_cbor_w *w)              { fval_none(&w->fw);    xip_cbor_step(w); }
+static inline void xip_cbor_array(xip_cbor_w *w, size_t items) { xip_cbor_open_container(w, FVAL_OP_LIST, items); }
+static inline void xip_cbor_map(xip_cbor_w *w, size_t pairs) {
+    if (pairs > 0x7FFFu) { w->fw.overflow = 1; return; }
+    xip_cbor_open_container(w, FVAL_OP_MAP, pairs * 2u);
+}
+static inline void xip_cbor_tagged(xip_cbor_w *w, size_t pairs) {
+    if (pairs > 0x7FFFu) { w->fw.overflow = 1; return; }
+    xip_cbor_open_container(w, FVAL_OP_TAGGED, pairs * 2u);
+}
+static inline void xip_cbor_raw(xip_cbor_w *w, const void *data, size_t n) { fval_put(&w->fw, data, n); xip_cbor_step(w); }
+static inline void xip_cbor_put(xip_cbor_w *w, const void *data, size_t n) { xip_cbor_raw(w, data, n); }
+
+/* Open-ended TAGGED prefix for streaming envelope heads (`xip_envelope_head`). */
+static inline void xip_cbor_open_tagged_raw(xip_cbor_w *w) { fval_begin_tagged(&w->fw); }
+static inline void xip_cbor_close_raw(xip_cbor_w *w)       { fval_end(&w->fw); }
+
+static inline int xip_cbor_w_overflow(const xip_cbor_w *w) { return w->fw.overflow; }
+static inline void xip_cbor_w_tail(xip_cbor_w *w, uint8_t **ptr, size_t *rem)
+{
+    *ptr = w->fw.p + w->fw.len;
+    *rem = (w->fw.overflow || w->fw.len > w->fw.cap) ? 0 : (w->fw.cap - w->fw.len);
+}
+static inline void xip_cbor_w_advance(xip_cbor_w *w, size_t n)
+{
+    if (w->fw.overflow || n > w->fw.cap - w->fw.len) { w->fw.overflow = 1; return; }
+    w->fw.len += n;
+    xip_cbor_step(w);
+}
+
+static inline int xip_cbor_done(const xip_cbor_w *w)
+{
+    if (w->depth != 0) return -8;
+    return fval_done(&w->fw);
+}
+
+static inline int xip_cbor_done_open(const xip_cbor_w *w) { return fval_done(&w->fw); }
 
 /* ---- decoder ---- */
 typedef struct { const uint8_t *p; size_t len; } xip_cbor_r;
 
 typedef struct {
     uint8_t type;           /* XIP_CBOR_* */
-    uint64_t arg;           /* UINT: the value. NEGINT: -1 - arg. BOOL: 0/1. */
-    const uint8_t *data;    /* BYTES, TEXT: the content (points into the input) */
-    size_t n;               /* BYTES, TEXT: length. ARRAY: items. MAP: pairs. */
+    uint64_t arg;           /* UINT: value. NEGINT: -1 - arg. BOOL: 0/1. */
+    const uint8_t *data;    /* BYTES/TEXT: pointer into input */
+    size_t n;               /* BYTES/TEXT: byte len. ARRAY: items. MAP: pairs. */
+    xip_cbor_r sub;         /* ARRAY/MAP: sub-reader over children */
 } xip_cbor_item;
 
 static inline void xip_cbor_reader(xip_cbor_r *r, const uint8_t *data, size_t len) { r->p = data; r->len = len; }
 
-/* Read one item head and, for bytes and text, its content. For an array or a map only the head is consumed: the
- * caller reads `n` items (`2 * n` for a map) next. 0 on success, -1 if the input is malformed or unsupported. */
+static inline int xip_cbor_is_map_head(const uint8_t *data, size_t len)
+{
+    return data && len > 0 && (data[0] == FVAL_OP_MAP || data[0] == FVAL_OP_TAGGED);
+}
+
 static inline int xip_cbor_next(xip_cbor_r *r, xip_cbor_item *it)
 {
-    if (r->len == 0) return -1;
-    const uint8_t b = r->p[0];
-    const uint8_t major = b >> 5, info = b & 31;
-    size_t used = 1;
-    uint64_t arg = info;
-    if (major == 7) {
-        r->p++; r->len--;
-        it->data = 0; it->n = 0;
-        if (info == 20 || info == 21) { it->type = XIP_CBOR_BOOL; it->arg = info == 21; return 0; }
-        if (info == 22 || info == 23) { it->type = XIP_CBOR_NULL; it->arg = 0; return 0; }
-        return -1;   /* floats, other simple values, break */
+    fval_r fr;
+    fval_reader(&fr, r->p, r->len);
+    fval_item fi;
+    if (fval_next(&fr, &fi) != FVAL_OK) return -1;
+    it->data = 0; it->n = 0; it->arg = 0; it->sub.p = 0; it->sub.len = 0;
+    switch (fi.type) {
+    case FVAL_UINT:   it->type = XIP_CBOR_UINT;   it->arg = fi.arg; r->p = fr.p; r->len = fr.len; return 0;
+    case FVAL_NEG:    it->type = XIP_CBOR_NEGINT; it->arg = fi.arg; r->p = fr.p; r->len = fr.len; return 0;
+    case FVAL_BYTES:  it->type = XIP_CBOR_BYTES;  it->data = fi.data; it->n = fi.n; r->p = fr.p; r->len = fr.len; return 0;
+    case FVAL_BOOL:   it->type = XIP_CBOR_BOOL;   it->arg = fi.arg; r->p = fr.p; r->len = fr.len; return 0;
+    case FVAL_NONE:   it->type = XIP_CBOR_NULL;   r->p = fr.p; r->len = fr.len; return 0;
+    case FVAL_LIST:
+    case FVAL_MAP:
+    case FVAL_TAGGED: {
+        const uint8_t *inner = fr.p;
+        size_t count = 0;
+        while (fr.len > 0 && fr.p[0] != FVAL_OP_BREAK) {
+            if (fi.type == FVAL_TAGGED) {
+                fval_item k;
+                if (fval_next(&fr, &k) != FVAL_OK || k.type != FVAL_UINT || k.arg == 0 ||
+                    k.arg > FVAL_MAX_TAG) return -1;
+                if (fval_validate_value(&fr) != FVAL_OK) return -1;
+                count++;
+            } else if (fi.type == FVAL_MAP) {
+                if (fval_validate_value(&fr) != FVAL_OK) return -1;
+                if (fval_validate_value(&fr) != FVAL_OK) return -1;
+                count++;
+            } else {
+                if (fval_validate_value(&fr) != FVAL_OK) return -1;
+                count++;
+            }
+        }
+        if (fr.len == 0 || fr.p[0] != FVAL_OP_BREAK) return -1;
+        it->type = (fi.type == FVAL_LIST) ? XIP_CBOR_ARRAY : XIP_CBOR_MAP;
+        it->n = count;
+        it->sub.p = inner;
+        it->sub.len = (size_t)(fr.p - inner);
+        fr.p++; fr.len--;
+        r->p = fr.p; r->len = fr.len;
+        return 0;
     }
-    if (info >= 28) return -1;   /* indefinite lengths and reserved */
-    if (info >= 24) {
-        const size_t extra = (size_t)1 << (info - 24);   /* 1, 2, 4, 8 */
-        if (info > 27 || r->len < 1 + extra) return -1;
-        uint32_t hi = 0, lo = 0;
-        for (size_t i = 0; i < extra; i++) { hi = hi << 8 | lo >> 24; lo = lo << 8 | r->p[1 + i]; }
-        arg = (uint64_t)hi << 32 | lo;
-        used += extra;
+    default:
+        return -1;
     }
-    if (major == 6) return -1;   /* tags */
-    r->p += used; r->len -= used;
-    it->type = major; it->arg = arg; it->data = 0; it->n = 0;
-    if (major == 2 || major == 3) {
-        if (arg > r->len) return -1;
-        it->data = r->p; it->n = (size_t)arg;
-        r->p += arg; r->len -= (size_t)arg;
-    } else if (major == 4 || major == 5) {
-        if (arg > r->len) return -1;   /* every item takes at least a byte: rejects absurd counts */
-        it->n = (size_t)arg;
-    }
-    return 0;
 }
 
-/* Step over one whole item, including nested arrays and maps. */
 static inline int xip_cbor_skip(xip_cbor_r *r)
 {
-    size_t pending = 1;
-    while (pending) {
-        xip_cbor_item it;
-        if (xip_cbor_next(r, &it)) return -1;
-        pending--;
-        if (it.type == XIP_CBOR_ARRAY) pending += it.n;
-        else if (it.type == XIP_CBOR_MAP) pending += 2 * it.n;
-    }
+    fval_r fr;
+    fval_reader(&fr, r->p, r->len);
+    if (fval_validate_value(&fr) != FVAL_OK) return -1;
+    r->p = fr.p; r->len = fr.len;
     return 0;
 }
 
-/* The integer value of a UINT or NEGINT item; -1 if it is another type or does not fit in 64 bits signed. */
+static inline int xip_cbor_valid_map(const uint8_t *data, size_t len)
+{
+    if (!xip_cbor_is_map_head(data, len)) return 0;
+    fval_r fr;
+    fval_reader(&fr, data, len);
+    return fval_validate_value(&fr) == FVAL_OK && fr.len == 0;
+}
+
+static inline int xip_cbor_get(const uint8_t *data, size_t len, uint64_t key, xip_cbor_r *value)
+{
+    if (!xip_cbor_is_map_head(data, len)) return -1;
+    fval_r fr;
+    fval_reader(&fr, data, len);
+    fval_item head;
+    if (fval_next(&fr, &head) != FVAL_OK) return -1;
+    while (fr.len > 0 && fr.p[0] != FVAL_OP_BREAK) {
+        fval_item k;
+        if (fval_next(&fr, &k) != FVAL_OK) return -1;
+        if (head.type == FVAL_TAGGED) {
+            if (k.type != FVAL_UINT || k.arg == 0 || k.arg > FVAL_MAX_TAG) return -1;
+        } else {
+            if (k.type != FVAL_UINT && k.type != FVAL_NEG && k.type != FVAL_BYTES && k.type != FVAL_BOOL) return -1;
+        }
+        if (k.type == FVAL_UINT && k.arg == key) {
+            value->p = fr.p; value->len = fr.len;
+            return 0;
+        }
+        if (fval_validate_value(&fr) != FVAL_OK) return -1;
+    }
+    if (fr.len == 0 || fr.p[0] != FVAL_OP_BREAK) return -1;
+    return 1;
+}
+
+static inline int xip_cbor_sub_get(const xip_cbor_r *parent, uint64_t key, xip_cbor_r *value)
+{
+    return xip_cbor_get(parent->p, parent->len, key, value);
+}
+
+/* ---- shared convenience helpers ---- */
+
 static inline int xip_cbor_as_int(const xip_cbor_item *it, int64_t *out)
 {
     if (it->type == XIP_CBOR_UINT && it->arg <= 0x7fffffffffffffffull) { *out = (int64_t)it->arg; return 0; }
@@ -160,30 +232,18 @@ static inline int xip_cbor_as_int(const xip_cbor_item *it, int64_t *out)
     return -1;
 }
 
-/* In a CBOR map `data`, find the value of the unsigned-integer key `key` (a field tag). 0: found, `value` is
- * positioned at it; 1: no such key; -1: not a well-formed map. Keys of another type are skipped. */
-static inline int xip_cbor_get(const uint8_t *data, size_t len, uint64_t key, xip_cbor_r *value)
-{
-    xip_cbor_r r;
-    xip_cbor_item it;
-    xip_cbor_reader(&r, data, len);
-    if (xip_cbor_next(&r, &it) || it.type != XIP_CBOR_MAP) return -1;
-    for (size_t i = 0; i < it.n; i++) {
-        xip_cbor_item k;
-        if (xip_cbor_next(&r, &k)) return -1;
-        if (k.type == XIP_CBOR_ARRAY || k.type == XIP_CBOR_MAP) { r.p -= 0; return -1; }   /* only scalar keys */
-        if (k.type == XIP_CBOR_UINT && k.arg == key) { *value = r; return 0; }
-        if (xip_cbor_skip(&r)) return -1;
-    }
-    return 1;
-}
-
-/* Shorthands for the common fields. Return 0 when the field is present and of that type, 1 when it is absent, -1
- * when it is present but of another type or the map is malformed. */
 static inline int xip_cbor_get_int(const uint8_t *data, size_t len, uint64_t key, int64_t *out)
 {
     xip_cbor_r v; xip_cbor_item it;
     int rc = xip_cbor_get(data, len, key, &v);
+    if (rc) return rc;
+    return xip_cbor_next(&v, &it) || xip_cbor_as_int(&it, out) ? -1 : 0;
+}
+
+static inline int xip_cbor_sub_get_int(const xip_cbor_r *parent, uint64_t key, int64_t *out)
+{
+    xip_cbor_r v; xip_cbor_item it;
+    int rc = xip_cbor_sub_get(parent, key, &v);
     if (rc) return rc;
     return xip_cbor_next(&v, &it) || xip_cbor_as_int(&it, out) ? -1 : 0;
 }

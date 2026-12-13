@@ -1,7 +1,8 @@
 //! One TCP connection carrying the same bounded envelope and raw stream body.
 use crate::files::Files;
+use fval::compat as cbor;
 use xip_abi::{
-    cbor, CallView, Hw, CALL_STREAM, ERR_AGAIN, ERR_ARG, ERR_SIZE, STREAM_CLOSED, STREAM_DATA,
+    envelope, CallView, Hw, CALL_STREAM, ERR_AGAIN, ERR_ARG, ERR_SIZE, STREAM_CLOSED, STREAM_DATA,
     STREAM_FIN, STREAM_OPEN,
 };
 pub struct Tcp {
@@ -64,7 +65,7 @@ impl Tcp {
             if self.error < 0 {
                 let mut buf = [0; 16];
                 let mut w = cbor::Writer::new(&mut buf);
-                w.map(1).uint(7).int(self.error as i64);
+                w.begin_tagged().uint(7).int(self.error as i64).end();
                 let b = w.finish().ok_or(ERR_SIZE)?;
                 let n = hw.socket_write(self.socket, &b[self.error_sent..]);
                 if n == ERR_AGAIN {
@@ -113,8 +114,8 @@ impl Tcp {
             self.used += 1;
             self.at += 1;
             let h = &self.header[..self.used];
-            let cbor::DevicePrefix::Complete { envelope, .. } =
-                cbor::decode_envelope_prefix(h, self.header.len())
+            let envelope::DevicePrefix::Complete { envelope, .. } =
+                envelope::decode_device_request_prefix(h, self.header.len())
             else {
                 continue;
             };

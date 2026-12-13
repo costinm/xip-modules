@@ -6,20 +6,28 @@ version = 4
 name = "esp-mod-mux"
 version = "0.1.0"
 dependencies = [
+ "fval",
  "quic-base",
  "quic-mux",
  "xip-abi",
 ]
 
 [[package]]
-name = "mesh-api"
+name = "frpc"
+version = "0.1.0"
+dependencies = [
+ "fval",
+]
+
+[[package]]
+name = "fval"
 version = "0.1.0"
 
 [[package]]
 name = "quic-base"
 version = "0.1.0"
 dependencies = [
- "mesh-api",
+ "frpc",
 ]
 
 [[package]]
@@ -33,5 +41,46 @@ dependencies = [
 name = "xip-abi"
 version = "0.1.0"
 dependencies = [
- "mesh-api",
+ "frpc",
+ "fval",
 ]
+
+[[patch.unused]]
+name = "mesh"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "quic-link"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "quic-relay"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "quic-tools"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "dmesh-discovery"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "dmesh-rawnan"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "mesh-uart"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "uart-codec"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "fval-convert"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "fval-schema"
+version = "0.1.0"

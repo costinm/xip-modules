@@ -3,7 +3,7 @@ use crate::fixtures::Loopback;
 use crate::runtime::*;
 use std::ffi::{c_char, c_void, CStr};
 use std::rc::Rc;
-use xip_abi::cbor::Writer;
+use fval::compat::Writer;
 use xip_abi::*;
 
 pub(crate) unsafe fn ctx<'a>(user: *mut c_void) -> (&'a Shared, Rc<Inst>) {
@@ -305,10 +305,11 @@ unsafe extern "C" fn h_led(user: *mut c_void, pin: i32, _r: u8, _g: u8, _b: u8) 
 unsafe extern "C" fn h_heap_info(user: *mut c_void, out: *mut u8, cap: usize) -> i32 {
     let _ = cx!(user, "heap_info");
     let v = cbor(|w| {
-        w.map(6);
+        w.begin_tagged();
         for (i, x) in [41000u64, 30000, 28000, 230000, 38000, 26000].iter().enumerate() {
             w.uint(i as u64 + 1).uint(*x);
         }
+        w.end();
     });
     put(out, cap, &v)
 }
@@ -380,14 +381,14 @@ unsafe extern "C" fn h_device_info(user: *mut c_void, out: *mut u8, cap: usize) 
         }
     }
     let mut v = cbor(|w| {
-        w.map(6).uint(1).map(if running.is_some(){5}else{1}).uint(4).text(&label);
+        w.begin_tagged().uint(1).begin_tagged().uint(4).text(&label);
         if let Some((at,size))=partition {w.uint(5).uint(at as u64).uint(6).uint(size as u64);}
         if let Some((at,size))=running {w.uint(8).uint(at as u64).uint(9).uint(size as u64);}
-        w.uint(2).map(0).uint(3).map(0).uint(4);
+        w.end().uint(2).begin_tagged().end().uint(3).begin_tagged().end().uint(4);
     });
     v.extend_from_slice(&module_info(sh));
     v.extend_from_slice(&cbor(|w| {
-        w.uint(5).map(0).uint(6).map(0);
+        w.uint(5).begin_tagged().end().uint(6).begin_tagged().end().end();
     }));
     put(out, cap, &v)
 }
@@ -400,13 +401,14 @@ fn module_info(sh: &Shared) -> Vec<u8> {
     if !sh.st.borrow().modules_cbor.is_empty() { return sh.st.borrow().modules_cbor.clone(); }
     let insts: Vec<_> = sh.insts.borrow().iter().filter(|m| m.registered.get()).cloned().collect();
     let mut data = vec![0; 64 + insts.len() * 128];
-    let mut w = Writer::new(&mut data); w.array(insts.len());
+    let mut w = Writer::new(&mut data); w.array();
     for m in insts {
         let st = m.st.borrow();
-        w.map(6).uint(1).text(&m.name).uint(2).uint(st.component.unwrap_or(0) as u64)
+        w.begin_tagged().uint(1).text(&m.name).uint(2).uint(st.component.unwrap_or(0) as u64)
             .uint(3).boolean(true).uint(4).boolean(!st.ended && st.calls != 0)
-            .uint(5).uint(0).uint(6).int(if st.result == RET_DONE as i32 { 0 } else { st.result as i64 });
+            .uint(5).uint(0).uint(6).int(if st.result == RET_DONE as i32 { 0 } else { st.result as i64 }).end();
     }
+    w.end();
     let len = w.finish().map_or(0, |v| v.len()); data.truncate(len); data
 }
 unsafe extern "C" fn h_modules_info(user: *mut c_void, out: *mut u8, cap: usize) -> i32 {
@@ -572,11 +574,15 @@ unsafe extern "C" fn h_send(user: *mut c_void, pkt: u32, len: usize, dst: u32, c
             let at = sl(sh.pool.slot(slot).add(e.start as usize), len);
             let failed = crate::envelope::is_error(at);
             let head = crate::envelope::head(p.component, p.method, p.id, failed.unwrap_or(0));
-            if len + head.len() <= PKT_MAX as usize && e.start as usize + len + head.len() <= sh.pool.slot_size() as usize {
+            let tail = usize::from(failed.is_none());
+            if len + head.len() + tail <= PKT_MAX as usize && e.start as usize + len + head.len() + tail <= sh.pool.slot_size() as usize {
                 let base = sh.pool.slot(slot).add(e.start as usize);
                 std::ptr::copy(base, base.add(head.len()), len);
                 std::ptr::copy_nonoverlapping(head.as_ptr(), base, head.len());
-                len = if failed.is_some() { head.len() } else { len + head.len() };
+                if failed.is_none() {
+                    *base.add(head.len() + len) = 0xff;
+                }
+                len = if failed.is_some() { head.len() } else { len + head.len() + 1 };
                 if !more {
                     me.st.borrow_mut().env.done(&p);
                 }

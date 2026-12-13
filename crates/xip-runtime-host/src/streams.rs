@@ -245,11 +245,11 @@ unsafe extern "C" fn feed(u: *mut c_void, id: u32, p: *const u8, n: usize, fin: 
             let mut s = sh.streams.borrow_mut();
             let e = s.entries.iter_mut().find(|e| e.id == id).unwrap();
             if e.header.is_empty() {
-                match cbor::decode_envelope_prefix(
+                match xip_abi::envelope::decode_device_request_prefix(
                     core::slice::from_raw_parts(p.add(consumed), n - consumed),
                     512,
                 ) {
-                    cbor::DevicePrefix::Complete {
+                    xip_abi::envelope::DevicePrefix::Complete {
                         envelope,
                         body_offset,
                     } => {
@@ -261,7 +261,7 @@ unsafe extern "C" fn feed(u: *mut c_void, id: u32, p: *const u8, n: usize, fin: 
                             envelope.fields.to_vec(),
                         ))
                     }
-                    cbor::DevicePrefix::Incomplete => {
+                    xip_abi::envelope::DevicePrefix::Incomplete => {
                         let rem = n - consumed;
                         if rem > 512 {
                             return ERR_SIZE;
@@ -273,7 +273,7 @@ unsafe extern "C" fn feed(u: *mut c_void, id: u32, p: *const u8, n: usize, fin: 
                         consumed = n;
                         None
                     }
-                    cbor::DevicePrefix::Invalid => {
+                    xip_abi::envelope::DevicePrefix::Invalid => {
                         return if e.header.len() + (n - consumed) > 512 {
                             ERR_SIZE
                         } else {
@@ -287,15 +287,15 @@ unsafe extern "C" fn feed(u: *mut c_void, id: u32, p: *const u8, n: usize, fin: 
                 }
                 e.header.push(*p.add(consumed));
                 consumed += 1;
-                match cbor::decode_envelope_prefix(&e.header, 512) {
-                    cbor::DevicePrefix::Complete { envelope, .. } => Some((
+                match xip_abi::envelope::decode_device_request_prefix(&e.header, 512) {
+                    xip_abi::envelope::DevicePrefix::Complete { envelope, .. } => Some((
                         envelope.component,
                         envelope.method,
                         envelope.id,
                         envelope.fields.to_vec(),
                     )),
-                    cbor::DevicePrefix::Incomplete => None,
-                    cbor::DevicePrefix::Invalid => return ERR_ARG,
+                    xip_abi::envelope::DevicePrefix::Incomplete => None,
+                    xip_abi::envelope::DevicePrefix::Invalid => return ERR_ARG,
                 }
             }
         };

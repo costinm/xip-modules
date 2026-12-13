@@ -40,8 +40,9 @@ use quic_mux::{
     RxOutcome, RxStreamChunk, StreamCloseReason, StreamError, StreamId,
 };
 use streams::StreamSession;
+use fval::compat as cbor;
+use fval::compat::{Item, Writer};
 use xip_abi::{
-    cbor::{self, Item, Writer},
     pack_aead_pkt_spec, CallView, CryptoClient, Host, Hw, LinkInfo, Module, Packet, Quic, Stream,
     ALARM_EXACT, ALG_CCM, ALG_GCM, CALL_LINK, CALL_LINK_EVENT, CALL_STREAM, ERR_ARG, ERR_AUTH,
     ERR_BUSY, ERR_IO, ERR_NOMEM, ERR_SIZE, ERR_UNSUPPORTED, HOST_START, HOST_STOP, LINK_NATIVE,
@@ -1879,10 +1880,8 @@ impl Module for State {
             if let Some(pkt) = packet {
                 let cx = unsafe { &mut *(self.context as *mut Context) };
                 if let Err(rc) = cx.receive_link_packet(call, pkt) {
-                    if rc != -33 {
-                        cx.errors += 1;
-                        cx.last_error = rc;
-                    }
+                    cx.errors += 1;
+                    cx.last_error = rc;
                 }
                 cx.tick(call.time_us);
                 return RET_CONTINUE as i32;
@@ -1965,7 +1964,7 @@ impl Module for State {
                     .assoc
                     .link(LINK_UDP)
                     .map_or(0, |l| l.packets_in_flight as u64);
-                w.map(11)
+                w.begin_tagged()
                     .uint(1)
                     .uint(active_assocs)
                     .uint(2)
@@ -1987,18 +1986,19 @@ impl Module for State {
                     .uint(10)
                     .uint(stream_cap)
                     .uint(11)
-                    .uint(udp_inflight);
+                    .uint(udp_inflight)
+                    .end();
             }
             2 => {
                 cx.reset();
-                w.map(0);
+                w.begin_tagged().end();
             }
             3 => {
                 if let Err(rc) = cx.configure_cbor(call.data) {
                     w.int(rc as i64);
                 } else {
                     let keys_active = cx.node_secret.is_some() || cx.send_api_key.is_some();
-                    w.map(5)
+                    w.begin_tagged()
                         .uint(1)
                         .boolean(cx.udp_encrypt)
                         .uint(2)
@@ -2008,7 +2008,8 @@ impl Module for State {
                         .uint(4)
                         .boolean(cx.tcp_encrypt)
                         .uint(5)
-                        .uint(cx.cipher as u64);
+                        .uint(cx.cipher as u64)
+                        .end();
                 }
             }
             _ => {

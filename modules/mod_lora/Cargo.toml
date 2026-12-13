@@ -11,6 +11,7 @@ publish = false
 
 [dependencies]
 xip-abi = { path = "../../crates/xip-abi" }
+fval = { git = "https://github.com/costinm/fval", default-features = false }
 
 [package.metadata]
 # Options for tools/mkmod.py (scripts/build.sh): stack the deepest handler needs, state block.

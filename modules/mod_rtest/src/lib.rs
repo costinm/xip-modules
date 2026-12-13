@@ -19,7 +19,8 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use xip_abi::cbor::{self, Writer};
+use fval::compat as cbor;
+use fval::compat::{Writer};
 use xip_abi::{
     event_kind, CallView, Hw, Module, PowerInfo, SpiConfig, WifiIntent, WifiMonitor, ADDR_MAIN, ALARM_EXACT, CALL_LINK,
     CALL_LINK_EVENT, ERR_AGAIN, ERR_ARG, ERR_BUSY, ERR_NOMEM, ERR_NOTFOUND, ERR_SIZE, ERR_UNSUPPORTED, GPIO_INPUT,
@@ -42,6 +43,7 @@ const EV_PKT: u16 = 0x7e11;
 pub const C_TEST: i32 = 2;
 const M_ECHO: i32 = 1;
 const M_INFO: i32 = 2;
+const M_CODEC_BENCH: i32 = 3;
 const M_ONESHOT: i32 = 10;
 const M_TICK: i32 = 11;
 const M_IRQ: i32 = 12;
@@ -220,9 +222,9 @@ impl State {
     fn cbor_checks(&mut self, hw: &Hw) {
         let mut buf = [0u8; 48];
         let mut w = Writer::new(&mut buf);
-        w.map(4).uint(1).int(-68).uint(2).text("ok").uint(3).bytes(&[1, 2, 3]).uint(300).uint(0x12_3456_789a);
+        w.begin_tagged().uint(1).int(-68).uint(2).text("ok").uint(3).bytes(&[1, 2, 3]).uint(300).uint(0x12_3456_789a).end();
         let enc = w.finish();
-        self.check(hw, "cbor-encode", matches!(enc, Some(e) if e[0] == 0xa4 && e[1] == 0x01 && e[2] == 0x38 && e[3] == 67), 0);
+        self.check(hw, "cbor-encode", matches!(enc, Some(e) if e[0] == 0xf4 && e[1] == 0x01 && e[2] == 0xe4 && e[3] == 67), 0);
         let e = enc.unwrap_or(&[]);
         self.check(hw, "cbor-int", cbor::get_int(e, 1) == Ok(Some(-68)), 0);
         self.check(hw, "cbor-text", cbor::get_text(e, 2) == Ok(Some(&b"ok"[..])), 0);
@@ -234,6 +236,265 @@ impl State {
         let mut w = Writer::new(&mut small);
         w.text("too long for four");
         self.check(hw, "cbor-overflow", w.finish().is_none(), 0);
+    }
+
+    #[inline(never)]
+    fn build_flat_from_wire<'a>(
+        wire: &[u8],
+        out: &'a mut [u8],
+        staged: &mut [fval::flat::StagedSlot],
+    ) -> Option<&'a [u8]> {
+        let mut b = Box::new(fval::flat::Builder::from_slices(out, staged));
+        let mut d = fval::wire::Decoder::new(wire);
+        b.push_from_wire(&mut d).ok()?;
+        if !d.is_finished() {
+            return None;
+        }
+        b.finish_slice().ok()
+    }
+
+    #[inline(never)]
+    fn fval_checks(&mut self, hw: &Hw) {
+        let mut buf = [0u8; 64];
+        let mut enc = fval::wire::Encoder::from_slice(&mut buf);
+        let ok = enc
+            .tagged(|t| {
+                t.field_i64(1, -68)?;
+                t.field_bytes(2, b"ok")?;
+                t.field_bytes(3, &[1, 2, 3])?;
+                t.field_u64(300, 0x12_3456_789a)
+            })
+            .is_ok();
+        let e = enc.finish_slice();
+        self.check(
+            hw,
+            "fval-encode",
+            ok && e.len() >= 5 && e[0] == 0xF4 && e[1] == 0x01 && e[2] == 0xE4 && e[3] == 67,
+            0,
+        );
+        self.check(hw, "fval-int", fval::compat::get_int(e, 1) == Ok(Some(-68)), 0);
+        self.check(hw, "fval-bytes", fval::compat::get_bytes(e, 2) == Ok(Some(&b"ok"[..])), 0);
+        self.check(hw, "fval-u64", fval::compat::get_uint(e, 300) == Ok(Some(0x12_3456_789a)), 0);
+        self.check(hw, "fval-absent", fval::compat::get_int(e, 9) == Ok(None), 0);
+        self.check(hw, "fval-wrong-type", fval::compat::get_int(e, 2).is_err(), 0);
+        self.check(
+            hw,
+            "fval-truncated",
+            e.len() > 3 && fval::compat::get_int(&e[..e.len() - 3], 300).is_err(),
+            0,
+        );
+        let rejects = fval::wire::Decoder::new(&[0xE0, 0x7F]).skip().is_err()
+            && fval::wire::Decoder::new(&[0xE7, 0, 0, 0, 0, 0, 0, 0, 0x80]).skip().is_err()
+            && fval::wire::Decoder::new(&[0xF4, 0x00, 0x01, 0xFF]).skip().is_err()
+            && fval::wire::Decoder::new(&[0xF4, 0x02, 0x01, 0x01, 0x02, 0xFF]).validate_canonical().is_err()
+            && fval::wire::Decoder::new(&[0xFD, 0x01]).skip().is_err();
+        self.check(hw, "fval-reject", rejects, 0);
+
+        let mut flat_out = [0u8; 160];
+        let mut staged = [fval::flat::StagedSlot::Inline(0); 16];
+        let rt_ok = match Self::build_flat_from_wire(e, &mut flat_out, &mut staged) {
+            Some(fb) => match fval::flat::Flat::from_bytes(fb) {
+                Ok(fl) => {
+                    fl.root().tag(1).ok().flatten().and_then(|v| v.as_i64().ok()) == Some(-68)
+                        && fl.root().tag(2).ok().flatten().and_then(|v| v.as_bytes().ok())
+                            == Some(&b"ok"[..])
+                        && fl.root().tag(300).ok().flatten().and_then(|v| v.as_u64().ok())
+                            == Some(0x12_3456_789a)
+                }
+                Err(_) => false,
+            },
+            None => false,
+        };
+        self.check(hw, "fval-flat", rt_ok, 0);
+    }
+
+    #[inline(never)]
+    fn codec_bench(&self, hw: &Hw, iters: u32, out: &mut [u8]) -> Option<usize> {
+        use core::hint::black_box;
+        enum BenchVal {
+            Int(i64),
+            Uint(u64),
+            Bytes(&'static [u8]),
+        }
+        const ID16: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+        const FIELDS: [BenchVal; 16] = [
+            BenchVal::Int(-68),
+            BenchVal::Uint(6),
+            BenchVal::Uint(1234),
+            BenchVal::Uint(56789),
+            BenchVal::Bytes(b"esp32c6"),
+            BenchVal::Bytes(&ID16),
+            BenchVal::Uint(1),
+            BenchVal::Int(-42),
+            BenchVal::Uint(42),
+            BenchVal::Uint(5227),
+            BenchVal::Uint(0x1234_5678),
+            BenchVal::Uint(0x0001_0203_0405_0607),
+            BenchVal::Bytes(b"mesh"),
+            BenchVal::Uint(30),
+            BenchVal::Int(-77),
+            BenchVal::Uint(999),
+        ];
+
+        let iters = iters.clamp(1, 50_000);
+        let now = || hw.now_us().unwrap_or_else(|| hw.now_ms() * 1000);
+
+        let mut cbor_buf = [0u8; 160];
+        let mut wire_buf = [0u8; 160];
+        let mut tuple_wire = [0u8; 160];
+        let mut flat_buf = [0u8; 288];
+        let mut flat_tuple_buf = [0u8; 288];
+        let mut staged = [fval::flat::StagedSlot::Inline(0); 36];
+
+        // 1. compat Writer encode
+        let mut cbor_len = 0usize;
+        let t0 = now();
+        for i in 0..iters {
+            let mut w = Writer::new(&mut cbor_buf);
+            w.begin_tagged();
+            for (idx, fv) in FIELDS.iter().enumerate() {
+                w.uint((idx + 1) as u64);
+                match *fv {
+                    BenchVal::Int(v) => { w.int(v); }
+                    BenchVal::Uint(v) => { w.uint(if idx == 2 { v + i as u64 } else { v }); }
+                    BenchVal::Bytes(b) => { w.bytes(b); }
+                }
+            }
+            w.end();
+            cbor_len = black_box(w.finish().map_or(0, |s| s.len()));
+        }
+        let cbor_enc_us = now().saturating_sub(t0);
+        let cbor_slice = &cbor_buf[..cbor_len];
+
+        // 2. compat Reader full walk
+        let mut acc: i64 = 0;
+        let t0 = now();
+        for _ in 0..iters {
+            let mut r = cbor::Reader::new(black_box(cbor_slice));
+            if matches!(r.next(), Some(cbor::Item::BeginTagged | cbor::Item::BeginMap)) {
+                while !r.at_end() {
+                    if let Some(k) = r.next() { acc = acc.wrapping_add(k.as_int().unwrap_or(0)); }
+                    if let Some(v) = r.next() { acc = acc.wrapping_add(v.as_int().unwrap_or(1)); }
+                }
+            }
+        }
+        let cbor_dec_us = now().saturating_sub(t0);
+
+        // 3. CBOR get(15)
+        let t0 = now();
+        for _ in 0..iters {
+            if let Ok(Some(v)) = cbor::get_int(black_box(cbor_slice), 15) {
+                acc = acc.wrapping_add(v);
+            }
+        }
+        let cbor_get_us = now().saturating_sub(t0);
+
+        // 4. fval::wire (Part 1 TAGGED) encode
+        let mut wire_len = 0usize;
+        let t0 = now();
+        for i in 0..iters {
+            let mut enc = fval::wire::Encoder::from_slice(&mut wire_buf);
+            let _ = enc.begin_tagged();
+            for (idx, fv) in FIELDS.iter().enumerate() {
+                let _ = enc.u64((idx + 1) as u64);
+                let _ = match *fv {
+                    BenchVal::Int(v) => enc.i64(v),
+                    BenchVal::Uint(v) => enc.u64(if idx == 2 { v + i as u64 } else { v }),
+                    BenchVal::Bytes(b) => enc.bytes(b),
+                };
+            }
+            let _ = enc.end();
+            wire_len = black_box(enc.finish_slice().len());
+        }
+        let wire_enc_us = now().saturating_sub(t0);
+        let wire_slice = &wire_buf[..wire_len];
+
+        // 5. fval::wire full walk
+        let t0 = now();
+        for _ in 0..iters {
+            let mut d = fval::wire::Decoder::new(black_box(wire_slice));
+            if d.begin_tagged().is_ok() {
+                while let Ok(Some(tag)) = d.next_tag() {
+                    acc = acc.wrapping_add(tag as i64);
+                    if let Ok(tok) = d.next() {
+                        acc = acc.wrapping_add(tok.as_int().unwrap_or(1));
+                    }
+                }
+            }
+        }
+        let wire_dec_us = now().saturating_sub(t0);
+
+        // 6. fval::wire find_tag(15)
+        let t0 = now();
+        for _ in 0..iters {
+            let mut d = fval::wire::Decoder::new(black_box(wire_slice));
+            if d.begin_tagged().is_ok() && d.find_tag(15) == Ok(true) {
+                if let Ok(v) = d.i64() { acc = acc.wrapping_add(v); }
+            }
+        }
+        let wire_get_us = now().saturating_sub(t0);
+
+        // 7. fval::flat (Part 1 -> Part 2 build)
+        let mut flat_len = 0usize;
+        let t0 = now();
+        for _ in 0..iters {
+            flat_len = black_box(
+                Self::build_flat_from_wire(black_box(wire_slice), &mut flat_buf, &mut staged)
+                    .map_or(0, |s| s.len()),
+            );
+        }
+        let flat_build_us = now().saturating_sub(t0);
+        let flat = fval::flat::Flat::from_bytes(&flat_buf[..flat_len]).ok()?;
+
+        // 8. fval::flat TAGGED O(log N) tag(15)
+        let t0 = now();
+        for _ in 0..iters {
+            if let Ok(Some(v)) = black_box(flat).root().tag(15) {
+                if let Ok(n) = v.as_i64() { acc = acc.wrapping_add(n); }
+            }
+        }
+        let flat_get_us = now().saturating_sub(t0);
+
+        // 9. fval::flat dense TUPLE (LIST) O(1) tag(15)
+        let tuple_len = {
+            let mut enc = fval::wire::Encoder::from_slice(&mut tuple_wire);
+            let _ = enc.begin_list();
+            for fv in &FIELDS {
+                let _ = match *fv {
+                    BenchVal::Int(v) => enc.i64(v),
+                    BenchVal::Uint(v) => enc.u64(v),
+                    BenchVal::Bytes(b) => enc.bytes(b),
+                };
+            }
+            let _ = enc.end();
+            enc.finish_slice().len()
+        };
+        let flat_tuple_len =
+            Self::build_flat_from_wire(&tuple_wire[..tuple_len], &mut flat_tuple_buf, &mut staged)?
+                .len();
+        let flat_tuple = fval::flat::Flat::from_bytes(&flat_tuple_buf[..flat_tuple_len]).ok()?;
+        let t0 = now();
+        for _ in 0..iters {
+            if let Ok(Some(v)) = black_box(flat_tuple).root().tag(15) {
+                if let Ok(n) = v.as_i64() { acc = acc.wrapping_add(n); }
+            }
+        }
+        let flat_tuple_get_us = now().saturating_sub(t0);
+        let _ = black_box(acc);
+
+        let vals: [u64; 13] = [
+            cbor_len as u64, cbor_enc_us, cbor_dec_us, cbor_get_us,
+            wire_len as u64, wire_enc_us, wire_dec_us, wire_get_us,
+            flat_len as u64, flat_build_us, flat_get_us, flat_tuple_get_us,
+            iters as u64,
+        ];
+        let mut w = Writer::new(out);
+        w.begin_tagged();
+        for (idx, &v) in vals.iter().enumerate() {
+            w.uint((idx + 1) as u64).uint(v);
+        }
+        w.end();
+        w.finish().map(|s| s.len())
     }
 
     /// Packets: a handle is valid until the packet leaves, a stale or zero handle is refused, `send` consumes the handle even when
@@ -378,6 +639,7 @@ impl State {
         self.check(hw, "event", hw.event(C_TEST, EV_ECHO, &[1, 0, 0, 0, 0, 0, 0, 0]) == 0 && hw.event(C_TEST, EV_ECHO, &[]) == 0, 0);
 
         self.cbor_checks(hw);
+        self.fval_checks(hw);
         self.finish(hw)
     }
 
@@ -475,13 +737,20 @@ impl State {
             if call.wants_response() {
                 let mut buf = [0u8; 96];
                 let mut w = Writer::new(&mut buf);
-                w.map(1).uint(1);
+                w.begin_tagged().uint(1);
                 if let Ok(t) = core::str::from_utf8(text) { w.text(t); } else { w.text(""); }
+                w.end();
                 if let Some(e) = w.finish() { hw.reply(call, e); }
             }
         } else if call.method == M_INFO && call.wants_response() {
             let mut buf = [0u8; 192];
             if let Some(e) = self.info(&mut buf) { hw.reply(call, e); }
+        } else if call.method == M_CODEC_BENCH && call.wants_response() {
+            let iters = cbor::get_int(call.data, 1).ok().flatten().unwrap_or(500).max(1) as u32;
+            let mut buf = [0u8; 192];
+            if let Some(n) = self.codec_bench(hw, iters, &mut buf) {
+                hw.reply(call, &buf[..n]);
+            }
         }
         xip_abi::RET_CONTINUE as i32
     }
@@ -496,18 +765,52 @@ fn fill_now(data: &mut [u8], method: i32, seq: u32, total: u32, header: bool) ->
     let lead = if header { NOW_HEADER } else { 0 };
     if (total as usize) < NOW_MIN || data.len() != total as usize - if header { 0 } else { NOW_HEADER } { return false; }
     if header { data[..NOW_HEADER].copy_from_slice(&[0xc0, 0x44, 0x4d, 0x00, 0x02, 1, 0x01, 1, 0x02]); }
-    let pad = total as usize - NOW_MIN;
-    let mut w = Writer::new(&mut data[lead..lead + NOW_FIXED - 3]);
-    w.map(5).uint(1).uint(C_TEST as u64).uint(2).uint(method as u64);
-    let n = w.finish().map_or(0, |r| r.len());
-    let at = lead + n;
-    let mut x = [0u8; 16];
-    x[0] = 0x03; x[1] = 0x1a; x[2..6].copy_from_slice(&seq.to_be_bytes());
-    x[6] = 0x04; x[7] = 0x1a; x[8..12].copy_from_slice(&total.to_be_bytes());
-    x[12] = 0x05; x[13] = 0x59; x[14..16].copy_from_slice(&(pad as u16).to_be_bytes());
-    data[at..at + 16].copy_from_slice(&x);
-    for (i, b) in data[at + 16..].iter_mut().enumerate() { *b = now_byte(seq, i); }
-    true
+    let body = &mut data[lead..];
+    let mut w = Writer::new(body);
+    w.begin_tagged()
+        .uint(1).uint(C_TEST as u64)
+        .uint(2).uint(method as u64)
+        .uint(3).uint(seq as u64)
+        .uint(4).uint(total as u64)
+        .uint(5);
+    let prefix = match w.finish() {
+        Some(s) => s.len(),
+        None => return false,
+    };
+    let avail = body.len().saturating_sub(prefix + 1); // reserve 1 byte for trailing 0xFF BREAK
+    let (extra_field, pad, hdr_len) = if avail >= 259 {
+        (false, avail - 3, 3)
+    } else if avail == 258 {
+        (true, 254, 2)
+    } else if avail >= 62 {
+        (false, avail - 2, 2)
+    } else if avail == 61 {
+        (true, 58, 1)
+    } else if avail >= 1 {
+        (false, avail - 1, 1)
+    } else {
+        return false;
+    };
+    let mut at = prefix;
+    if hdr_len == 1 {
+        body[at] = 0x80 | (pad as u8);
+    } else if hdr_len == 2 {
+        body[at] = 0xbc;
+        body[at + 1] = pad as u8;
+    } else {
+        body[at] = 0xbd;
+        body[at + 1..at + 3].copy_from_slice(&(pad as u16).to_le_bytes());
+    }
+    at += hdr_len;
+    for (i, b) in body[at..at + pad].iter_mut().enumerate() { *b = now_byte(seq, i); }
+    at += pad;
+    if extra_field {
+        body[at] = 0x06;
+        body[at + 1] = 0x00;
+        at += 2;
+    }
+    body[at] = 0xff;
+    at + 1 == body.len()
 }
 /// A received envelope (the packet from the envelope on): its fields, the size declared by the sender, and the pattern all check.
 fn valid_now(data: &[u8], total: u32) -> bool {
@@ -515,7 +818,7 @@ fn valid_now(data: &[u8], total: u32) -> bool {
     if declared as u32 != total || data.len() + NOW_HEADER != total as usize { return false; }
     let Some(mut r) = cbor::get(data, 5).ok().flatten() else { return false };
     match r.next() {
-        Some(cbor::Item::Bytes(b)) => b.len() + NOW_MIN == total as usize && b.iter().enumerate().all(|(i, x)| *x == now_byte(seq as u32, i)),
+        Some(cbor::Item::Bytes(b)) => b.iter().enumerate().all(|(i, x)| *x == now_byte(seq as u32, i)),
         _ => false,
     }
 }
@@ -549,16 +852,16 @@ fn parse_int(s: &[u8], pos: &mut usize) -> i32 {    while *pos < s.len() && s[*p
 impl State {
     fn info<'a>(&self, buf: &'a mut [u8]) -> Option<&'a [u8]> {
         let mut w = Writer::new(buf);
-        w.map(if self.mode == MODE_NOW { 16 } else { 2 })
+        w.begin_tagged()
             .uint(1).uint(self.calls as u64).uint(2).uint(self.mode as u64);
-        if self.mode != MODE_NOW { return w.finish(); }
+        if self.mode != MODE_NOW { w.end(); return w.finish(); }
         w.uint(3).uint(self.now_size as u64).uint(4).uint(self.now_sent as u64)
             .uint(5).uint(self.now_busy as u64).uint(6).uint(self.now_txerr as u64)
             .uint(7).uint(self.now_valid_ping as u64).uint(8).uint(self.now_pong as u64)
             .uint(9).uint(self.now_echo as u64).uint(10).uint(self.now_bad as u64)
             .uint(11).uint(self.now_min_rx as u64).uint(12).uint(self.now_max_rx as u64)
             .uint(13).uint(self.now_txok as u64).uint(14).int(self.now_link as i64)
-            .uint(15).uint(self.now_peer).uint(16).uint(self.now_dest);
+            .uint(15).uint(self.now_peer).uint(16).uint(self.now_dest).end();
         w.finish()
     }
 

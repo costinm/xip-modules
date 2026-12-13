@@ -41,25 +41,18 @@ pub(super) fn request(
     fields: &[u8],
 ) -> Result<crate::tcp::FlashStream, String> {
     let mut stream = crate::tcp::FlashStream::connect(endpoint, Duration::from_secs(5))?;
-    let mut e = minicbor::Encoder::new(Vec::new());
-    e.map(4)
-        .unwrap()
-        .u32(1)
-        .unwrap()
-        .u32(44)
-        .unwrap()
-        .u32(2)
-        .unwrap()
-        .u32(method)
-        .unwrap()
-        .u32(3)
-        .unwrap()
-        .u32(1)
-        .unwrap()
-        .u32(5)
-        .unwrap();
-    let mut envelope = e.into_writer();
-    envelope.extend_from_slice(fields);
+    let mut e = fval::wire::Encoder::to_vec();
+    e.begin_tagged().unwrap();
+    e.u64(1).unwrap();
+    e.u64(44).unwrap();
+    e.u64(2).unwrap();
+    e.u64(u64::from(method)).unwrap();
+    e.u64(3).unwrap();
+    e.u64(1).unwrap();
+    e.u64(5).unwrap();
+    e.raw(fields).unwrap();
+    e.end().unwrap();
+    let envelope = e.finish_vec();
     stream.write_all(&envelope).map_err(|e| e.to_string())?;
     stream.flush().map_err(|e| e.to_string())?;
     Ok(stream)
@@ -72,8 +65,8 @@ pub(super) fn metadata(stream: &mut crate::tcp::FlashStream) -> Result<serde_jso
             .read_exact(&mut byte)
             .map_err(|e| format!("file response metadata: {e}"))?;
         bytes.push(byte[0]);
-        let mut d = minicbor::Decoder::new(&bytes);
-        if d.skip().is_ok() && d.position() == bytes.len() {
+        let mut d = fval::wire::Decoder::new(&bytes);
+        if d.skip().is_ok() && d.is_finished() {
             return crate::console::decode(&bytes);
         }
         if bytes.len() == 4096 {
@@ -89,18 +82,14 @@ pub(super) fn check(v: &serde_json::Value) -> Result<(), String> {
     }
 }
 pub(super) fn read_versioned(endpoint: &str, file: &FileStatus) -> Result<Vec<u8>, String> {
-    let mut e = minicbor::Encoder::new(Vec::new());
-    e.map(2)
-        .unwrap()
-        .u32(1)
-        .unwrap()
-        .bytes(&file.wire_name()?)
-        .unwrap()
-        .u32(5)
-        .unwrap()
-        .u32(file.version)
-        .unwrap();
-    let mut stream = request(endpoint, 3, &e.into_writer())?;
+    let mut e = fval::wire::Encoder::to_vec();
+    e.begin_tagged().unwrap();
+    e.u64(1).unwrap();
+    e.bytes(&file.wire_name()?).unwrap();
+    e.u64(5).unwrap();
+    e.u64(u64::from(file.version)).unwrap();
+    e.end().unwrap();
+    let mut stream = request(endpoint, 3, &e.finish_vec())?;
     let v = metadata(&mut stream)?;
     if v["7"].as_i64() == Some(NOT_FOUND) {
         return Err(format!("file {} disappeared after listing", file.name));
@@ -143,17 +132,16 @@ pub(super) fn list(endpoint: &str) -> Result<Vec<FileStatus>, String> {
     let mut after: Option<Vec<u8>> = None;
     let mut result = Vec::new();
     loop {
-        let mut e = minicbor::Encoder::new(Vec::new());
-        e.map(if after.is_some() { 2 } else { 1 })
-            .unwrap()
-            .u32(2)
-            .unwrap()
-            .u32(16)
-            .unwrap();
+        let mut e = fval::wire::Encoder::to_vec();
+        e.begin_tagged().unwrap();
         if let Some(after) = &after {
-            e.u32(1).unwrap().bytes(after).unwrap();
+            e.u64(1).unwrap();
+            e.bytes(after).unwrap();
         }
-        let mut stream = request(endpoint, 6, &e.into_writer())?;
+        e.u64(2).unwrap();
+        e.u64(16).unwrap();
+        e.end().unwrap();
+        let mut stream = request(endpoint, 6, &e.finish_vec())?;
         let v = metadata(&mut stream)?;
         check(&v)?;
         let entries = v["1"].as_array().ok_or("invalid file list")?;
@@ -161,12 +149,8 @@ pub(super) fn list(endpoint: &str) -> Result<Vec<FileStatus>, String> {
             return Err("oversized file list page".into());
         }
         for entry in entries {
-            let bytes = unhex(
-                entry["1"]
-                    .as_str()
-                    .and_then(|s| s.strip_prefix("hex:"))
-                    .ok_or("invalid file name")?,
-            )?;
+            let bytes = crate::console::decode_bytes_field(&entry["1"])
+                .map_err(|_| "invalid file name")?;
             if bytes.is_empty() || bytes.len() > 8 || after.as_ref().is_some_and(|a| a >= &bytes) {
                 return Err("non-progressing file inventory".into());
             }

@@ -10,16 +10,21 @@ fn unsigned_module(image: &[u8], name: &str, cpu: u8, dry: bool) -> Result<Vec<u
     let manifest = image
         .get(at..at.checked_add(len).ok_or("invalid manifest length")?)
         .ok_or("invalid manifest extent")?;
-    let mut d = minicbor::Decoder::new(manifest);
-    let n = d
-        .map()
-        .map_err(|e| e.to_string())?
-        .ok_or("indefinite manifest")?;
-    let (mut version, mut found) = (0, None);
-    for _ in 0..n {
-        match d.u32().map_err(|e| e.to_string())? {
-            1 => found = Some(d.str().map_err(|e| e.to_string())?),
-            8 => version = d.u32().map_err(|e| e.to_string())?,
+    let mut d = fval::wire::Decoder::new(manifest);
+    match d.next().map_err(|e| e.to_string())? {
+        fval::wire::Token::BeginMap
+        | fval::wire::Token::BeginTagged => {}
+        _ => return Err("manifest is not a map".into()),
+    }
+    let (mut version, mut found) = (0u32, None);
+    while !d.consume_break() {
+        match d.u64().map_err(|e| e.to_string())? {
+            1 => {
+                let s = std::str::from_utf8(d.bytes().map_err(|e| e.to_string())?)
+                    .map_err(|_| "non-UTF-8 manifest name")?;
+                found = Some(s);
+            }
+            8 => version = u32::try_from(d.u64().map_err(|e| e.to_string())?).map_err(|_| "manifest version overflow")?,
             _ => {
                 d.skip().map_err(|e| e.to_string())?;
             }
@@ -156,7 +161,7 @@ mod tests {
     use super::*;
     #[test]
     fn unsigned_module_preserves_manifest_version_and_block_hashes() {
-        let manifest = [0xa2, 1, 0x62, b'h', b'w', 8, 9];
+        let manifest = [0xf4, 1, 0x82, b'h', b'w', 8, 9, 0xff];
         let mut image = vec![0x7e; 9000];
         image[..4].copy_from_slice(b"DMOD");
         image[44..48].copy_from_slice(&64u32.to_le_bytes());

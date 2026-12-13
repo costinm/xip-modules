@@ -3,7 +3,8 @@
 #[cfg(test)]
 extern crate std;
 
-use xip_abi::{cbor, export_module, CallView, Hw, Module, Packet, ERR_ARG, ERR_SIZE, RET_CONTINUE};
+use fval::compat as cbor;
+use xip_abi::{export_module, CallView, Hw, Module, Packet, ERR_ARG, ERR_SIZE, RET_CONTINUE};
 
 pub const COMP_ECHO: i32 = 64;
 pub const COMP_CRC: i32 = 65;

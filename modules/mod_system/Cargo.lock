@@ -12,20 +12,29 @@ dependencies = [
 ]
 
 [[package]]
-name = "hw"
+name = "frpc"
 version = "0.1.0"
 dependencies = [
- "xip-abi",
+ "fval",
 ]
 
 [[package]]
-name = "mesh-api"
+name = "fval"
 version = "0.1.0"
+
+[[package]]
+name = "hw"
+version = "0.1.0"
+dependencies = [
+ "fval",
+ "xip-abi",
+]
 
 [[package]]
 name = "sys"
 version = "0.1.0"
 dependencies = [
+ "fval",
  "xip-abi",
 ]
 
@@ -33,5 +42,54 @@ dependencies = [
 name = "xip-abi"
 version = "0.1.0"
 dependencies = [
- "mesh-api",
+ "frpc",
+ "fval",
 ]
+
+[[patch.unused]]
+name = "mesh"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "quic-base"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "quic-link"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "quic-mux"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "quic-relay"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "quic-tools"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "dmesh-discovery"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "dmesh-rawnan"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "mesh-uart"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "uart-codec"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "fval-convert"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "fval-schema"
+version = "0.1.0"

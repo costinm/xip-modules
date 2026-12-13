@@ -6,6 +6,7 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+use alloc::boxed::Box;
 mod pool;
 
 use pool::{XipPacket, XipPool};
@@ -17,12 +18,8 @@ use quic_link::{
     AssocConfig, CongestionMode, ConnectionId, LinkFraming, LinkId, LinkProfile,
     SingleStreamCallbacks, SingleStreamConfig, SingleStreamEndpoint, StreamId,
 };
-use xip_abi::{
-    cbor::Writer, CallView, Hw, LinkInfo, Module, Packet, Quic, Stream, StreamPacket, ALARM_EXACT,
-    CALL_LINK, CALL_LINK_EVENT, ERR_ARG, ERR_BUSY, ERR_IO, ERR_NOMEM, ERR_NOTFOUND,
-    ERR_UNSUPPORTED, HOST_START, HOST_STOP, LINK_NATIVE, PKT_HEADROOM, PKT_MAX, QUIC_VERSION,
-    RET_CONTINUE,
-};
+use fval::compat::Writer;
+use xip_abi::{CallView, Hw, LinkInfo, Module, Packet, Quic, Stream, StreamPacket, ALARM_EXACT, CALL_LINK, CALL_LINK_EVENT, ERR_ARG, ERR_BUSY, ERR_IO, ERR_NOMEM, ERR_NOTFOUND, ERR_UNSUPPORTED, HOST_START, HOST_STOP, LINK_NATIVE, PKT_HEADROOM, PKT_MAX, QUIC_VERSION, RET_CONTINUE};
 
 pub const COMPONENT: i32 = 54;
 pub const QLINK_SERIAL_PORT: u64 = 242;
@@ -349,7 +346,7 @@ struct Context {
     hw: Hw,
     stream_table: Option<&'static Stream>,
     quic_attached: bool,
-    endpoint: SingleStreamEndpoint<XipPool>,
+    endpoint: Box<SingleStreamEndpoint<XipPool>>,
     session: SingleSession,
     active_stream_id: StreamId,
     udp_peer: PeerRoute,
@@ -363,9 +360,11 @@ struct Context {
 
 impl Context {
     #[inline(never)]
-    fn new(hw: Hw) -> Self {
-        let cfg = default_qlink_config();
-        let mut endpoint = SingleStreamEndpoint::new(XipPool::new(hw), cfg);
+    fn build_endpoint(
+        hw: Hw,
+        cfg: SingleStreamConfig,
+    ) -> Box<SingleStreamEndpoint<XipPool>> {
+        let mut endpoint = Box::new(SingleStreamEndpoint::new(XipPool::new(hw), cfg));
         endpoint.assoc_mut().upsert_link(LINK_UDP, udp_link_profile());
         endpoint.assoc_mut().upsert_link(LINK_SERIAL, serial_link_profile());
         if let Some(l) = endpoint.assoc_mut().link_mut(LINK_UDP) {
@@ -374,6 +373,13 @@ impl Context {
         if let Some(l) = endpoint.assoc_mut().link_mut(LINK_SERIAL) {
             l.enabled = false;
         }
+        endpoint
+    }
+
+    #[inline(never)]
+    fn new(hw: Hw) -> Self {
+        let cfg = default_qlink_config();
+        let endpoint = Self::build_endpoint(hw, cfg);
         let mut cx = Self {
             hw,
             stream_table: hw.stream(),
@@ -686,7 +692,7 @@ impl Context {
         if let Some(table) = self.stream_table {
             if let Err(rc) = self
                 .session
-                .pump_egress(self.hw, table, &mut self.endpoint, now_us)
+                .pump_egress(self.hw, table, &mut *self.endpoint, now_us)
             {
                 self.errors += 1;
                 self.last_error = rc;
@@ -755,19 +761,7 @@ impl Context {
         self.udp_peer = PeerRoute::default();
         self.serial_peer = PeerRoute::default();
         let cfg = default_qlink_config();
-        self.endpoint = SingleStreamEndpoint::new(XipPool::new(self.hw), cfg);
-        self.endpoint
-            .assoc_mut()
-            .upsert_link(LINK_UDP, udp_link_profile());
-        self.endpoint
-            .assoc_mut()
-            .upsert_link(LINK_SERIAL, serial_link_profile());
-        if let Some(l) = self.endpoint.assoc_mut().link_mut(LINK_UDP) {
-            l.enabled = false;
-        }
-        if let Some(l) = self.endpoint.assoc_mut().link_mut(LINK_SERIAL) {
-            l.enabled = false;
-        }
+        self.endpoint = Self::build_endpoint(self.hw, cfg);
         self.active_stream_id = cfg.stream_id;
         self.ensure_quic_attached();
     }
@@ -868,7 +862,7 @@ impl Module for State {
             1 => {
                 cx.ensure_quic_attached();
                 let retained = cx.endpoint.assoc().sack_ledger().retained_packets() as u64;
-                w.map(6)
+                w.begin_tagged()
                     .uint(1)
                     .boolean(cx.session.is_active())
                     .uint(2)
@@ -880,11 +874,12 @@ impl Module for State {
                     .uint(5)
                     .uint(cx.errors)
                     .uint(6)
-                    .int(cx.last_error as i64);
+                    .int(cx.last_error as i64)
+                    .end();
             }
             2 => {
                 cx.reset();
-                w.map(0);
+                w.begin_tagged().end();
             }
             _ => {
                 w.int(ERR_UNSUPPORTED as i64);
@@ -910,6 +905,11 @@ mod tests;
 #[cfg(feature = "sim")]
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
+    #[cfg(target_arch = "wasm32")]
+    {
+        core::arch::wasm32::unreachable()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
     loop {}
 }
 

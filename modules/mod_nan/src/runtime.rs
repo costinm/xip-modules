@@ -31,10 +31,9 @@ mod wake;
 #[path = "station.rs"]
 mod station;
 use protocol::Engine;
-use xip_abi::{
-    cbor::{self, Item, Writer},
-    *,
-};
+use fval::compat as cbor;
+use fval::compat::{Item, Writer};
+use xip_abi::*;
 const C_SELF: i32 = 46;
 // The DMesh announce component's discovery stream commands (dmesh-cli's
 // `discovery.active` / `discovery.nodes`): this module is the NAN/NOW-capable
@@ -104,12 +103,12 @@ struct RemoteWake {
 const APP_MESSAGE: i32 = 1000;
 const APP_REPLY: i32 = 1001;
 
-fn item(data: &[u8], key: u64) -> Option<&[u8]> {
+fn item(data: &[u8], key: u32) -> Option<&[u8]> {
     let mut r = cbor::get(data, key).ok()??;
     let rest = r.rest();
     r.skip().then_some(&rest[..rest.len() - r.rest().len()])
 }
-fn bytes(data: &[u8], key: u64) -> Option<&[u8]> {
+fn bytes(data: &[u8], key: u32) -> Option<&[u8]> {
     match cbor::get(data, key).ok()??.next()? {
         Item::Bytes(b) => Some(b),
         _ => None,
@@ -417,8 +416,8 @@ impl Context {
             // Phase 3 means an accepted radio activation, not association/IP
             // readiness. Passive PPP observation avoids waking the target by UART.
             let mut data = [0; 64]; let mut w = Writer::new(&mut data);
-            w.map(5).uint(1).uint(3).uint(2).uint(now).uint(3).bytes(&path.peer)
-                .uint(4).boolean(path.now).uint(5).uint(generation as u64);
+            w.begin_tagged().uint(1).uint(3).uint(2).uint(now).uint(3).bytes(&path.peer)
+                .uint(4).boolean(path.now).uint(5).uint(generation as u64).end();
             if let (Some(data), Ok(serial)) = (w.finish(), link(hw, c"serial")) {
                 hw.message(serial as u32, 0, 0, 250, data);
             }
@@ -466,8 +465,8 @@ impl Context {
     fn remote_wake_peer(&mut self, hw: &Hw, path: discovery::ReturnPath, payload: &[u8], now: u64) {
         let Some(w)=self.remote_wake.as_ref() else {return};
         if path.peer!=w.target || path.now!=w.now {return;}
-        if mesh_api::envelope::decode(payload).is_some_and(|r|r.id==Some(w.id)&&(r.result.is_some()||r.error.is_some())
-            && r.component==Some(mesh_api::envelope::Name::Tag(1)) && r.method==Some(mesh_api::envelope::Name::Tag(4))) {
+        if frpc::envelope::decode(payload).is_some_and(|r|r.id==Some(w.id)&&(r.result.is_some()||r.error.is_some())
+            && r.component==Some(frpc::envelope::Name::Tag(1)) && r.method==Some(frpc::envelope::Name::Tag(4))) {
             self.clear_remote_wake(hw);return;
         }
         if path.now {return;}
@@ -492,12 +491,12 @@ impl Context {
             let result = self.activate_radio(hw, kind, config, path, now);
             // Android's basic wake is one-way. Replying would trigger its
             // pending directed-message callback to transmit the wake again.
-            if let Some(id) = mesh_api::envelope::decode(record).and_then(|r| r.id) {
+            if let Some(id) = frpc::envelope::decode(record).and_then(|r| r.id) {
                 let mut out = [0; 128];
                 let n = if result.is_ok() {
-                    mesh_api::envelope::encode_numeric_response(1, 4, id, &[0xa0], &mut out)
+                    frpc::envelope::encode_numeric_response(1, 4, id, &[0xf4, 0xff], &mut out)
                 } else {
-                    mesh_api::envelope::encode_numeric_error(1, 4, id, b"unsupported or invalid activation", &mut out)
+                    frpc::envelope::encode_numeric_error(1, 4, id, b"unsupported or invalid activation", &mut out)
                 }.ok_or(ERR_SIZE)?;
                 self.enqueue(hw, path, &out[..n], now)?;
             }
@@ -507,7 +506,7 @@ impl Context {
         // to the consumer. Signed announcements are data, never handler calls.
         if publication::is_announcement(record) { return Ok(()); }
         // A reply is received transport data, never another handler request.
-        if mesh_api::envelope::decode(record)
+        if frpc::envelope::decode(record)
             .is_some_and(|r| r.result.is_some() || r.error.is_some())
         {
             return Ok(());
@@ -529,7 +528,7 @@ impl Context {
         let token = self.discovery.reserve(path, now)?;
         let mut data = [0; 384];
         let mut w = Writer::new(&mut data);
-        w.map(2).uint(1).bytes(&path.peer).uint(2).bytes(record);
+        w.begin_tagged().uint(1).bytes(&path.peer).uint(2).bytes(record).end();
         let data = w.finish().ok_or(ERR_SIZE)?;
         let mut rc = hw.message(ADDR_MAIN, C_SELF, APP_MESSAGE, token, data);
         if rc == ERR_NOTFOUND {
@@ -551,7 +550,7 @@ impl Context {
         // Type 2 cannot be used to smuggle an unrelated handler request.
         if wake_only && !matches!(self.wake_request(payload), Ok(Some(_))) { return; }
         self.discovery_datagram(hw,path,payload,now,rssi);
-        if self.solicitor.is_some() && mesh_api::envelope::decode(payload).is_none() {return;}
+        if self.solicitor.is_some() && frpc::envelope::decode(payload).is_none() {return;}
         if wrapped {directed_activity(hw,payload);}
         self.remote_wake_peer(hw,path,payload,now);
         self.observation(hw, path, payload, now, rssi);
@@ -884,7 +883,7 @@ impl Context {
         let e = &self.engine;
         let stats = e.stats.as_deref();
         let mut w = Writer::new(out);
-        w.map(if stats.is_some() { 27 } else { 18 })
+        w.map()
             .uint(1)
             .bytes(&e.local)
             .uint(2)
@@ -927,7 +926,7 @@ impl Context {
             .boolean(false) // retired local signature-verification flag
             .uint(22)
             .uint(e.info.len() as u64)
-            .uint(23).array(0); // retired inventory field; use live watch
+            .uint(23).array().end(); // retired inventory field; use live watch
 
         if let Some(s) = stats {
             w.uint(6)
@@ -949,7 +948,7 @@ impl Context {
                 .uint(16)
                 .uint(s.max_beacon_gap_us);
         }
-        w.uint(14).array(0); // retired inventory field
+        w.uint(14).array().end().end(); // retired inventory field
         w.finish().map_or(0, |r| r.len())
     }
 }
@@ -1235,14 +1234,13 @@ impl Context {
         if let Some(s)=serial {if request.uart!=255 && s.mode.is_none() || uart_baud!=0 && s.baud.is_none() {return Err(ERR_UNSUPPORTED);}}
         let radio=if request.radio_mode==1 || request.radio_mode==2 {
             let mut data=alloc::vec![0;128];let mut w=Writer::new(&mut data);
-            let count=1+u64::from(request.radio_frequency!=0)+u64::from(request.radio_bandwidth!=0)
-                +u64::from(request.radio_sf!=0)+u64::from(request.radio_cr!=0)+u64::from(request.radio_power!=127);
-            w.map(count as usize).uint(0).text(if request.radio_mode==1 {"rx"}else{"fsk"});
+            w.map().uint(0).text(if request.radio_mode==1 {"rx"}else{"fsk"});
             if request.radio_frequency!=0 {w.uint(2).uint(request.radio_frequency as u64);}
             if request.radio_bandwidth!=0 {w.uint(3).uint(request.radio_bandwidth as u64);}
             if request.radio_sf!=0 {w.uint(4).uint(request.radio_sf as u64);}
             if request.radio_cr!=0 {w.uint(25).uint(request.radio_cr as u64);}
             if request.radio_power!=127 {w.uint(7).int(request.radio_power as i64);}
+            w.end();
             let len=w.finish().ok_or(ERR_SIZE)?.len();data.truncate(len);Some(data)
         } else {None};
         // Validate first; failures remain errors, never a successful intent ACK.
@@ -1380,9 +1378,9 @@ impl State {
             let packet=match hw.pkt_alloc() {Ok(p)=>p,Err(rc)=>return rc};
             let result=(|| {
                 let (p,cap)=hw.pkt_buf(packet)?;
-                if cap==0 {return Err(ERR_SIZE);}
-                unsafe {*p=0xa0;}
-                let rc=unsafe {write(hw.ctx(),call.id as u32,packet,1,1)};
+                if cap<2 {return Err(ERR_SIZE);}
+                unsafe {*p=0xf4;*p.add(1)=0xff;}
+                let rc=unsafe {write(hw.ctx(),call.id as u32,packet,2,1)};
                 if rc<0 {Err(rc)} else {Ok(())}
             })();
             if result.is_err() {hw.pkt_free(packet);}
@@ -1465,7 +1463,7 @@ impl State {
                 unsafe {(*(ptr as *mut solicit::Solicitor)).last_error=*rc;}
             }
             let mut out=[0;16]; let mut w=Writer::new(&mut out);
-            match result {Ok(())=>{w.map(0);},Err(rc)=>{w.int(rc as i64);}}
+            match result {Ok(())=>{w.begin_tagged().end();},Err(rc)=>{w.int(rc as i64);}}
             return self.reply_to(hw,call,w.finish().unwrap());
         }
         // Runtime routes component 1 directly here; other callers can use the
@@ -1475,7 +1473,7 @@ impl State {
                 NanTransport::decode(call.data).and_then(|request| self.transport_set(hw, &request))
             } else { Err(ERR_UNSUPPORTED) };
             match result {
-                Ok(()) => return self.reply_to(hw,call,&[0xa0]),
+                Ok(()) => return self.reply_to(hw,call,&[0xf4, 0xff]),
                 Err(rc) => {let mut out=[0;16];let mut w=Writer::new(&mut out);w.int(rc as i64);return self.reply_to(hw,call,w.finish().unwrap());}
             }
         }
@@ -1554,15 +1552,16 @@ impl State {
                     s.encode(&mut out)
                 } else {
                     let mut w = Writer::new(&mut out);
-                    w.map(1).uint(1).boolean(false);
+                    w.begin_tagged().uint(1).boolean(false).end();
                     w.finish().map_or(0, |r| r.len())
                 }
             } else if method == 3 {
                 // Suppliers and clients read the current opaque publication.
                 let mut w = Writer::new(&mut out);
-                w.map(1)
+                w.begin_tagged()
                     .uint(1)
-                    .bytes(&cx.engine.info);
+                    .bytes(&cx.engine.info)
+                    .end();
                 w.finish().map_or(0, |b| b.len())
             } else if method == 4 {
                 // Discovery clients request one active subscription transmission.
@@ -1570,7 +1569,7 @@ impl State {
                 let mut w = Writer::new(&mut out);
                 match rc {
                     Ok(id) => {
-                        w.map(1).uint(1).uint(id);
+                        w.begin_tagged().uint(1).uint(id).end();
                     }
                     Err(rc) => {
                         w.int(rc as i64);
@@ -1587,7 +1586,7 @@ impl State {
                 let result = bytes(fields, 1).ok_or(ERR_ARG)
                     .and_then(|record| cx.engine.set_publication(record));
                 let mut w = Writer::new(&mut out);
-                match result { Ok(()) => { w.map(0); }, Err(rc) => { w.int(rc as i64); } }
+                match result { Ok(()) => { w.begin_tagged().end(); }, Err(rc) => { w.int(rc as i64); } }
                 w.finish().map_or(0, |b| b.len())
             } else if method == 16 {
                 // Radio fine tuning owned by this policy: applied through the
@@ -1619,7 +1618,7 @@ impl State {
                     Ok(())
                 });
                 let mut w = Writer::new(&mut out);
-                match result { Ok(()) => { w.map(0); }, Err(rc) => { w.int(rc as i64); } }
+                match result { Ok(()) => { w.begin_tagged().end(); }, Err(rc) => { w.int(rc as i64); } }
                 w.finish().map_or(0, |b| b.len())
             } else if method == 10 {
                 // Clients extend or query a temporary shared awake hold.
@@ -1628,7 +1627,7 @@ impl State {
                 let rc=if !(0..=300_000).contains(&ms) {ERR_ARG} else {
                     hw.power().and_then(|p|p.awake_for).map_or(ERR_UNSUPPORTED,|f|unsafe {f(hw.ctx(),ms as u32)})
                 };
-                let mut w=Writer::new(&mut out);if rc<0 {w.int(rc as i64);}else{w.map(1).uint(1).uint(rc as u64);}
+                let mut w=Writer::new(&mut out);if rc<0 {w.int(rc as i64);}else{w.begin_tagged().uint(1).uint(rc as u64).end();}
                 w.finish().map_or(0,|b|b.len())
             } else if method == 8 || method == 9 {
                 // Applications post discovery content (8) or request targeted remote activation (9).
@@ -1646,7 +1645,7 @@ impl State {
                         cx.start_remote_wake(target,via_now,kind,now)
                     }
                 })();
-                let mut w=Writer::new(&mut out);match result {Ok(id)=>{w.map(1).uint(1).uint(id);},Err(rc)=>{w.int(rc as i64);}}
+                let mut w=Writer::new(&mut out);match result {Ok(id)=>{w.begin_tagged().uint(1).uint(id).end();},Err(rc)=>{w.int(rc as i64);}}
                 w.finish().map_or(0,|b|b.len())
             } else if method == 6 {
                 // Operators explicitly arm or leave coordinated sleep.
@@ -1670,7 +1669,7 @@ impl State {
                     Ok::<_, i32>(())
                 })();
                 let mut w = Writer::new(&mut out);
-                match result { Ok(()) => { w.map(0); }, Err(rc) => { w.int(rc as i64); } }
+                match result { Ok(()) => { w.begin_tagged().end(); }, Err(rc) => { w.int(rc as i64); } }
                 w.finish().map_or(0, |b| b.len())
             } else if method == 5 {
                 // Applications queue an opaque record for a peer.
@@ -1708,7 +1707,7 @@ impl State {
                 let mut w = Writer::new(&mut out);
                 match result {
                     Ok(()) => {
-                        w.map(0);
+                        w.begin_tagged().end();
                     }
                     Err(rc) => {
                         w.int(rc as i64);
@@ -2009,7 +2008,7 @@ mod packet_lifetime_tests {
         assert_eq!(f.sent.len(),1);assert_eq!(cbor::get_int(&f.sent[0],1).unwrap(),Some(0));
         assert_eq!(state.handle(&hw,&companion_call(STREAM_FIN,&[])),0);
         let cx=unsafe{&mut*(state.context as *mut Context)};
-        cx.emit_report(&hw,&[0xa2,1,0,3,9]);assert_eq!(f.sent.last().unwrap(),&[0xa2,1,0,3,9]);
+        cx.emit_report(&hw,&[0xf4, 1, 0, 3, 9, 0xff]);assert_eq!(f.sent.last().unwrap(),&[0xf4, 1, 0, 3, 9, 0xff]);
         assert!(f.stream_closes.is_empty());assert!(f.packets.is_empty());
         state.handle(&hw,&companion_call(STREAM_CLOSED,&[]));
         assert!(unsafe{&*(state.context as *mut Context)}.companion.is_none());
@@ -2020,16 +2019,16 @@ mod packet_lifetime_tests {
         let mut f=Fixture::default();let h=host(&mut f);let hw=unsafe{Hw::new(&h)}.unwrap();let mut state=companion_state();
         state.handle(&hw,&companion_call(STREAM_OPEN,&[]));f.busy=true;
         let cx=unsafe{&mut*(state.context as *mut Context)};
-        cx.emit_report(&hw,&[0xa2,1,0,3,9]);assert!(f.packets.is_empty());assert_eq!(f.sent.len(),1);
-        f.busy=false;cx.emit_report(&hw,&[0xa2,1,0,3,10]);
-        assert_eq!(f.sent.len(),2);assert_eq!(f.sent.last().unwrap(),&[0xa2,1,0,3,10]);
+        cx.emit_report(&hw,&[0xf4, 1, 0, 3, 9, 0xff]);assert!(f.packets.is_empty());assert_eq!(f.sent.len(),1);
+        f.busy=false;cx.emit_report(&hw,&[0xf4, 1, 0, 3, 10, 0xff]);
+        assert_eq!(f.sent.len(),2);assert_eq!(f.sent.last().unwrap(),&[0xf4, 1, 0, 3, 10, 0xff]);
         state.stop(&hw);assert_eq!(f.stream_closes,[77]);assert!(f.packets.is_empty());
     }
     #[test]
     fn report_stream_rejects_commands_without_allocating_input(){
         let mut f=Fixture::default();let h=host(&mut f);let hw=unsafe{Hw::new(&h)}.unwrap();let mut state=companion_state();
         state.handle(&hw,&companion_call(STREAM_OPEN,&[]));let allocated=f.next;
-        assert_eq!(state.handle(&hw,&companion_call(STREAM_DATA,&[0xa0])),ERR_UNSUPPORTED);
+        assert_eq!(state.handle(&hw,&companion_call(STREAM_DATA,&[0xf4, 0xff])),ERR_UNSUPPORTED);
         assert_eq!(f.next,allocated);assert_eq!(f.stream_closes,[77]);assert!(f.packets.is_empty());
         state.stop(&hw);
     }
@@ -2060,7 +2059,7 @@ mod packet_lifetime_tests {
     }
     #[test]
     fn reports_prefer_connected_coc_and_never_vote_for_activity() {
-        let record=[0xa2,1,0,5,0xf5];
+        let record=[0xf4,1,0,5,0xfa,0xff];
         for coc in [false,true] {
             let mut f=Fixture {report_outputs:true,coc,..Default::default()};
             let h=host(&mut f);let hw=unsafe {Hw::new(&h)}.unwrap();
@@ -2079,7 +2078,7 @@ mod packet_lifetime_tests {
     fn busy_report_output_drops_without_retaining_a_pool_lease() {
         let mut f=Fixture {report_outputs:true,busy:true,..Default::default()};
         let h=host(&mut f);let hw=unsafe {Hw::new(&h)}.unwrap();
-        report::emit(&hw,&[0xa1,1,0]);
+        report::emit(&hw,&[0xf4,1,0,0xff]);
         assert!(f.sent.is_empty());assert!(f.packets.is_empty());assert_eq!(f.freed,1);
     }
     #[test]
@@ -2138,7 +2137,7 @@ mod packet_lifetime_tests {
     fn public_power_methods_dispatch_without_sys_or_nan_capture_context() {
         let mut f=Fixture::default();let h=host(&mut f);let hw=unsafe {Hw::new(&h)}.unwrap();
         let mut state=State::default();
-        for (method,data) in [(14,&[0xa3,1,0x19,1,0xf4,2,2,3,10][..]),(13,&[0xa0][..]),(15,&[0xa0][..])] {
+        for (method,data) in [(14,&[0xf4,1,0xe1,0xf4,1,2,2,3,10,0xff][..]),(13,&[0xf4,0xff][..]),(15,&[0xf4,0xff][..])] {
             let call=CallView {component:C_SELF,method,value:0,flags:1|CALL_ENVELOPE,data,
                 time_us:0,pkt:0,from:ADDR_LINK,id:12,request_id:Some(99), src: None};
             assert_eq!(state.handle(&hw,&call),CONTINUE);
@@ -2147,14 +2146,14 @@ mod packet_lifetime_tests {
                 assert_eq!(cbor::get_int(reply,13).unwrap(),Some(42));
                 assert_eq!(cbor::get_int(reply,16).unwrap(),Some(4000000));
                 assert_eq!(cbor::get_int(reply,27).unwrap(),Some(0));
-            } else {assert_eq!(reply,&[0xa0]);}
+            } else {assert_eq!(reply,&[0xf4, 0xff]);}
         }
         assert_eq!(f.power_sleeps,[(500,2,10)]);assert_eq!(f.power_debug,[3]);
         f.power_error=ERR_BUSY;
         let mut out=[0u8;256];
-        assert_eq!(power_gen::dispatch(&mut state,&hw,13,&[0xa0],&mut out),Err(ERR_BUSY));
-        assert_eq!(power_gen::dispatch(&mut state,&hw,99,&[0xa0],&mut out),Err(ERR_UNSUPPORTED));
-        assert_eq!(power_gen::dispatch(&mut state,&hw,14,&[0xa1,1,0x20],&mut out),Err(ERR_ARG));
+        assert_eq!(power_gen::dispatch(&mut state,&hw,13,&[0xf4, 0xff],&mut out),Err(ERR_BUSY));
+        assert_eq!(power_gen::dispatch(&mut state,&hw,99,&[0xf4, 0xff],&mut out),Err(ERR_UNSUPPORTED));
+        assert_eq!(power_gen::dispatch(&mut state,&hw,14,&[0xf4,1,0xd0,0xff],&mut out),Err(ERR_ARG));
     }
     #[test]
     fn native_transport_patches_roles_and_uart_off_preserves_sync() {
@@ -2173,16 +2172,16 @@ mod packet_lifetime_tests {
         let ptr=std::boxed::Box::into_raw(std::boxed::Box::new(context()));
         let mut state=State {context:ptr as usize,..Default::default()};
         for (method,fields,error) in [
-            (4,&[0xa2,0x10,1,0x12,8][..],0),
-            (4,&[0xa1,1,6][..],ERR_ARG),
-            (4,&[0xa1,0x18,25,0x46,0,0,0,0,0,0][..],ERR_UNSUPPORTED),
-            (1,&[0xa0][..],ERR_UNSUPPORTED),
+            (4,&[0xf4,0x10,1,0x12,8,0xff][..],0),
+            (4,&[0xf4,1,6,0xff][..],ERR_ARG),
+            (4,&[0xf4,25,0x86,0,0,0,0,0,0,0xff][..],ERR_UNSUPPORTED),
+            (1,&[0xf4,0xff][..],ERR_UNSUPPORTED),
         ] {
             let call=CallView {component:1,method,value:0,flags:1|CALL_ENVELOPE,data:fields,
                 time_us:0,pkt:0,from:ADDR_LINK,id:12,request_id:Some(99), src: None};
             state.handle(&hw,&call);
             let reply=f.sent.last().unwrap();
-            if error==0 {assert_eq!(reply,&[0xa0]);}
+            if error==0 {assert_eq!(reply,&[0xf4, 0xff]);}
             else {assert_eq!(cbor::Reader::new(reply).next().and_then(|v|v.as_int()),Some(error as i64));}
             assert_eq!((f.wifi.ap,f.serial_mode),(1,0));
         }
@@ -2208,7 +2207,10 @@ mod packet_lifetime_tests {
             let mut cx=context();
             cx.transport(&hw,&NanTransport {radio_mode:mode,radio_frequency:915_000_000,..Default::default()}).unwrap();
             let record=&f.module_starts[0];
-            assert_eq!(cbor::get_text(record,0).unwrap().unwrap(),if mode==1 {&b"rx"[..]}else{&b"fsk"[..]});
+            let mut r=cbor::Reader::new(record);
+            assert_eq!(r.next(),Some(Item::BeginMap));
+            assert_eq!(r.next(),Some(Item::Uint(0)));
+            assert_eq!(r.next(),Some(Item::Bytes(if mode==1 {&b"rx"[..]}else{&b"fsk"[..]})));
             assert_eq!(cbor::get_int(record,2).unwrap(),Some(915_000_000));
             cx.enter_sleepy(&hw,false,8).unwrap();assert!(cx.radio_suspended);
             cx.leave_sleepy(&hw);assert!(!cx.radio_suspended);assert_eq!(f.module_starts.len(),2);
@@ -2224,7 +2226,7 @@ mod packet_lifetime_tests {
     unsafe extern "C" fn startup_now(_: *mut core::ffi::c_void) -> u64 { 1234 }
     unsafe extern "C" fn startup_info(_: *mut core::ffi::c_void, out: *mut u8, cap: usize) -> i32 {
         let mut w = Writer::new(core::slice::from_raw_parts_mut(out,cap));
-        w.map(1).uint(1).map(1).uint(7).bytes(&[2,0,0,0,0,1]);
+        w.begin_tagged().uint(1).begin_tagged().uint(7).bytes(&[2,0,0,0,0,1]).end().end();
         w.finish().unwrap().len() as i32
     }
     unsafe extern "C" fn startup_alloc(_: *mut core::ffi::c_void, size: usize) -> *mut core::ffi::c_void {
@@ -2244,7 +2246,7 @@ mod packet_lifetime_tests {
     }
     #[test]
     fn startup_without_publication_or_crypto_still_sets_up_sync() {
-        for data in [&[][..], &[0xa0], &[0xa1,2,0x43,b'r',b'a',b'w']] {
+        for data in [&[][..], &[0xf4, 0xff], &[0xf4,2,0x83,b'r',b'a',b'w',0xff]] {
             let mut f = Fixture::default(); let mut h = host(&mut f);
             h.now_us=Some(startup_now);h.device_info=Some(startup_info);
             h.mem_alloc=Some(startup_alloc);h.get_component=Some(startup_component);
@@ -2271,16 +2273,16 @@ mod packet_lifetime_tests {
         let ptr = std::boxed::Box::into_raw(std::boxed::Box::new(cx));
         let mut state = State { context: ptr as usize, ..Default::default() };
         for (fields, expected) in [
-            (&[0xa1,1,0x43,b'n',b'e',b'w'][..], 0),
-            (&[0xa1,1,0x61,b'x'][..], ERR_ARG),
-            (&[0xa0][..], ERR_ARG),
+            (&[0xf4,1,0x83,b'n',b'e',b'w',0xff][..], 0),
+            (&[0xf4,1,0x01,0xff][..], ERR_ARG),
+            (&[0xf4,0xff][..], ERR_ARG),
         ] {
             // an envelope {1: 46, 2: 11, 3: id, 5: fields} as the runtime hands it over; it wraps the answer
             let call = CallView { component: C_SELF, method: 11, value: 0, flags: 1 | CALL_ENVELOPE,
                 data: fields, time_us: 0, pkt: 0, from: ADDR_LINK, id: 9, request_id: None, src: None };
             state.handle(&hw, &call);
             let reply = f.sent.last().unwrap();
-            if expected == 0 { assert_eq!(reply, &[0xa0]); }
+            if expected == 0 { assert_eq!(reply, &[0xf4, 0xff]); }
             else { assert_eq!(cbor::Reader::new(reply).next().and_then(|i| i.as_int()), Some(expected as i64)); }
             let cx = unsafe { &*ptr };
             assert_eq!(&cx.engine.info, b"new");
@@ -2289,10 +2291,10 @@ mod packet_lifetime_tests {
             assert_eq!(cx.tx[0].unwrap().pkt,lease);
         }
         // A direct module call uses the same method, then an empty value clears.
-        let fields = [0xa1,1,0x40];
+        let fields = [0xf4,1,0x80,0xff];
         let call = CallView { component:C_SELF, method:11, value:0, flags:1, data:&fields,
             time_us:0,pkt:0,from:52,id:19, request_id: None, src: None };
-        state.handle(&hw,&call); assert_eq!(f.sent.last().unwrap(), &[0xa0]);
+        state.handle(&hw,&call); assert_eq!(f.sent.last().unwrap(), &[0xf4, 0xff]);
         assert_eq!(unsafe { &*ptr }.engine.info.len(),0);
         assert!(unsafe { &*ptr }.engine.info.iter().all(|b|*b==0));
         state.stop(&hw); assert!(f.packets.is_empty());
@@ -2330,12 +2332,12 @@ mod packet_lifetime_tests {
         let ptr = std::boxed::Box::into_raw(std::boxed::Box::new(context()));
         let mut state = State { context: ptr as usize, ..Default::default() };
         // {1: 46, 2: 6, 3: 42, 5: {1: false}} as the runtime hands it over: method 6, the fields; it wraps the answer in the envelope
-        let data = &[0xa1, 1, 0xf4];
+        let data = &[0xf4, 1, 0xf9, 0xff];
         let call = CallView { component: C_SELF, method: 6, value: 0,
             flags: 1 | CALL_ENVELOPE, data, time_us: 0, pkt: 0, from: ADDR_LINK, id: 9, request_id: None, src: None };
         assert_eq!(state.handle(&hw, &call), CONTINUE);
         assert_eq!(f.sent.len(), 1);
-        assert_eq!(f.sent[0], [0xa0]);
+        assert_eq!(f.sent[0], [0xf4, 0xff]);
         state.stop(&hw);
     }
     #[test]
@@ -2416,7 +2418,7 @@ mod packet_lifetime_tests {
     }
     #[test]
     fn transport_request_uses_common_connectionless_policy() {
-        let request=[0xa4,1,1,2,4,3,0x18,45,5,0xa1,1,1];
+        let request=[0xf4,1,1,2,4,3,45,5,0xf4,1,1,0xff,0xff];
         assert!(dmesh_discovery::connectionless::allowed(&request));
     }
     #[test]
@@ -2425,7 +2427,7 @@ mod packet_lifetime_tests {
         let h = host(&mut f);
         let hw = unsafe { Hw::new(&h) }.unwrap();
         let mut cx = context();
-        let error = [0xa4, 1, 1, 2, 4, 3, 0x18, 44, 7, 0x21];
+        let error = [0xf4, 1, 1, 2, 4, 3, 44, 7, 0xd1, 0xff];
         assert!(cx
             .dispatch_record(
                 &hw,
@@ -2513,8 +2515,8 @@ mod packet_lifetime_tests {
         let tx=cx.tx[0].unwrap(); assert_eq!(tx.destination,mac_token([2;6]));
         let frame=&f.packets[&tx.pkt];
         let wrapper=dmesh_rawnan::parse_dmesh_nan_followup(dmesh_rawnan::followup_service_info(&frame[..tx.len],dmesh_rawnan::DMESH_SERVICE_ID).unwrap()).unwrap();
-        assert_eq!(mesh_api::envelope::decode(wrapper.payload).unwrap().id,Some(77));
-        assert_eq!(item(wrapper.payload,6),Some(&[0xa0][..]));
+        assert_eq!(frpc::envelope::decode(wrapper.payload).unwrap().id,Some(77));
+        assert_eq!(item(wrapper.payload,6),Some(&[0xf4, 0xff][..]));
         hw.pkt_free(tx.pkt);
     }
     #[test]
@@ -2570,10 +2572,10 @@ mod packet_lifetime_tests {
         hw.pkt_free(tx.pkt);
         let id=cx.start_remote_wake([2;6],false,1,100).unwrap();
         assert_eq!(cx.start_remote_wake([3;6],false,1,100),Err(ERR_BUSY));
-        cx.remote_wake_peer(&hw,discovery::ReturnPath {peer:[2;6],instance:9,now:false},&[0xa0],101);
+        cx.remote_wake_peer(&hw,discovery::ReturnPath {peer:[2;6],instance:9,now:false},&[0xf4, 0xff],101);
         let tx=cx.tx[0].unwrap();let frame=&f.packets[&tx.pkt];
         let p=dmesh_rawnan::parse_dmesh_nan_followup(dmesh_rawnan::followup_service_info(&frame[..tx.len],dmesh_rawnan::DMESH_SERVICE_ID).unwrap()).unwrap();
-        assert_eq!(p.msg_type,2);assert_eq!(p.target_id,[2;6]);assert_eq!(mesh_api::envelope::decode(p.payload).unwrap().id,Some(id));
+        assert_eq!(p.msg_type,2);assert_eq!(p.target_id,[2;6]);assert_eq!(frpc::envelope::decode(p.payload).unwrap().id,Some(id));
         assert_eq!(tx.owner,id);
         cx.remote_wake_tick(&hw,20_000_100);assert!(cx.remote_wake.is_none());assert!(f.packets.is_empty());
     }

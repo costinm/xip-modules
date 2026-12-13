@@ -552,7 +552,7 @@ static void manifest_components(int slot, const xip_dmod_header *h, char names[X
         xip_cbor_get(m, h->manifest_size, 11, &v) == 0 && xip_cbor_next(&v, &it) == 0 && it.type == XIP_CBOR_ARRAY) {
         for (size_t i = 0, k = 0; i < it.n && k < XIP_COMPONENTS_MAX; i++) {
             xip_cbor_item t;
-            if (xip_cbor_next(&v, &t) || t.type != XIP_CBOR_TEXT) break;
+            if (xip_cbor_next(&it.sub, &t) || t.type != XIP_CBOR_TEXT) break;
             if (t.n && t.n < 16) { memcpy(names[k], t.data, t.n); k++; }
         }
     }
@@ -593,9 +593,9 @@ static int manifest_wire(int slot, const xip_dmod_header *h, xip_wire_component_
             for (size_t i = 0; i < it.n && rc == XIP_OK; i++) {
                 xip_cbor_item pair, id, version;
                 int64_t n;
-                if (xip_cbor_next(&value, &pair) || pair.type != XIP_CBOR_ARRAY || pair.n != 2 ||
-                    xip_cbor_next(&value, &id) || xip_cbor_as_int(&id, &n) || n <= 0 || n > INT32_MAX ||
-                    xip_cbor_next(&value, &version) || version.type != XIP_CBOR_UINT || version.arg > UINT32_MAX) {
+                if (xip_cbor_next(&it.sub, &pair) || pair.type != XIP_CBOR_ARRAY || pair.n != 2 ||
+                    xip_cbor_next(&pair.sub, &id) || xip_cbor_as_int(&id, &n) || n <= 0 || n > INT32_MAX ||
+                    xip_cbor_next(&pair.sub, &version) || version.type != XIP_CBOR_UINT || version.arg > UINT32_MAX) {
                     rc = XIP_ERR_ARG;
                     break;
                 }
@@ -831,7 +831,7 @@ int xip_loader_start_hosting(const char *component)
         if (n <= 0 || xip_cbor_get(m, (size_t)n, 11, &v) != 0 || xip_cbor_next(&v, &it) != 0 || it.type != XIP_CBOR_ARRAY) continue;
         for (size_t k = 0; k < it.n; k++) {
             xip_cbor_item t;
-            if (xip_cbor_next(&v, &t) || t.type != XIP_CBOR_TEXT) break;
+            if (xip_cbor_next(&it.sub, &t) || t.type != XIP_CBOR_TEXT) break;
             if (t.n != strlen(component) || memcmp(t.data, component, t.n)) continue;
             const char *name = em.slots_found[i].name;
             rc = xip_loader_start_named((const uint8_t *)name, strlen(name), NULL, 0);

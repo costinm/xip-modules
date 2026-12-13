@@ -2,7 +2,7 @@
 //! natively linked handler: the Berry language module. The hello world arrives through start; the
 //! interpreter through the module's own component 50, request method 1 (`eval`), answering
 //! `{1: result?, 2: output?, 3: status}`.
-use xip_abi::cbor;
+use fval::compat as cbor;
 use xip_abi::*;
 use xip_runtime_host::{Instance, Runtime};
 
@@ -29,7 +29,7 @@ fn loaded(request: &[u8]) -> (Runtime, Instance) {
 fn eval(m: &Instance, src: &str) -> (i64, Option<String>, Option<String>) {
     let answer = m.request(50, 1, &request(src)).expect("request");
     let status = cbor::get_int(&answer, 3).expect("cbor").expect("status is always present");
-    let text = |key: u64| {
+    let text = |key: u32| {
         cbor::get_text(&answer, key)
             .expect("cbor")
             .map(|t| String::from_utf8_lossy(t).into_owned())
@@ -40,8 +40,8 @@ fn eval(m: &Instance, src: &str) -> (i64, Option<String>, Option<String>) {
 fn request(src: &str) -> Vec<u8> {
     let mut buf = [0u8; 4096];
     let mut w = cbor::Writer::new(&mut buf);
-    w.map(1);
-    w.uint(1).text(src);
+    w.begin_tagged();
+    w.uint(1).text(src).end();
     w.finish().unwrap().to_vec()
 }
 
@@ -164,8 +164,8 @@ fn berry_eval_bad_request_or_no_interpreter() {
     rt.run(0);
     let mut buf = [0u8; 16];
     let mut w = cbor::Writer::new(&mut buf);
-    w.map(1);
-    w.uint(1).uint(7);
+    w.begin_tagged();
+    w.uint(1).uint(7).end();
     let bad = w.finish().unwrap().to_vec();
     let answer = m.request(50, 1, &bad).expect("request");
     assert_eq!(cbor::get_int(&answer, 3).expect("cbor"), Some(3), "3: bad request");

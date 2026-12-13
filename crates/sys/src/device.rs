@@ -1,7 +1,8 @@
 //! Device control of the sys component (methods 5–8 and 10–11): module lifecycle, status, reset, saved settings and one debug packet send.
 //! No text parser or renderer participates; the requests and answers are CBOR maps.
 use alloc::{vec, vec::Vec};
-use xip_abi::cbor::{self, Item, Reader, Writer};
+use fval::compat as cbor;
+use fval::compat::{Item, Reader, Writer};
 use xip_abi::{Hw, ERR_SIZE, ERR_UNSUPPORTED};
 use crate::RESP_MAX;
 
@@ -19,12 +20,12 @@ pub(crate) fn is_device_method(method: i32) -> bool {
 }
 
 fn binary_result(rc: i32) -> Result<Vec<u8>, i32> {
-    if rc < 0 { Err(rc) } else { Ok(vec![0xa0]) }
+    if rc < 0 { Err(rc) } else { Ok(vec![0xf4, 0xff]) }
 }
 
 pub(crate) fn valid_map(data: &[u8]) -> bool {
     let mut reader = Reader::new(data);
-    if !matches!(reader.next(), Some(Item::Map(_))) { return false; }
+    if !matches!(reader.next(), Some(Item::BeginMap | Item::BeginTagged)) { return false; }
     let mut check = Reader::new(data);
     check.skip() && check.rest().is_empty()
 }
@@ -76,10 +77,10 @@ pub(crate) fn binary_method(hw: &Hw, method: i32, data: &[u8]) -> Result<Vec<u8>
             let mut value_out = vec![0; RESP_MAX];
             let n = hw.nv(key, value, &mut value_out);
             if n < 0 { return Err(n); }
-            if value.is_some() { return Ok(vec![0xa0]); }
+            if value.is_some() { return Ok(vec![0xf4, 0xff]); }
             let mut out = vec![0; n as usize + 16];
             let mut w = Writer::new(&mut out);
-            w.map(1).uint(1).bytes(&value_out[..n as usize]);
+            w.begin_tagged().uint(1).bytes(&value_out[..n as usize]).end();
             let n = w.finish().ok_or(ERR_SIZE)?.len();
             out.truncate(n);
             Ok(out)
@@ -96,14 +97,16 @@ fn link_send(hw: &Hw, data: &[u8]) -> Result<Vec<u8>, i32> {
     let link = u32::try_from(link).map_err(|_| xip_abi::ERR_ARG)?;
     let token = cbor::get_int(data, 3).map_err(|_| xip_abi::ERR_ARG)?.unwrap_or(0) as u64;
     let payload: Vec<u8> = match cbor::get(data, 2).map_err(|_| xip_abi::ERR_ARG)?.and_then(|mut r| r.next()) {
-        Some(Item::Bytes(b)) => b.to_vec(),
-        Some(Item::Text(t)) => {
-            let digits = t.strip_prefix(b"hex:").ok_or(xip_abi::ERR_ARG)?;
-            if digits.len() % 2 != 0 { return Err(xip_abi::ERR_ARG); }
-            let nib = |c: u8| match c { b'0'..=b'9' => Some(c - b'0'), b'a'..=b'f' => Some(c - b'a' + 10), b'A'..=b'F' => Some(c - b'A' + 10), _ => None };
-            let mut v = Vec::with_capacity(digits.len() / 2);
-            for pair in digits.chunks_exact(2) { v.push(nib(pair[0]).ok_or(xip_abi::ERR_ARG)? << 4 | nib(pair[1]).ok_or(xip_abi::ERR_ARG)?); }
-            v
+        Some(Item::Bytes(b)) => {
+            if let Some(digits) = b.strip_prefix(b"hex:") {
+                if digits.len() % 2 != 0 { return Err(xip_abi::ERR_ARG); }
+                let nib = |c: u8| match c { b'0'..=b'9' => Some(c - b'0'), b'a'..=b'f' => Some(c - b'a' + 10), b'A'..=b'F' => Some(c - b'A' + 10), _ => None };
+                let mut v = Vec::with_capacity(digits.len() / 2);
+                for pair in digits.chunks_exact(2) { v.push(nib(pair[0]).ok_or(xip_abi::ERR_ARG)? << 4 | nib(pair[1]).ok_or(xip_abi::ERR_ARG)?); }
+                v
+            } else {
+                b.to_vec()
+            }
         }
         _ => return Err(xip_abi::ERR_ARG),
     };
@@ -141,18 +144,18 @@ mod quarantine_tests {
         host.abi_version = ABI_VERSION;
         host.size = core::mem::size_of::<Host>() as u32;
         host.get_component = Some(component);
-        let request = b"\xa1\x01\x63nan";
+        let request = b"\xf4\x01\x83nan\xff";
         let run = |host: &Host, request: &[u8]| {
             binary_method(&unsafe { Hw::new(host).unwrap() }, M_QUARANTINE_CLEAR, request)
         };
         assert_eq!(run(&host, request), Err(ERR_UNSUPPORTED));
-        assert_eq!(run(&host, b"\xa0"), Err(ERR_ARG));
-        assert_eq!(run(&host, b"\xa1\x01\x60"), Err(ERR_ARG));
-        assert_eq!(run(&host, b"\xa1\x01\x43nan"), Err(ERR_ARG));
-        assert_eq!(run(&host, b"\xa1\x01\x63n\0n"), Err(ERR_ARG));
+        assert_eq!(run(&host, b"\xf4\xff"), Err(ERR_ARG));
+        assert_eq!(run(&host, b"\xf4\x01\x80\xff"), Err(ERR_ARG));
+        assert_eq!(run(&host, b"\xf4\x01\x03\xff"), Err(ERR_ARG));
+        assert_eq!(run(&host, b"\xf4\x01\x83n\0n\xff"), Err(ERR_ARG));
         let mut service = ModuleQuarantine { version: 1, size: core::mem::size_of::<ModuleQuarantine>() as u32, clear };
         host.user = core::ptr::addr_of_mut!(service).cast();
-        assert_eq!(run(&host, request), Ok(vec![0xa0]));
+        assert_eq!(run(&host, request), Ok(vec![0xf4, 0xff]));
         service.size = 8;
         host.user = core::ptr::addr_of_mut!(service).cast();
         assert_eq!(run(&host, request), Err(ERR_UNSUPPORTED));

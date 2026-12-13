@@ -1,7 +1,7 @@
 //! Module-owned NAN datagram contract, independent of the running implementation.
 //! Depend on `esp-mod-nan` with feature `api-only` to compile just this API.
 //! This file may also be included directly by consumers using the same toolchain.
-use xip_abi::cbor::{Item, Reader, Writer};
+use fval::compat::{Item, Reader, Writer};
 pub const COMPONENT: i32 = 46;
 pub const SOLICIT: i32 = 17;
 pub const SUBSCRIBE: i32 = 18;
@@ -27,9 +27,7 @@ impl<'a> Solicitation<'a> {
             return None;
         }
         let mut w = Writer::new(out);
-        w.map((if self.peer.is_some() { 3 } else { 1 }) + usize::from(self.delay_ms != 0))
-            .uint(1)
-            .bytes(self.payload);
+        w.begin_tagged().uint(1).bytes(self.payload);
         if let Some(p) = self.peer {
             if !unicast(p.mac) {
                 return None;
@@ -39,13 +37,14 @@ impl<'a> Solicitation<'a> {
         if self.delay_ms != 0 {
             w.uint(4).uint(self.delay_ms as u64);
         }
+        w.end();
         w.finish()
     }
     pub fn decode(data: &'a [u8]) -> Option<Self> {
         let mut r = Reader::new(data);
-        let Item::Map(n @ 1..=4) = r.next()? else {
+        if !matches!(r.next()?, Item::BeginTagged | Item::BeginMap) {
             return None;
-        };
+        }
         if r.next()? != Item::Uint(1) {
             return None;
         }
@@ -55,41 +54,40 @@ impl<'a> Solicitation<'a> {
         if payload.is_empty() || payload.len() > PAYLOAD_MAX {
             return None;
         }
-        let peer = if n >= 3 {
-            if r.next()? != Item::Uint(2) {
-                return None;
+        let mut peer = None;
+        let mut delay_ms = 0u8;
+        let mut saw_delay = false;
+        while !r.at_end() {
+            match r.next()? {
+                Item::Uint(2) if peer.is_none() && !saw_delay => {
+                    let Item::Bytes(mac) = r.next()? else {
+                        return None;
+                    };
+                    let mac = mac.try_into().ok()?;
+                    if !unicast(mac) {
+                        return None;
+                    }
+                    if r.next()? != Item::Uint(3) {
+                        return None;
+                    }
+                    let Item::Uint(instance) = r.next()? else {
+                        return None;
+                    };
+                    peer = Some(Peer {
+                        mac,
+                        instance: instance.try_into().ok()?,
+                    });
+                }
+                Item::Uint(4) if !saw_delay => {
+                    let Item::Uint(delay @ 0..=64) = r.next()? else {
+                        return None;
+                    };
+                    delay_ms = delay as u8;
+                    saw_delay = true;
+                }
+                _ => return None,
             }
-            let Item::Bytes(mac) = r.next()? else {
-                return None;
-            };
-            let mac = mac.try_into().ok()?;
-            if !unicast(mac) {
-                return None;
-            }
-            if r.next()? != Item::Uint(3) {
-                return None;
-            }
-            let Item::Uint(instance) = r.next()? else {
-                return None;
-            };
-            Some(Peer {
-                mac,
-                instance: instance.try_into().ok()?,
-            })
-        } else {
-            None
-        };
-        let delay_ms = if n % 2 == 0 {
-            if r.next()? != Item::Uint(4) {
-                return None;
-            }
-            let Item::Uint(delay @ 0..=64) = r.next()? else {
-                return None;
-            };
-            delay as u8
-        } else {
-            0
-        };
+        }
         r.rest().is_empty().then_some(Self {
             payload,
             peer,
@@ -109,7 +107,7 @@ pub struct Received<'a> {
 impl<'a> Received<'a> {
     pub fn encode<'b>(&self, out: &'b mut [u8]) -> Option<&'b [u8]> {
         let mut w = Writer::new(out);
-        w.map(7)
+        w.begin_tagged()
             .uint(1)
             .bytes(&self.peer.mac)
             .uint(2)
@@ -123,12 +121,13 @@ impl<'a> Received<'a> {
             .uint(6)
             .uint(self.received_us)
             .uint(7)
-            .bytes(self.payload);
+            .bytes(self.payload)
+            .end();
         w.finish()
     }
     pub fn decode(data: &'a [u8]) -> Option<Self> {
         let mut r = Reader::new(data);
-        if r.next()? != Item::Map(7) {
+        if !matches!(r.next()?, Item::BeginTagged | Item::BeginMap) {
             return None;
         }
         if r.next()? != Item::Uint(1) {
@@ -172,7 +171,7 @@ impl<'a> Received<'a> {
         let Item::Bytes(payload) = r.next()? else {
             return None;
         };
-        r.rest().is_empty().then_some(Self {
+        (r.consume_break() && r.rest().is_empty()).then_some(Self {
             peer: Peer {
                 mac,
                 instance: instance.try_into().ok()?,

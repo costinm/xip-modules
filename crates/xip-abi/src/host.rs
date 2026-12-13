@@ -2,7 +2,7 @@
 
 use core::ffi::c_void;
 
-// Core ABI_VERSION, OK/ERR_*, PKT_*, ADDR_*, EV_* and Event live in `mesh-api` (`crates/mesh-api/src/abi.rs`)
+// Core OK/ERR_*, EV_* and Event live in `frpc::status`; XIP ABI_VERSION, ERR_LEAK/CBOR, PKT_* and ADDR_* live in `src/abi.rs`.
 // and are re-exported from the crate root.
 
 // HOST: Methods of component 0, which only the host uses. A module's own components are 1 and up.

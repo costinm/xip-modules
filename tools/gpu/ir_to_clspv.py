@@ -209,7 +209,20 @@ def translate_v2(ir_text: str, only_kernels: list[str] | None = None) -> tuple[s
     def fmt_int(ty: str, tok: str) -> str:
         t = ts.norm(ty)
         if tok in ("poison", "undef"):
-            return "0UL" if t == "i64" else "0U"
+            return "0UL" if t in ("i64", "double") else "0U"
+        if t == "float":
+            if tok.startswith("0x"):
+                bits = int(tok, 16)
+                uval = struct.unpack("<I", struct.pack("<f", struct.unpack(">d", struct.pack(">Q", bits))[0]))[0]
+            else:
+                uval = struct.unpack("<I", struct.pack("<f", float(tok)))[0]
+            return f"0x{uval:08x}U"
+        if t == "double":
+            if tok.startswith("0x"):
+                uval = int(tok, 16) & 0xFFFFFFFFFFFFFFFF
+            else:
+                uval = struct.unpack("<Q", struct.pack("<d", float(tok)))[0]
+            return f"0x{uval:016x}UL"
         if tok == "true":
             return "1"
         if tok == "false":
@@ -217,15 +230,13 @@ def translate_v2(ir_text: str, only_kernels: list[str] | None = None) -> tuple[s
         val = int(tok, 10)
         b = ts.bits(t)
         uval = val & ((1 << b) - 1)
-        if t == "i64":
+        if b > 32:
             return f"0x{uval:x}UL"
-        if t == "i32":
+        if b > 16:
             return f"0x{uval:x}U"
-        if t == "i16":
+        if b > 8:
             return f"(ushort)0x{uval:x}U"
-        if t in ("i8", "i1"):
-            return f"(uchar)0x{uval:x}U"
-        return str(uval)
+        return f"(uchar)0x{uval:x}U"
 
     def resolve_const_gep(expr: str) -> str | None:
         # getelementptr [inbounds] (ty, ptr @G, idx0, idx1, ...)
@@ -349,12 +360,12 @@ def translate_v2(ir_text: str, only_kernels: list[str] | None = None) -> tuple[s
                     parts = ir2c.split_top_level(rhs)
                     ty_val = ir2c.split_typed_val(parts[1])[0]
                     ssa_types[lhs] = ts.norm(f"{{ {ty_val}, i1 }}")
-                elif rhs.startswith("icmp "):
+                elif rhs.startswith(("icmp ", "fcmp ")):
                     ssa_types[lhs] = "i1"
                 elif rhs.startswith("select "):
                     parts = ir2c.split_top_level(rhs[7:])
                     ssa_types[lhs] = ts.norm(ir2c.split_typed_val(parts[1])[0])
-                elif rhs.startswith(("trunc ", "zext ", "sext ")):
+                elif rhs.startswith(("trunc ", "zext ", "sext ", "bitcast ")):
                     ssa_types[lhs] = ts.norm(rhs.rsplit(" to ", 1)[1])
                 elif rhs.startswith("extractvalue "):
                     p0, p1 = ir2c.split_top_level(rhs[13:].strip())
@@ -374,6 +385,9 @@ def translate_v2(ir_text: str, only_kernels: list[str] | None = None) -> tuple[s
                     else:
                         rty = rty.split()[-1]
                     ssa_types[lhs] = ts.norm(rty)
+                elif rhs.startswith("freeze "):
+                    ty_part, _ = ir2c.split_typed_val(rhs[7:].strip())
+                    ssa_types[lhs] = ts.norm(ty_part)
                 elif rhs.startswith("phi "):
                     rest = rhs[4:].strip()
                     br_pos = rest.index("[")
@@ -520,6 +534,8 @@ def translate_v2(ir_text: str, only_kernels: list[str] | None = None) -> tuple[s
                             out_lines.append(f"    wr_u32({pe}, {ve});")
                         elif sz == 8:
                             out_lines.append(f"    wr_u64({pe}, {ve});")
+                        elif 1 <= sz <= 8:
+                            out_lines.append(f"    wr_le_n({pe}, (ulong)({ve}), {sz}U);")
                         else:
                             raise RuntimeError(f"unsupported store size {sz} ({nv})")
                     continue
@@ -592,6 +608,66 @@ def translate_v2(ir_text: str, only_kernels: list[str] | None = None) -> tuple[s
                         else:
                             out_lines.append(f"    {vm.get(lhs)} = (({a0} {op_cmp} {a1}) ? {a0} : {a1});")
                         continue
+                    if callee in ("@llvm.uadd.sat.i32", "@llvm.uadd.sat.i64", "@llvm.usub.sat.i32", "@llvm.usub.sat.i64"):
+                        ity = "i32" if callee.endswith(".i32") else "i64"
+                        ct = ts.c_type(ity)
+                        umax = "0xffffffffU" if ity == "i32" else "0xffffffffffffffffUL"
+                        vals = [fmt_val(ity, ir2c.clean_param_attrs_or_val(a, ts)[1], vm) for a in raw_args]
+                        a0, a1 = vals[0], vals[1]
+                        if ".uadd." in callee:
+                            out_lines.append(f"    {{ {ct} _s = ({ct})({a0}) + ({ct})({a1}); {vm.get(lhs)} = (_s < ({ct})({a0})) ? ({ct}){umax} : _s; }}")
+                        else:
+                            out_lines.append(f"    {vm.get(lhs)} = (({ct})({a0}) >= ({ct})({a1})) ? (({ct})({a0}) - ({ct})({a1})) : ({ct})0;")
+                        continue
+                    if callee in ("@llvm.scmp.i8.i32", "@llvm.scmp.i8.i64", "@llvm.ucmp.i8.i32", "@llvm.ucmp.i8.i64"):
+                        ity = "i32" if callee.endswith(".i32") else "i64"
+                        vals = [fmt_val(ity, ir2c.clean_param_attrs_or_val(a, ts)[1], vm) for a in raw_args]
+                        a0, a1 = vals[0], vals[1]
+                        if callee.startswith("@llvm.scmp."):
+                            sct = ts.c_signed(ity)
+                            a0, a1 = f"(({sct})({a0}))", f"(({sct})({a1}))"
+                        out_lines.append(f"    {vm.get(lhs)} = (uchar)((({a0}) > ({a1})) ? 1U : ((({a0}) < ({a1})) ? 255U : 0U));")
+                        continue
+                    if callee in (
+                        "@llvm.sadd.with.overflow.i32",
+                        "@llvm.sadd.with.overflow.i64",
+                        "@llvm.ssub.with.overflow.i32",
+                        "@llvm.ssub.with.overflow.i64",
+                        "@llvm.smul.with.overflow.i32",
+                    ):
+                        ity = "i32" if callee.endswith(".i32") else "i64"
+                        ut = ts.c_type(ity)
+                        msb = "0x80000000U" if ity == "i32" else "0x8000000000000000UL"
+                        agg_ct = ts_c_type_global(ssa_types[lhs])
+                        vals = [fmt_val(ity, ir2c.clean_param_attrs_or_val(a, ts)[1], vm) for a in raw_args]
+                        a0, a1 = vals[0], vals[1]
+                        if ".sadd." in callee:
+                            out_lines.append(
+                                f"    {{ {ut} _a = ({ut})({a0}), _b = ({ut})({a1}), _r = _a + _b; "
+                                f"uchar _ov = ((((_a ^ _b) & {msb}) == 0) && (((_r ^ _a) & {msb}) != 0)) ? 1U : 0U; "
+                                f"{vm.get(lhs)} = (({agg_ct}){{ _r, _ov }}); }}"
+                            )
+                        elif ".ssub." in callee:
+                            out_lines.append(
+                                f"    {{ {ut} _a = ({ut})({a0}), _b = ({ut})({a1}), _r = _a - _b; "
+                                f"uchar _ov = ((((_a ^ _b) & {msb}) != 0) && (((_r ^ _a) & {msb}) != 0)) ? 1U : 0U; "
+                                f"{vm.get(lhs)} = (({agg_ct}){{ _r, _ov }}); }}"
+                            )
+                        else:
+                            out_lines.append(
+                                f"    {{ long _p = (long)(int)({a0}) * (long)(int)({a1}); "
+                                f"uchar _ov = (_p < -2147483648L || _p > 2147483647L) ? 1U : 0U; "
+                                f"{vm.get(lhs)} = (({agg_ct}){{ (uint)(int)_p, _ov }}); }}"
+                            )
+                        continue
+                    if callee in ("@memcmp", "@bcmp"):
+                        _, pa = ir2c.clean_param_attrs_or_val(raw_args[0], ts)
+                        _, pb = ir2c.clean_param_attrs_or_val(raw_args[1], ts)
+                        cnt_ty, pcnt = ir2c.clean_param_attrs_or_val(raw_args[2], ts)
+                        expr = f"rust_memcmp({fmt_val('ptr', pa, vm)}, {fmt_val('ptr', pb, vm)}, (ulong){fmt_val(ts.norm(cnt_ty), pcnt, vm)})"
+                        if lhs:
+                            out_lines.append(f"    {vm.get(lhs)} = {expr};")
+                        continue
                     assert callee in func_map, f"unhandled call target: {callee}"
                     cfn = func_map[callee]
                     cargs = [fmt_val(pty, ir2c.clean_param_attrs_or_val(ra, ts)[1], vm) for (pty, _), ra in zip(cfn.params, raw_args)]
@@ -609,6 +685,9 @@ def translate_v2(ir_text: str, only_kernels: list[str] | None = None) -> tuple[s
                 if rhs.startswith("addrspacecast "):
                     m_ac = re.match(r"^addrspacecast\s+ptr(?:\s+addrspace\(\d+\))?\s+(%[A-Za-z0-9_$.]+)\s+to\s+", rhs)
                     out_lines.append(f"    {dlhs} = {vm.get(m_ac.group(1))};")
+                elif rhs.startswith("freeze "):
+                    fty, ftok = ir2c.split_typed_val(rhs[7:].strip())
+                    out_lines.append(f"    {dlhs} = {fmt_val(fty, ftok, vm)};")
                 elif rhs.startswith("getelementptr "):
                     r = re.sub(r"^getelementptr\s+(?:inbounds\s+)?(?:nuw\s+|nsw\s+|inrange\s+)*", "", rhs)
                     parts = ir2c.split_top_level(r)
@@ -681,6 +760,8 @@ def translate_v2(ir_text: str, only_kernels: list[str] | None = None) -> tuple[s
                             out_lines.append(f"    {dlhs} = rd_u32({pe});")
                         elif sz == 8:
                             out_lines.append(f"    {dlhs} = rd_u64({pe});")
+                        elif 1 <= sz <= 8:
+                            out_lines.append(f"    {dlhs} = ({ts_c_type_global(vty)})rd_le_n({pe}, {sz}U);")
                         else:
                             raise RuntimeError(f"unsupported load size {sz} ({vty})")
                 elif rhs.startswith("atomicrmw "):
@@ -743,22 +824,66 @@ def translate_v2(ir_text: str, only_kernels: list[str] | None = None) -> tuple[s
                     src_i, _ = rhs[9:].strip().rsplit(" to ", 1)
                     ity, itok = ir2c.split_typed_val(src_i)
                     out_lines.append(f"    {dlhs} = (gptr_t)(size_t)({fmt_val(ity, itok, vm)});")
-                elif rhs.startswith(("trunc ", "zext ", "sext ")):
+                elif rhs.startswith(("trunc ", "zext ", "sext ", "bitcast ")):
                     op = rhs.split()[0]
                     rest_c = re.sub(r"^(?:(?:nneg|nuw|nsw)\s+)+", "", rhs[len(op) + 1 :].strip())
                     src_p, dst_t = rest_c.rsplit(" to ", 1)
                     sty, stok = ir2c.split_typed_val(src_p)
                     sn, dn = ts.norm(sty), ts.norm(dst_t)
                     se, dct = fmt_val(sn, stok, vm), ts_c_type_global(dn)
-                    if op == "trunc":
-                        out_lines.append(f"    {dlhs} = (uchar)({se} & 1U);" if dn == "i1" else f"    {dlhs} = ({dct})({se});")
+                    if op == "bitcast":
+                        out_lines.append(f"    {dlhs} = ({dct})({se});")
+                    elif op == "trunc":
+                        db = ts.bits(dn)
+                        mask_s = f"0x{(1 << db) - 1:x}" + ("UL" if db > 32 else "U")
+                        out_lines.append(f"    {dlhs} = ({dct})(({se}) & {mask_s});")
                     elif op == "zext":
-                        out_lines.append(f"    {dlhs} = ({dct})(({se}) & 1U);" if sn == "i1" else f"    {dlhs} = ({dct})({se});")
+                        sb = ts.bits(sn)
+                        mask_s = f"0x{(1 << sb) - 1:x}" + ("UL" if ts.bits(dn) > 32 or sb > 32 else "U")
+                        out_lines.append(f"    {dlhs} = ({dct})(({se}) & {mask_s});")
                     else:
                         if sn == "i1":
                             out_lines.append(f"    {dlhs} = ({dct})((({se}) & 1U) ? -1L : 0L);")
                         else:
-                            out_lines.append(f"    {dlhs} = ({dct})(long)(({ts.c_signed(sn)})({se}));")
+                            sb = ts.bits(sn)
+                            if sb in (8, 16, 32, 64):
+                                out_lines.append(f"    {dlhs} = ({dct})(long)(({ts.c_signed(sn)})({se}));")
+                            else:
+                                sh = 64 - sb
+                                out_lines.append(f"    {dlhs} = ({dct})(((long)(((ulong)({se})) << {sh})) >> {sh});")
+                elif rhs.startswith("fcmp "):
+                    m_fc = re.match(r"^fcmp\s+(?:(?:nnan|ninf|nsz|arcp|contract|afn|reassoc|fast)\s+)*(\w+)\s+(.+)$", rhs)
+                    assert m_fc, rhs
+                    pred, rest = m_fc.groups()
+                    p0, p1 = ir2c.split_top_level(rest)
+                    ty, a_tok = ir2c.split_typed_val(p0)
+                    tn = ts.norm(ty)
+                    assert tn in ("float", "double"), f"unsupported fcmp type: {tn}"
+                    ae, be = fmt_val(tn, a_tok, vm), fmt_val(tn, p1, vm)
+                    if tn == "float":
+                        mag_m, exp_m, sign_b = "0x7fffffffU", "0x7f800000U", "0x80000000U"
+                    else:
+                        mag_m, exp_m, sign_b = "0x7fffffffffffffffUL", "0x7ff0000000000000UL", "0x8000000000000000UL"
+                    a_nan = f"(({ae} & {mag_m}) > {exp_m})"
+                    b_nan = f"(({be} & {mag_m}) > {exp_m})"
+                    if pred == "uno":
+                        cond = f"({a_nan} || {b_nan})"
+                    elif pred == "ord":
+                        cond = f"(!{a_nan} && !{b_nan})"
+                    elif pred == "oeq":
+                        eq_bits = f"(({ae} == {be}) || ((({ae} | {be}) & {mag_m}) == 0))"
+                        cond = f"(!{a_nan} && !{b_nan} && {eq_bits})"
+                    elif pred == "une":
+                        eq_bits = f"(({ae} == {be}) || ((({ae} | {be}) & {mag_m}) == 0))"
+                        cond = f"({a_nan} || {b_nan} || !{eq_bits})"
+                    elif pred == "false":
+                        cond = "0"
+                    elif pred == "true":
+                        cond = "1"
+                    else:
+                        raise RuntimeError(f"unsupported fcmp predicate: {pred} ({ln})")
+                    let_zero_guard = "" if sign_b else ""
+                    out_lines.append(f"    {dlhs} = (uchar)(({cond}) ? 1U : 0U);{let_zero_guard}")
                 elif rhs.startswith("icmp "):
                     m_ic = re.match(r"^icmp\s+(?:samesign\s+)?(\w+)\s+(.+)$", rhs)
                     pred, rest = m_ic.groups()
@@ -816,9 +941,12 @@ def translate_v2(ir_text: str, only_kernels: list[str] | None = None) -> tuple[s
         "static inline void wr_u16(__global uchar *p, ushort v) { p[0] = (uchar)(v & 0xffU); p[1] = (uchar)((v >> 8) & 0xffU); }",
         "static inline void wr_u32(__global uchar *p, uint v) { p[0] = (uchar)(v & 0xffU); p[1] = (uchar)((v >> 8) & 0xffU); p[2] = (uchar)((v >> 16) & 0xffU); p[3] = (uchar)((v >> 24) & 0xffU); }",
         "static inline void wr_u64(__global uchar *p, ulong v) { wr_u32(p, (uint)(v & 0xffffffffUL)); wr_u32(p + 4, (uint)(v >> 32)); }",
+        "static inline ulong rd_le_n(__global const uchar *p, uint n) { ulong v = 0UL; for (uint i = 0; i < n; ++i) v |= ((ulong)p[i]) << (8U * i); return v; }",
+        "static inline void wr_le_n(__global uchar *p, ulong v, uint n) { for (uint i = 0; i < n; ++i) p[i] = (uchar)((v >> (8U * i)) & 0xffUL); }",
         "static inline void rust_memcpy(__global uchar *dst, __global const uchar *src, ulong n) { for (ulong i = 0; i < n; ++i) dst[i] = src[i]; }",
         "static inline void rust_memmove(__global uchar *dst, __global const uchar *src, ulong n) { if ((ulong)(size_t)dst < (ulong)(size_t)src) { for (ulong i = 0; i < n; ++i) dst[i] = src[i]; } else if ((ulong)(size_t)dst > (ulong)(size_t)src) { for (ulong i = n; i > 0; --i) dst[i - 1] = src[i - 1]; } }",
         "static inline void rust_memset(__global uchar *dst, uchar val, ulong n) { for (ulong i = 0; i < n; ++i) dst[i] = val; }",
+        "static inline int rust_memcmp(__global const uchar *a, __global const uchar *b, ulong n) { for (ulong i = 0; i < n; ++i) { if (a[i] != b[i]) return (a[i] < b[i]) ? -1 : 1; } return 0; }",
         "static inline uint llvm_fshl_i32(uint a, uint b, uint s) { uint sh = s & 31U; return sh == 0U ? a : ((a << sh) | (b >> (32U - sh))); }",
         "static inline uint llvm_fshr_i32(uint a, uint b, uint s) { uint sh = s & 31U; return sh == 0U ? b : ((b >> sh) | (a << (32U - sh))); }",
         "static inline ulong llvm_fshl_i64(ulong a, ulong b, ulong s) { ulong sh = s & 63UL; return sh == 0UL ? a : ((a << sh) | (b >> (64UL - sh))); }",

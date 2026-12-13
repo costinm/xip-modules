@@ -414,22 +414,25 @@ impl Runtime {
         let loaded = Loaded::open(path.as_ref())?;
         let metadata = loaded.metadata.as_ref().ok_or("missing module metadata: rebuild host modules")?;
         let state_bytes = metadata.state_bytes;
-        let component = xip_abi::cbor::get_int(&metadata.manifest, 2).ok().flatten().ok_or("manifest lacks component")? as i32;
-        let name = xip_abi::cbor::get_text(&metadata.manifest, 1).ok().flatten().map(|s| String::from_utf8_lossy(s).into_owned()).unwrap_or_default();
+        let component = fval::compat::get_int(&metadata.manifest, 2).ok().flatten().ok_or("manifest lacks component")? as i32;
+        let name = fval::compat::get_text(&metadata.manifest, 1).ok().flatten().map(|s| String::from_utf8_lossy(s).into_owned()).unwrap_or_default();
         let instance = self.try_add_loaded(&name, loaded, state_bytes)?;
         instance.set_component(component);
-        if let Ok(Some(mut ids)) = xip_abi::cbor::get(&instance.me.manifest, 13) {
+        if let Ok(Some(mut ids)) = fval::compat::get(&instance.me.manifest, 13) {
             // key 13: [[id, version], ...], at most COMPONENT_IDS_MAX, ids distinct (checked by serve_envelope_component)
             let parsed = (|| {
-                let Some(xip_abi::cbor::Item::Array(n)) = ids.next() else { return Err(ERR_ARG); };
-                if n > COMPONENT_IDS_MAX { return Err(ERR_SIZE); }
-                for _ in 0..n {
-                    let Some(xip_abi::cbor::Item::Array(2)) = ids.next() else { return Err(ERR_ARG); };
-                    let Some(xip_abi::cbor::Item::Uint(id)) = ids.next() else { return Err(ERR_ARG); };
-                    let Some(xip_abi::cbor::Item::Uint(version)) = ids.next() else { return Err(ERR_ARG); };
+                let Some(fval::compat::Item::BeginList) = ids.next() else { return Err(ERR_ARG); };
+                let mut n = 0usize;
+                while !ids.at_end() {
+                    if n >= COMPONENT_IDS_MAX { return Err(ERR_SIZE); }
+                    let Some(fval::compat::Item::BeginList) = ids.next() else { return Err(ERR_ARG); };
+                    let Some(fval::compat::Item::Uint(id)) = ids.next() else { return Err(ERR_ARG); };
+                    let Some(fval::compat::Item::Uint(version)) = ids.next() else { return Err(ERR_ARG); };
+                    if !ids.consume_break() { return Err(ERR_ARG); }
                     let id = i32::try_from(id).map_err(|_| ERR_ARG)?;
                     let version = u32::try_from(version).map_err(|_| ERR_ARG)?;
                     instance.serve_envelope_component(id, version)?;
+                    n += 1;
                 }
                 Ok(())
             })();
@@ -439,16 +442,22 @@ impl Runtime {
             }
         }
         instance.me.registered.set(true);
-        if let Ok(Some(mut names)) = xip_abi::cbor::get(&instance.me.manifest, 11) {
-            if let Some(xip_abi::cbor::Item::Array(n)) = names.next() {
-                for _ in 0..n.min(COMPONENTS_MAX) {
-                    if let Some(xip_abi::cbor::Item::Text(t)) = names.next() {
-                        instance.host_component(&String::from_utf8_lossy(t));
+        if let Ok(Some(mut names)) = fval::compat::get(&instance.me.manifest, 11) {
+            if let Some(fval::compat::Item::BeginList) = names.next() {
+                let mut n = 0usize;
+                while !names.at_end() {
+                    if let Some(fval::compat::Item::Bytes(t)) = names.next() {
+                        if n < COMPONENTS_MAX {
+                            instance.host_component(&String::from_utf8_lossy(t));
+                            n += 1;
+                        }
+                    } else {
+                        break;
                     }
                 }
             }
         }
-        if let Ok(Some(port)) = xip_abi::cbor::get_int(&instance.me.manifest, 9) {
+        if let Ok(Some(port)) = fval::compat::get_int(&instance.me.manifest, 9) {
             if let Ok(port) = u32::try_from(port) { let _ = instance.bind_port(port); }
         }
         Ok(instance)
@@ -519,7 +528,7 @@ impl Runtime {
                 Handler::Wasm { space, slot }
             }
         };
-        let version = loaded.metadata.as_ref().and_then(|m| xip_abi::cbor::get_int(&m.manifest, 8).ok().flatten()).map_or(0, |v| v as u32);
+        let version = loaded.metadata.as_ref().and_then(|m| fval::compat::get_int(&m.manifest, 8).ok().flatten()).map_or(0, |v| v as u32);
         // a start with another version drops what the module of this name retained for the old one
         sh.retained.borrow_mut().forget_other_versions(name, version);
         let mut state_objs = Vec::new();

@@ -204,11 +204,12 @@ impl Routing {
             // immediately, including a TTL-boundary node that forwards nothing.
             let mut refresh = [0; 16];
             let mut w = Writer::new(&mut refresh);
-            w.map(2)
+            w.begin_tagged()
                 .uint(1)
                 .boolean(true)
                 .uint(2)
-                .int(wire::INGRESS as i64);
+                .int(wire::INGRESS as i64)
+                .end();
             let rc = hw.message(NAN as u32, NAN, radio::SUBSCRIBE, 0, w.finish().unwrap());
             if rc < 0 {
                 return Err(rc);
@@ -283,7 +284,7 @@ impl Routing {
     }
     fn status(&self, out: &mut [u8]) -> usize {
         let mut w = Writer::new(out);
-        w.map(8)
+        w.begin_tagged()
             .uint(1)
             .boolean(self.enabled)
             .uint(2)
@@ -299,7 +300,8 @@ impl Routing {
             .uint(7)
             .uint(self.routes.iter().flatten().count() as u64)
             .uint(8)
-            .uint(self.seen.iter().flatten().count() as u64);
+            .uint(self.seen.iter().flatten().count() as u64)
+            .end();
         w.finish().map_or(0, |b| b.len())
     }
 }
@@ -344,7 +346,7 @@ pub(super) fn stop(hw: &Hw, cx: &mut Context) {
         if let Some(w) = r.wait.take() {
             w.reply.error(hw, ERR_NOTFOUND);
         }
-        hw.message(NAN as u32, NAN, radio::SUBSCRIBE, 0, &[0xa1, 1, 0xf4]);
+        hw.message(NAN as u32, NAN, radio::SUBSCRIBE, 0, &[0xf4, 1, 0xf9, 0xff]);
         unsafe {
             core::ptr::drop_in_place(ptr as *mut Routing);
         }
@@ -410,7 +412,7 @@ pub(super) fn event(hw: &Hw, cx: &mut Context, call: &CallView) -> bool {
             hw.alarm_cancel(r.alarm);
             r.alarm = -1;
         }
-        if call.data != [0xa0] {
+        if call.data != [0xf4, 0xff] && call.data != [0xf3, 0xff] {
             let rc = Reader::new(call.data)
                 .next()
                 .and_then(|i| i.as_int())
@@ -438,13 +440,14 @@ pub(super) fn event(hw: &Hw, cx: &mut Context, call: &CallView) -> bool {
             Operation::Discover(record) => {
                 let mut out = [0; 64];
                 let mut data = Writer::new(&mut out);
-                data.map(3)
+                data.begin_tagged()
                     .uint(1)
                     .uint(record.sequence as u64)
                     .uint(2)
                     .uint(record.session)
                     .uint(3)
-                    .uint(discovery_timeout(record.limit) / 1000);
+                    .uint(discovery_timeout(record.limit) / 1000)
+                    .end();
                 w.reply.send(hw, data.finish().unwrap());
             }
         }
@@ -486,7 +489,7 @@ pub(super) fn handle(
         return Ok(());
     }
     if method == 11 && cx.routing.is_none() {
-        reply.send(hw, &[0xa1, 1, 0x80]);
+        reply.send(hw, &[0xf4, 1, 0xf1, 0xff, 0xff]);
         return Ok(());
     }
     cx.next_id = cx.next_id.wrapping_add(1).max(1);
@@ -497,9 +500,9 @@ pub(super) fn handle(
     if method == 11 {
         let mut out = [0; 1200];
         let mut w = Writer::new(&mut out);
-        w.map(1).uint(1).array(r.routes.iter().flatten().count());
+        w.begin_tagged().uint(1).array();
         for route in r.routes.iter().flatten() {
-            w.map(9)
+            w.begin_tagged()
                 .uint(1)
                 .bytes(&route.target)
                 .uint(2)
@@ -517,8 +520,10 @@ pub(super) fn handle(
                 .uint(8)
                 .uint(route.sequence as u64)
                 .uint(9)
-                .uint(route.session);
+                .uint(route.session)
+                .end();
         }
+        w.end().end();
         reply.send(hw, w.finish().ok_or(ERR_SIZE)?);
         return Ok(());
     }
@@ -542,11 +547,12 @@ pub(super) fn handle(
         r.arm(hw)?;
         let mut data = [0; 32];
         let mut w = Writer::new(&mut data);
-        w.map(2)
+        w.begin_tagged()
             .uint(1)
             .boolean(enabled)
             .uint(2)
-            .int(wire::INGRESS as i64);
+            .int(wire::INGRESS as i64)
+            .end();
         let rc = hw.message(
             NAN as u32,
             NAN,
@@ -617,7 +623,7 @@ pub(super) fn handle(
     let payload = record.encode(&mut payload).unwrap();
     let mut data = [0; 96];
     let mut w = Writer::new(&mut data);
-    w.map(1).uint(1).bytes(payload);
+    w.begin_tagged().uint(1).bytes(payload).end();
     let rc = hw.message(NAN as u32, NAN, radio::SOLICIT, token, w.finish().unwrap());
     if rc < 0 {
         return Err(rc);
@@ -1002,7 +1008,7 @@ mod tests {
             method: 12,
             wanted: true,
         };
-        handle(&hw, &mut cx, 12, &[0xa1, 1, 0xf5], reply).unwrap();
+        handle(&hw, &mut cx, 12, &[0xf4, 1, 0xfa, 0xff], reply).unwrap();
         assert!(!unsafe { (*ptr).enabled });
         assert_eq!(f.messages[0], (46, 46, radio::SUBSCRIBE, 1));
         let mut ack = CallView {
@@ -1010,7 +1016,7 @@ mod tests {
             method: radio::SUBSCRIBE,
             value: 0,
             flags: 0,
-            data: &[0xa0],
+            data: &[0xf4, 0xff],
             time_us: 0,
             pkt: 0,
             from: 46,
@@ -1026,7 +1032,7 @@ mod tests {
         assert_eq!(f.messages.len(), 2);
         event(&hw, &mut cx, &ack);
         assert_eq!(f.messages.len(), 2);
-        handle(&hw, &mut cx, 12, &[0xa1, 1, 0xf4], reply).unwrap();
+        handle(&hw, &mut cx, 12, &[0xf4, 1, 0xf9, 0xff], reply).unwrap();
         ack.id = 2;
         event(&hw, &mut cx, &ack);
         assert!(cx.routing.is_none());

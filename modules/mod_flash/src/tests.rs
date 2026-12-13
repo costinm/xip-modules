@@ -275,7 +275,7 @@ unsafe extern "C" fn device_info(u: *mut core::ffi::c_void, out: *mut u8, n: usi
     }
     let b = core::slice::from_raw_parts_mut(out, n);
     let mut w = cbor::Writer::new(b);
-    w.map(1).uint(1).map(3).uint(4).text("main").uint(5).uint(0xf0000).uint(6).uint(0x290000);
+    w.begin_tagged().uint(1).begin_tagged().uint(4).text("main").uint(5).uint(0xf0000).uint(6).uint(0x290000).end().end();
     w.finish().unwrap().len() as i32
 }
 unsafe extern "C" fn stop(_: *mut core::ffi::c_void, _: *const u8, _: usize) -> i32 {
@@ -284,12 +284,13 @@ unsafe extern "C" fn stop(_: *mut core::ffi::c_void, _: *const u8, _: usize) -> 
 unsafe extern "C" fn info(u: *mut core::ffi::c_void, out: *mut u8, n: usize) -> i32 {
     let b = core::slice::from_raw_parts_mut(out, n);
     let mut w = cbor::Writer::new(b);
-    w.array(1 + f(u).running_pages.len()).map(3).uint(1).text("test").uint(2).uint(2).uint(4).boolean(false);
+    w.array().begin_tagged().uint(1).text("test").uint(2).uint(2).uint(4).boolean(false).end();
     for &page in &f(u).running_pages {
         // a running module with the fields a newer loader adds: its page (12) and a nested list of shadowed images (13)
-        w.map(5).uint(1).text("busy").uint(2).uint(50 + page as u64).uint(4).boolean(true).uint(12).uint(page as u64);
-        w.uint(13).array(1).map(3).uint(1).uint(7).uint(2).uint(1).uint(3).boolean(false);
+        w.begin_tagged().uint(1).text("busy").uint(2).uint(50 + page as u64).uint(4).boolean(true).uint(12).uint(page as u64);
+        w.uint(13).array().begin_tagged().uint(1).uint(7).uint(2).uint(1).uint(3).boolean(false).end().end().end();
     }
+    w.end();
     w.finish().unwrap().len() as i32
 }
 unsafe extern "C" fn rescan(u: *mut core::ffi::c_void) -> i32 {
@@ -524,9 +525,9 @@ fn module_on_page(f: &mut Fake, page: usize, name: &[u8], tag: u16) {
     f.flash[at+4..at+8].copy_from_slice(&256u32.to_le_bytes());
     f.flash[at + 16..at + 18].copy_from_slice(&tag.to_le_bytes());
     f.flash[at + 44..at + 48].copy_from_slice(&64u32.to_le_bytes());
-    let mut m = vec![0xa2, 1, 0x60 + name.len() as u8];
+    let mut m = vec![0xf4, 1, 0x80 + name.len() as u8];
     m.extend_from_slice(name);
-    m.extend_from_slice(&[2, tag as u8]);
+    m.extend_from_slice(&[2, tag as u8, 0xff]);
     f.flash[at + 48..at + 52].copy_from_slice(&(m.len() as u32).to_le_bytes());
     f.flash[at + 64..at + 64 + m.len()].copy_from_slice(&m);
 }
@@ -537,12 +538,12 @@ fn module_v(f: &mut Fake, page: usize, name: &[u8], tag: u16, version: u8) {
     f.flash[at+4..at+8].copy_from_slice(&256u32.to_le_bytes());
     f.flash[at + 16..at + 18].copy_from_slice(&tag.to_le_bytes());
     f.flash[at + 44..at + 48].copy_from_slice(&64u32.to_le_bytes());
-    let mut m = vec![if version > 0 { 0xa3 } else { 0xa2 }, 1, 0x60 + name.len() as u8];
+    let mut m = vec![if version > 0 { 0xf3 } else { 0xf4 }, 1, 0x80 + name.len() as u8];
     m.extend_from_slice(name);
     if version > 0 {
         m.extend_from_slice(&[8, version]);
     }
-    m.extend_from_slice(&[2, tag as u8]);
+    m.extend_from_slice(&[2, tag as u8, 0xff]);
     f.flash[at + 48..at + 52].copy_from_slice(&(m.len() as u32).to_le_bytes());
     f.flash[at + 64..at + 64 + m.len()].copy_from_slice(&m);
 }
@@ -688,9 +689,9 @@ fn the_package_and_its_image_say_the_same_name_and_version() {
         data[2..4].copy_from_slice(&64u16.to_le_bytes());
         data[4..8].copy_from_slice(&(size as u32).to_le_bytes());
         data[16..18].copy_from_slice(&2u16.to_le_bytes());
-        let mut m = vec![0xa2, 1, 0x60 + name.len() as u8];
+        let mut m = vec![0xf4, 1, 0x80 + name.len() as u8];
         m.extend_from_slice(name);
-        m.extend_from_slice(&[8, version]);
+        m.extend_from_slice(&[8, version, 0xff]);
         let at = size - m.len() - size % 4;
         data[44..48].copy_from_slice(&(at as u32).to_le_bytes());
         data[48..52].copy_from_slice(&(m.len() as u32).to_le_bytes());

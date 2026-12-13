@@ -13,7 +13,7 @@ use std::{
     time::Duration,
 };
 use tokio::sync::mpsc;
-use xip_abi::cbor;
+use fval::compat as cbor;
 use xip_runtime_host::{Config, NativeTx, Runtime};
 
 #[tokio::test(flavor = "current_thread")]
@@ -41,7 +41,7 @@ async fn mod_mux_serves_probe_all_directions_over_tcp_and_serial_link() {
     rt.run(0);
 
     // Verify initial `mux.status` (`52.1`) before any traffic.
-    let status0 = mux_mod.request(52, 1, &[0xa0]).expect("mux status");
+    let status0 = mux_mod.request(52, 1, &[0xf4, 0xff]).expect("mux status");
     assert_eq!(cbor::get_int(&status0, 1).unwrap(), Some(0));
 
     let rt_serial = rt.clone();
@@ -77,7 +77,7 @@ async fn mod_mux_serves_probe_all_directions_over_tcp_and_serial_link() {
                         mux_diag.result(),
                         rtest_diag.ended(),
                         rtest_diag.result(),
-                        mux_diag.request(52, 1, &[0xa0]),
+                        mux_diag.request(52, 1, &[0xf4, 0xff]),
                     );
                 }
             };
@@ -146,7 +146,7 @@ async fn mod_mux_serves_probe_all_directions_over_tcp_and_serial_link() {
         .await;
 
     rt.run(0);
-    let status1 = mux_mod.request(52, 1, &[0xa0]).expect("mux status after traffic");
+    let status1 = mux_mod.request(52, 1, &[0xf4, 0xff]).expect("mux status after traffic");
     let received_packets = cbor::get_int(&status1, 4).unwrap().unwrap_or(0);
     let sent_frames = cbor::get_int(&status1, 5).unwrap().unwrap_or(0);
     assert!(received_packets > 0, "expected received_packets > 0, got {status1:02x?}");

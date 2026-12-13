@@ -1,4 +1,5 @@
 use std::{cell::Cell, rc::Rc};
+use fval::compat as cbor;
 use xip_abi::*;
 use xip_runtime_host::{quic, NativeTx, Runtime};
 #[repr(C)]
@@ -20,7 +21,7 @@ impl Module for Owner {
         if c.wants_response() {
             let mut b = [0; 16];
             let mut w = cbor::Writer::new(&mut b);
-            w.map(1).uint(1).uint(self.calls as u64);
+            w.begin_tagged().uint(1).uint(self.calls as u64).end();
             hw.message(c.from, c.component, c.method, c.id, w.finish().unwrap());
         }
         0
@@ -40,7 +41,7 @@ unsafe extern "C" fn fail(_: *const Host, _: *mut u8, call: *const Call) -> i32 
 fn packet(component: u64) -> Vec<u8> {
     let mut b = [0; 64];
     let mut w = cbor::Writer::new(&mut b);
-    w.map(4)
+    w.begin_tagged()
         .uint(1)
         .uint(component)
         .uint(2)
@@ -48,7 +49,9 @@ fn packet(component: u64) -> Vec<u8> {
         .uint(3)
         .uint(9)
         .uint(5)
-        .map(0);
+        .begin_tagged()
+        .end()
+        .end();
     let mut p = quic::long_build(quic::VERSION_CBOR, &[1], &[2]).unwrap();
     p.extend(w.finish().unwrap());
     p

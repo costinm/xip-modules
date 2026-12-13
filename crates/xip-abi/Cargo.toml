@@ -18,4 +18,5 @@ global-alloc = []
 gpu = []
 
 [dependencies]
-mesh-api = { workspace = true }
+frpc = { workspace = true }
+fval = { workspace = true }

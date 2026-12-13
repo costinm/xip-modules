@@ -32,24 +32,57 @@ fn recovery_announcement(data: &[u8]) -> Option<serde_json::Value> {
             return Some(value.into());
         }
     }
-    let mut d=minicbor::Decoder::new(data);
-    let count=d.map().ok()??;
-    let (mut component,mut format,mut mac)=(None,None,None);
-    let mut value=serde_json::Map::new();
-    for _ in 0..count {
-        match d.u32().ok()? {
-            0=>component=Some(d.u32().ok()?),
-            1=>format=Some(d.u32().ok()?),
-            2=>{value.insert("version".into(),d.u32().ok()?.into());},
-            3=>{let b=d.bytes().ok()?; if b.len()!=6{return None;} mac=Some(b.iter().map(|x|format!("{x:02x}")).collect::<Vec<_>>().join(":"));},
-            4=>{value.insert("port".into(),d.u16().ok()?.into());},
-            5=>{let chip=match d.u32().ok()? {1=>"esp32",2=>"esp32s3",3=>"esp32c6",_=>return None};value.insert("chip".into(),chip.into());},
-            6=>{value.insert("role".into(),if d.bool().ok()? {"sta"} else {"ap"}.into());},
-            7=>{value.insert("up".into(),d.u64().ok()?.into());},
-            _=>d.skip().ok()?,
+    let mut d = fval::wire::Decoder::new(data);
+    match d.next().ok()? {
+        fval::wire::Token::BeginMap
+        | fval::wire::Token::BeginTagged => {}
+        _ => return None,
+    }
+    let (mut component, mut format, mut mac) = (None, None, None);
+    let mut value = serde_json::Map::new();
+    while !d.consume_break() {
+        match d.u64().ok()? {
+            0 => component = Some(d.u64().ok()?),
+            1 => format = Some(d.u64().ok()?),
+            2 => {
+                value.insert("version".into(), u32::try_from(d.u64().ok()?).ok()?.into());
+            }
+            3 => {
+                let b = d.bytes().ok()?;
+                if b.len() != 6 {
+                    return None;
+                }
+                mac = Some(
+                    b.iter()
+                        .map(|x| format!("{x:02x}"))
+                        .collect::<Vec<_>>()
+                        .join(":"),
+                );
+            }
+            4 => {
+                value.insert("port".into(), u16::try_from(d.u64().ok()?).ok()?.into());
+            }
+            5 => {
+                let chip = match d.u64().ok()? {
+                    1 => "esp32",
+                    2 => "esp32s3",
+                    3 => "esp32c6",
+                    _ => return None,
+                };
+                value.insert("chip".into(), chip.into());
+            }
+            6 => {
+                value.insert("role".into(), if d.bool().ok()? { "sta" } else { "ap" }.into());
+            }
+            7 => {
+                value.insert("up".into(), d.u64().ok()?.into());
+            }
+            _ => d.skip().ok()?,
         }
     }
-    if component!=Some(44) || format!=Some(1) || d.position()!=data.len(){return None;}
+    if component != Some(44) || format != Some(1) || !d.is_finished() {
+        return None;
+    }
     value.insert("mac".into(),mac?.into());
     value.insert("mode".into(),"main".into());
     Some(value.into())
@@ -343,25 +376,15 @@ fn run_wait(args: &[String], wait: Duration, report: bool) -> Result<(), String>
         }
     }
     let add_size = auto_size.is_some() && !fields.iter().any(|(k, _)| *k == "size");
-    let mut e = minicbor::Encoder::new(Vec::new());
-    e.map(4)
-        .unwrap()
-        .u8(1)
-        .unwrap()
-        .u8(44)
-        .unwrap()
-        .u8(2)
-        .unwrap()
-        .u32(method)
-        .unwrap()
-        .u8(3)
-        .unwrap()
-        .u8(1)
-        .unwrap()
-        .u8(5)
-        .unwrap()
-        .map((fields.len() + usize::from(add_size)) as u64)
-        .unwrap();
+    if add_size && !properties.contains_key("size") {
+        return Err(format!("{operation} has no stream body"));
+    }
+    enum EncVal {
+        Bytes(Vec<u8>),
+        Bool(bool),
+        U64(u64),
+    }
+    let mut encoded_fields: Vec<(u64, EncVal)> = Vec::with_capacity(fields.len() + usize::from(add_size));
     for (k, v) in fields {
         let field = properties
             .get(k)
@@ -369,8 +392,7 @@ fn run_wait(args: &[String], wait: Duration, report: bool) -> Result<(), String>
         let tag = field["x-protobuf-index"]
             .as_u64()
             .ok_or("invalid field tag")?;
-        e.u64(tag).unwrap();
-        match field["x-protobuf-type"].as_str() {
+        let val = match field["x-protobuf-type"].as_str() {
             Some("bytes") => {
                 let bytes = if let Some(hex) = v.strip_prefix("hex:") {
                     if hex.len() % 2 != 0 {
@@ -387,37 +409,50 @@ fn run_wait(args: &[String], wait: Duration, report: bool) -> Result<(), String>
                 } else {
                     v.as_bytes().to_vec()
                 };
-                e.bytes(&bytes).unwrap();
+                EncVal::Bytes(bytes)
             }
-            Some("bool") => {
-                e.bool(match v {
-                    "true" => true,
-                    "false" => false,
-                    _ => return Err(format!("{k} needs true or false")),
-                })
-                .unwrap();
-            }
-            Some("u32" | "u64" | "u16" | "u8") => {
-                e.u64(
-                    v.parse()
-                        .map_err(|_| format!("{k} needs an unsigned integer"))?,
-                )
-                .unwrap();
-            }
+            Some("bool") => EncVal::Bool(match v {
+                "true" => true,
+                "false" => false,
+                _ => return Err(format!("{k} needs true or false")),
+            }),
+            Some("u32" | "u64" | "u16" | "u8") => EncVal::U64(
+                v.parse()
+                    .map_err(|_| format!("{k} needs an unsigned integer"))?,
+            ),
             _ => return Err(format!("unsupported field type for {k}")),
-        }
-    }
-    if add_size && !properties.contains_key("size") {
-        return Err(format!("{operation} has no stream body"));
+        };
+        encoded_fields.push((tag, val));
     }
     if add_size {
-        e.u8(2).unwrap().u64(auto_size.unwrap()).unwrap();
+        encoded_fields.push((2, EncVal::U64(auto_size.unwrap())));
     }
+    encoded_fields.sort_by_key(|(tag, _)| *tag);
+    let mut e = fval::wire::Encoder::to_vec();
+    e.begin_tagged().unwrap();
+    e.u64(1).unwrap();
+    e.u64(44).unwrap();
+    e.u64(2).unwrap();
+    e.u64(u64::from(method)).unwrap();
+    e.u64(3).unwrap();
+    e.u64(1).unwrap();
+    e.u64(5).unwrap();
+    e.begin_tagged().unwrap();
+    for (tag, val) in encoded_fields {
+        e.u64(tag).unwrap();
+        match val {
+            EncVal::Bytes(b) => e.bytes(&b).unwrap(),
+            EncVal::Bool(b) => e.bool(b).unwrap(),
+            EncVal::U64(n) => e.u64(n).unwrap(),
+        }
+    }
+    e.end().unwrap();
+    e.end().unwrap();
     let endpoint = via
         .map(|v| format!("via://{v}"))
         .unwrap_or_else(|| target.clone());
     let mut stream = FlashStream::connect(&endpoint, wait)?;
-    let header_bytes = e.into_writer();
+    let header_bytes = e.finish_vec();
     if file.is_none() {
         stream.write_header_fin(&header_bytes)?;
     } else {
@@ -561,17 +596,26 @@ fn multicast_target(interface: &str) -> Result<std::net::SocketAddrV6, String> {
 mod discovery_tests {
     #[test]
     fn cbor_recovery_record_decodes_and_rejects_trailing_bytes() {
-        let mut e=minicbor::Encoder::new(Vec::new());
-        e.map(8).unwrap().u8(0).unwrap().u8(44).unwrap().u8(1).unwrap().u8(1).unwrap()
-         .u8(2).unwrap().u32(123).unwrap().u8(3).unwrap().bytes(&[2,0,0,0,0,1]).unwrap()
-         .u8(4).unwrap().u16(5227).unwrap().u8(5).unwrap().u8(3).unwrap()
-         .u8(6).unwrap().bool(true).unwrap().u8(7).unwrap().u64(99).unwrap();
-        let mut bytes=e.into_writer();
-        let value=super::recovery_announcement(&bytes).unwrap();
-        assert_eq!(value["mac"],"02:00:00:00:00:01");assert_eq!(value["chip"],"esp32c6");
-        assert_eq!(value["version"],123);assert_eq!(value["role"],"sta");
-        bytes.push(0);assert!(super::recovery_announcement(&bytes).is_none());
-        assert!(super::recovery_announcement(&[0xa1,0,44]).is_none());
+        let mut e = fval::wire::Encoder::to_vec();
+        e.begin_map().unwrap();
+        e.u64(0).unwrap(); e.u64(44).unwrap();
+        e.u64(1).unwrap(); e.u64(1).unwrap();
+        e.u64(2).unwrap(); e.u64(123).unwrap();
+        e.u64(3).unwrap(); e.bytes(&[2, 0, 0, 0, 0, 1]).unwrap();
+        e.u64(4).unwrap(); e.u64(5227).unwrap();
+        e.u64(5).unwrap(); e.u64(3).unwrap();
+        e.u64(6).unwrap(); e.bool(true).unwrap();
+        e.u64(7).unwrap(); e.u64(99).unwrap();
+        e.end().unwrap();
+        let mut bytes = e.finish_vec();
+        let value = super::recovery_announcement(&bytes).unwrap();
+        assert_eq!(value["mac"], "02:00:00:00:00:01");
+        assert_eq!(value["chip"], "esp32c6");
+        assert_eq!(value["version"], 123);
+        assert_eq!(value["role"], "sta");
+        bytes.push(0);
+        assert!(super::recovery_announcement(&bytes).is_none());
+        assert!(super::recovery_announcement(&[0xf3, 0, 44, 0xff]).is_none());
     }
     #[test]
     fn active_probe_retries_while_the_device_is_starting() {
@@ -761,59 +805,38 @@ fn wifi_request(operation: &str, args: &[String], id: u64) -> Result<Vec<u8>, St
             return Err("PSK must be empty or 8..63 bytes without NUL".into());
         }
     }
-    let mut e = minicbor::Encoder::new(Vec::new());
-    e.map(4)
-        .unwrap()
-        .u8(1)
-        .unwrap()
-        .u8(44)
-        .unwrap()
-        .u8(2)
-        .unwrap()
-        .u8(method)
-        .unwrap()
-        .u8(3)
-        .unwrap()
-        .u64(id)
-        .unwrap()
-        .u8(5)
-        .unwrap()
-        .map(if method == 21 { 2 } else { 0 })
-        .unwrap();
+    let mut e = fval::wire::Encoder::to_vec();
+    e.begin_tagged().unwrap();
+    e.u64(1).unwrap();
+    e.u64(44).unwrap();
+    e.u64(2).unwrap();
+    e.u64(method as u64).unwrap();
+    e.u64(3).unwrap();
+    e.u64(id).unwrap();
+    e.u64(5).unwrap();
+    e.begin_tagged().unwrap();
     if method == 21 {
-        e.u8(1)
-            .unwrap()
-            .str(ssid.unwrap())
-            .unwrap()
-            .u8(2)
-            .unwrap()
-            .str(psk.unwrap_or(""))
-            .unwrap();
+        e.u64(1).unwrap();
+        e.bytes(ssid.unwrap().as_bytes()).unwrap();
+        e.u64(2).unwrap();
+        e.bytes(psk.unwrap_or("").as_bytes()).unwrap();
     }
-    Ok(e.into_writer())
+    e.end().unwrap();
+    e.end().unwrap();
+    Ok(e.finish_vec())
 }
 fn wifi_result(result: &serde_json::Value) -> Result<serde_json::Value, String> {
     let ready = result["1"]
         .as_bool()
         .ok_or("invalid recovery Wi-Fi response")?;
-    let ip = result["3"].as_str().ok_or("response missing IP")?;
-    let bytes = ip
-        .strip_prefix("hex:")
-        .filter(|h| h.len() == 8)
-        .ok_or("invalid recovery IP")?;
-    let mut octets = [0; 4];
-    for (i, octet) in octets.iter_mut().enumerate() {
-        *octet =
-            u8::from_str_radix(&bytes[i * 2..i * 2 + 2], 16).map_err(|_| "invalid recovery IP")?;
-    }
+    let ip_bytes = crate::console::decode_bytes_field(&result["3"]).map_err(|_| "invalid recovery IP")?;
+    let octets: [u8; 4] = ip_bytes.try_into().map_err(|_| "invalid recovery IP")?;
     let ip = std::net::Ipv4Addr::from(octets);
-    let mac = result["6"]
-        .as_str()
-        .and_then(|s| s.strip_prefix("hex:"))
-        .filter(|s| s.len() == 12 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-        .ok_or("invalid recovery MAC")?;
-    let mac = (0..6)
-        .map(|i| &mac[i * 2..i * 2 + 2])
+    let mac_bytes = crate::console::decode_bytes_field(&result["6"]).map_err(|_| "invalid recovery MAC")?;
+    let mac_arr: [u8; 6] = mac_bytes.try_into().map_err(|_| "invalid recovery MAC")?;
+    let mac = mac_arr
+        .iter()
+        .map(|b| format!("{b:02x}"))
         .collect::<Vec<_>>()
         .join(":");
     let port = result["4"]
@@ -886,22 +909,16 @@ mod image_retry_tests {
                 request.extend_from_slice(&body);
                 requests.push(request);
                 if attempt == 1 {
-                    let mut e = minicbor::Encoder::new(Vec::new());
-                    e.map(3)
-                        .unwrap()
-                        .u8(1)
-                        .unwrap()
-                        .u8(5)
-                        .unwrap()
-                        .u8(2)
-                        .unwrap()
-                        .u16(256)
-                        .unwrap()
-                        .u8(6)
-                        .unwrap()
-                        .u32(0x190000)
-                        .unwrap();
-                    stream.write_all(&e.into_writer()).unwrap();
+                    let mut e = fval::wire::Encoder::to_vec();
+                    e.begin_tagged().unwrap();
+                    e.u64(1).unwrap();
+                    e.u64(5).unwrap();
+                    e.u64(2).unwrap();
+                    e.u64(256).unwrap();
+                    e.u64(6).unwrap();
+                    e.u64(0x190000).unwrap();
+                    e.end().unwrap();
+                    stream.write_all(&e.finish_vec()).unwrap();
                 }
                 // First request commits its payload, then loses its reply.
             }

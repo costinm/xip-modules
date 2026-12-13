@@ -13,6 +13,7 @@ mkmod = "--name flash --tag 44 --stack 12288 --state 128 --stream 2 --port 250 -
 
 [dependencies]
 xip-abi = { path = "../../crates/xip-abi" }
+fval = { git = "https://github.com/costinm/fval", default-features = false }
 
 [dev-dependencies]
 xip-psa = { path = "../../crates/xip-psa" }

@@ -11,13 +11,15 @@ struct Event {
     count: Option<u64>,
 }
 fn field<'a>(bytes: &'a [u8], name: &str) -> Result<&'a [u8], String> {
-    let mut d = minicbor::Decoder::new(bytes);
-    let n = d
-        .map()
-        .map_err(|e| e.to_string())?
-        .ok_or("indefinite telemetry map")?;
-    for _ in 0..n {
-        let key = d.str().map_err(|e| e.to_string())?;
+    let mut d = fval::wire::Decoder::new(bytes);
+    match d.next().map_err(|e| e.to_string())? {
+        fval::wire::Token::BeginMap
+        | fval::wire::Token::BeginTagged => {}
+        _ => return Err("telemetry record is not a map".into()),
+    }
+    while !d.consume_break() {
+        let key = std::str::from_utf8(d.bytes().map_err(|e| e.to_string())?)
+            .map_err(|_| "non-UTF-8 telemetry key")?;
         let start = d.position();
         d.skip().map_err(|e| e.to_string())?;
         if key == name {
@@ -221,11 +223,14 @@ impl Inventory {
         }
         let mut events = Vec::new();
         let mut legacy = Vec::new();
+        let mut preserved_archives = Vec::new();
+        let mut has_fval = false;
         let mut seen = HashSet::new();
         for entry in fs::read_dir(&dir).map_err(|e| e.to_string())? {
             let path = entry.map_err(|e| e.to_string())?.path();
             let name = path.file_name().unwrap().to_string_lossy();
-            let known = name == ".telemetry.cbor"
+            let known = name == ".telemetry.fval"
+                || name == ".telemetry.cbor"
                 || name == ".collector.lock"
                 || name == ".telemetry.lock"
                 || [
@@ -245,12 +250,14 @@ impl Inventory {
                     path.display()
                 ));
             }
-            if name.starts_with('.') || path.extension().and_then(|s| s.to_str()) != Some("cbor") {
+            if name.starts_with('.') {
                 continue;
             }
-            if name == "telemetry.cbor" || name.starts_with("telemetry-") {
+            let ext = path.extension().and_then(|s| s.to_str());
+            if ext == Some("fval") && (name == "telemetry.fval" || name.starts_with("telemetry-")) {
+                has_fval = true;
                 let bytes = fs::read(&path).map_err(|e| e.to_string())?;
-                let mut d = minicbor::Decoder::new(&bytes);
+                let mut d = fval::wire::Decoder::new(&bytes);
                 while d.position() < bytes.len() {
                     let start = d.position();
                     d.skip().map_err(|e| e.to_string())?;
@@ -264,14 +271,16 @@ impl Inventory {
                         .or_else(|| meta["source"].as_str())
                         .ok_or("missing telemetry source")?
                         .to_owned();
-                    let body = field(raw, "body")?;
-                    let body = if source == "partial-panic" {
-                        minicbor::Decoder::new(body)
+                    let raw_body = field(raw, "body")?;
+                    let body = if source == "partial-panic"
+                        || matches!(raw_body.first(), Some(0x80..=0xcf | 0xe8..=0xeb))
+                    {
+                        fval::wire::Decoder::new(raw_body)
                             .bytes()
                             .map_err(|e| e.to_string())?
                             .to_vec()
                     } else {
-                        body.to_vec()
+                        raw_body.to_vec()
                     };
                     seen.insert(hex(&Sha256::digest(&body)));
                     events.push(Event {
@@ -284,13 +293,29 @@ impl Inventory {
                         count: Some(1),
                     });
                 }
-            } else {
+            } else if ext == Some("cbor") && (name == "telemetry.cbor" || name.starts_with("telemetry-")) {
+                preserved_archives.push(path);
+            } else if ext == Some("cbor") {
                 legacy.push(path);
             }
         }
         legacy.sort();
+        preserved_archives.sort();
+        let mut preserved_legacy = Vec::new();
         for path in legacy {
             let body = fs::read(&path).map_err(|e| e.to_string())?;
+            let mut fval_ok = !body.is_empty();
+            let mut d = fval::wire::Decoder::new(&body);
+            while d.position() < body.len() {
+                if d.skip().is_err() {
+                    fval_ok = false;
+                    break;
+                }
+            }
+            if !fval_ok {
+                preserved_legacy.push(path);
+                continue;
+            }
             let hash = hex(&Sha256::digest(&body));
             if !seen.insert(hash.clone()) {
                 // Enrich a surviving panic copy with its producer sequence when an old log sidecar has it.
@@ -392,8 +417,8 @@ impl Inventory {
             if let Some((segment, base)) = &a.rotated {
                 for old in &mut receipts {
                     let old: &mut super::diagnostics::Archive = old;
-                    if old.segment == Some(*segment) && old.path == "diagnostics/telemetry.cbor" {
-                        old.path = format!("diagnostics/{base}.cbor");
+                    if old.segment == Some(*segment) && old.path == "diagnostics/telemetry.fval" {
+                        old.path = format!("diagnostics/{base}.fval");
                         old.text_path = Some(format!("diagnostics/{base}.txt"));
                     }
                 }
@@ -409,6 +434,47 @@ impl Inventory {
             .status
             .join(status.identity.id()?)
             .join("diagnostics");
+        for src_cbor in &preserved_archives {
+            let file_name = src_cbor.file_name().unwrap().to_string_lossy();
+            let orig_stem = src_cbor.file_stem().unwrap().to_string_lossy();
+            let paired_txt = if file_name == "telemetry.cbor" {
+                (!has_fval).then(|| src_cbor.with_extension("txt")).filter(|p| p.is_file())
+            } else {
+                let p = src_cbor.with_extension("txt");
+                p.is_file().then_some(p)
+            };
+            let dst_stem = if file_name != "telemetry.cbor"
+                && !staged_dir.join(format!("{orig_stem}.fval")).exists()
+                && !staged_dir.join(format!("{orig_stem}.cbor")).exists()
+                && (paired_txt.is_none() || !staged_dir.join(format!("{orig_stem}.txt")).exists())
+            {
+                orig_stem.into_owned()
+            } else {
+                let ts = fs::metadata(src_cbor)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(status.observed_at);
+                let date = &super::telemetry::dated(ts)?[..10];
+                super::telemetry::unique_archive_base(&staged_dir, date)
+            };
+            fs::copy(src_cbor, staged_dir.join(format!("{dst_stem}.cbor")))
+                .map_err(|e| e.to_string())?;
+            if let Some(txt) = paired_txt {
+                fs::copy(txt, staged_dir.join(format!("{dst_stem}.txt")))
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        for src in &preserved_legacy {
+            for ext in ["cbor", "txt", "json"] {
+                let candidate = src.with_extension(ext);
+                if candidate.is_file() {
+                    let dst = staged_dir.join(candidate.file_name().unwrap());
+                    fs::copy(&candidate, &dst).map_err(|e| e.to_string())?;
+                }
+            }
+        }
         fs::rename(&dir, &backup).map_err(|e| e.to_string())?;
         if let Err(e) = fs::rename(&staged_dir, &dir) {
             let _ = fs::rename(&backup, &dir);
@@ -439,7 +505,7 @@ impl Inventory {
         }
         fs::remove_dir_all(&backup).map_err(|e| e.to_string())?;
         Ok(
-            serde_json::json!({"device":status.identity.id()?,"events":events.len(),"files":["telemetry.cbor","telemetry.txt"]}),
+            serde_json::json!({"device":status.identity.id()?,"events":events.len(),"files":["telemetry.fval","telemetry.txt"]}),
         )
     }
 }
@@ -465,7 +531,7 @@ mod tests {
             .append_at(
                 &status,
                 "stats",
-                b"\xa0",
+                b"\xf4\xff",
                 None,
                 None,
                 Duration::from_secs(1000000),
@@ -475,7 +541,7 @@ mod tests {
         status.diagnostics.stats.push(a);
         inv.save_status(&status).unwrap();
         let old = inv.paths.status.join(&short).join("diagnostics");
-        let body = b"\xa4\x00\x03\x01\x65panic\x02\x63nan\x03\x41x";
+        let body = b"\xf3\x00\x03\x01\x85panic\x02\x83nan\x03\x81x\xff";
         let base = old.join("rtc-panic-legacy");
         fs::write(base.with_extension("cbor"), body).unwrap();
         fs::write(base.with_extension("txt"), "old view").unwrap();
@@ -506,8 +572,8 @@ mod tests {
         assert_eq!(inv.resolve(&full).unwrap().0, short);
         assert_eq!(inv.statuses().unwrap().len(), 1);
         let dir = inv.paths.status.join(&short).join("diagnostics");
-        let bytes = fs::read(dir.join("telemetry.cbor")).unwrap();
-        let mut d = minicbor::Decoder::new(&bytes);
+        let bytes = fs::read(dir.join("telemetry.fval")).unwrap();
+        let mut d = fval::wire::Decoder::new(&bytes);
         let mut records = vec![];
         while d.position() < bytes.len() {
             let start = d.position();
@@ -519,7 +585,7 @@ mod tests {
         assert!(
             records
                 .iter()
-                .any(|r| r["priority"] == "high" && r["body"]["3"] == "hex:78")
+                .any(|r| r["priority"] == "high" && crate::console::decode_bytes_field(&r["body"]["3"]).ok().as_deref() == Some(b"x"))
         );
         assert!(!dir.join("rtc-panic-legacy.json").exists());
         assert!(
@@ -529,8 +595,38 @@ mod tests {
                 .join("diagnostics.previous")
                 .exists()
         );
-        let before = fs::read(dir.join("telemetry.cbor")).unwrap();
+        let before = fs::read(dir.join("telemetry.fval")).unwrap();
         inv.compact().unwrap();
-        assert_eq!(fs::read(dir.join("telemetry.cbor")).unwrap(), before);
+        assert_eq!(fs::read(dir.join("telemetry.fval")).unwrap(), before);
+    }
+    #[test]
+    fn compacting_preserves_legacy_cbor_archives_alongside_fval() {
+        let t = tempfile::tempdir().unwrap();
+        let inv = super::super::tests::inventory(t.path());
+        let cfg = super::super::tests::config();
+        let status = super::super::tests::status();
+        let id = cfg.identity.id().unwrap();
+        inv.save_intended(&cfg).unwrap();
+        inv.save_status(&status).unwrap();
+        inv.append_at(
+            &status,
+            "stats",
+            b"\xf4\xff",
+            None,
+            None,
+            Duration::from_secs(1000000),
+            16 * 1024 * 1024,
+        )
+        .unwrap();
+        let dir = inv.paths.status.join(&id).join("diagnostics");
+        fs::write(dir.join("telemetry-2026-11-09.cbor"), b"\xa1a\x01").unwrap();
+        fs::write(dir.join("telemetry-2026-11-09.txt"), "legacy archive\n").unwrap();
+        inv.compact().unwrap();
+        assert_eq!(fs::read(dir.join("telemetry-2026-11-09.cbor")).unwrap(), b"\xa1a\x01");
+        assert_eq!(
+            fs::read_to_string(dir.join("telemetry-2026-11-09.txt")).unwrap(),
+            "legacy archive\n"
+        );
+        assert!(dir.join("telemetry.fval").is_file());
     }
 }

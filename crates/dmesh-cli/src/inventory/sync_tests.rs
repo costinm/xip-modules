@@ -55,23 +55,20 @@ mod sync {
                         let mut b = [0];
                         socket.read_exact(&mut b).unwrap();
                         request.push(b[0]);
-                        let mut d = minicbor::Decoder::new(&request);
-                        if d.skip().is_ok() {
+                        let mut d = fval::wire::Decoder::new(&request);
+                        if d.skip().is_ok() && d.is_finished() {
                             break;
                         }
                     }
                     let r = crate::console::decode(&request).unwrap();
                     let method = r["2"].as_u64().unwrap();
                     let fields = &r["5"];
-                    let name = fields["1"]
-                        .as_str()
-                        .and_then(|s| s.strip_prefix("hex:"))
-                        .map(|s| {
-                            String::from_utf8(unhex(s).unwrap())
-                                .unwrap()
-                                .trim_end_matches('\0')
-                                .to_owned()
-                        });
+                    let name = crate::console::decode_bytes_field(&fields["1"]).ok().map(|b| {
+                        String::from_utf8(b)
+                            .unwrap()
+                            .trim_end_matches('\0')
+                            .to_owned()
+                    });
                     let mut response_body = vec![];
                     let mut s = shared.lock().unwrap();
                     let response = match method {
@@ -118,9 +115,9 @@ mod sync {
                                     }
                                     if fields["5"].as_u64().is_some_and(|v| v != version as u64) {
                                         drop(s);
-                                        let mut e = minicbor::Encoder::new(Vec::new());
+                                        let mut e = fval::wire::Encoder::to_vec();
                                         encode_json(&mut e, &serde_json::json!({"7":-21}));
-                                        socket.write_all(&e.into_writer()).unwrap();
+                                        socket.write_all(&e.finish_vec()).unwrap();
                                         continue;
                                     }
                                     let n = body.len();
@@ -166,9 +163,9 @@ mod sync {
                         other => panic!("unexpected method {other}"),
                     };
                     drop(s);
-                    let mut e = minicbor::Encoder::new(Vec::new());
+                    let mut e = fval::wire::Encoder::to_vec();
                     encode_json(&mut e, &response);
-                    socket.write_all(&e.into_writer()).unwrap();
+                    socket.write_all(&e.finish_vec()).unwrap();
                     socket.write_all(&response_body).unwrap();
                 }
             });
@@ -359,18 +356,14 @@ mod sync {
         let t = tempfile::tempdir().unwrap();
         let i = inventory(t.path());
         let mut c = config();
-        let mut m = minicbor::Encoder::new(Vec::new());
-        m.map(2)
-            .unwrap()
-            .u32(1)
-            .unwrap()
-            .str("sample")
-            .unwrap()
-            .u32(8)
-            .unwrap()
-            .u32(17)
-            .unwrap();
-        let manifest = m.into_writer();
+        let mut m = fval::wire::Encoder::to_vec();
+        m.begin_tagged().unwrap();
+        m.u64(1).unwrap();
+        m.bytes(b"sample").unwrap();
+        m.u64(8).unwrap();
+        m.u64(17).unwrap();
+        m.end().unwrap();
+        let manifest = m.finish_vec();
         let mut bytes = vec![0; 64];
         bytes[0] = b'M';
         bytes[2..4].copy_from_slice(&64u16.to_le_bytes());
@@ -487,18 +480,14 @@ mod sync {
         let t = tempfile::tempdir().unwrap();
         let i = inventory(t.path());
         let mut c = config();
-        let mut m = minicbor::Encoder::new(Vec::new());
-        m.map(2)
-            .unwrap()
-            .u32(1)
-            .unwrap()
-            .str("sample")
-            .unwrap()
-            .u32(8)
-            .unwrap()
-            .u32(17)
-            .unwrap();
-        let manifest = m.into_writer();
+        let mut m = fval::wire::Encoder::to_vec();
+        m.begin_tagged().unwrap();
+        m.u64(1).unwrap();
+        m.bytes(b"sample").unwrap();
+        m.u64(8).unwrap();
+        m.u64(17).unwrap();
+        m.end().unwrap();
+        let manifest = m.finish_vec();
         let mut bytes = vec![0; 64];
         bytes[0] = b'M';
         bytes[2..4].copy_from_slice(&64u16.to_le_bytes());

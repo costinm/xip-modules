@@ -740,6 +740,102 @@ pub fn vk_check(rc: VkResult, label: &str) {
     assert_eq!(rc, VK_SUCCESS, "Vulkan failure at {label}: rc={rc}");
 }
 
+const VK_FALSE: VkBool32 = 0;
+const VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT: VkStructureType = 1_000_128_004;
+const VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT: VkFlags = 0x0000_0100;
+const VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT: VkFlags = 0x0000_1000;
+const VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT: VkFlags = 0x0000_0001;
+const VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT: VkFlags = 0x0000_0002;
+const VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT: VkFlags = 0x0000_0004;
+
+pub type VkDebugUtilsMessengerEXT = u64;
+
+#[repr(C)]
+struct VkDebugUtilsMessengerCallbackDataEXT {
+    s_type: VkStructureType,
+    p_next: *const c_void,
+    flags: VkFlags,
+    p_message_id_name: *const c_char,
+    message_id_number: i32,
+    p_message: *const c_char,
+    queue_label_count: u32,
+    p_queue_labels: *const c_void,
+    cmd_buf_label_count: u32,
+    p_cmd_buf_labels: *const c_void,
+    object_count: u32,
+    p_objects: *const c_void,
+}
+
+type PfnVkDebugUtilsMessengerCallbackEXT = unsafe extern "system" fn(
+    VkFlags,
+    VkFlags,
+    *const VkDebugUtilsMessengerCallbackDataEXT,
+    *mut c_void,
+) -> VkBool32;
+
+#[repr(C)]
+struct VkDebugUtilsMessengerCreateInfoEXT {
+    s_type: VkStructureType,
+    p_next: *const c_void,
+    flags: VkFlags,
+    message_severity: VkFlags,
+    message_type: VkFlags,
+    pfn_user_callback: PfnVkDebugUtilsMessengerCallbackEXT,
+    p_user_data: *mut c_void,
+}
+
+type FnCreateDebugUtilsMessengerEXT = unsafe extern "system" fn(
+    VkInstance,
+    *const VkDebugUtilsMessengerCreateInfoEXT,
+    *const c_void,
+    *mut VkDebugUtilsMessengerEXT,
+) -> VkResult;
+
+type FnDestroyDebugUtilsMessengerEXT =
+    unsafe extern "system" fn(VkInstance, VkDebugUtilsMessengerEXT, *const c_void);
+
+struct ValidationCounters {
+    errors: std::sync::atomic::AtomicU32,
+    warnings: std::sync::atomic::AtomicU32,
+}
+
+unsafe extern "system" fn debug_utils_callback(
+    severity: VkFlags,
+    _msg_type: VkFlags,
+    callback_data: *const VkDebugUtilsMessengerCallbackDataEXT,
+    user_data: *mut c_void,
+) -> VkBool32 {
+    if !user_data.is_null() {
+        let st = unsafe { &*(user_data as *const ValidationCounters) };
+        if severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT != 0 {
+            st.errors.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        } else if severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT != 0 {
+            st.warnings.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    let msg = if callback_data.is_null() {
+        "<null callback data>".to_string()
+    } else {
+        let data = unsafe { &*callback_data };
+        if data.p_message.is_null() {
+            "<empty validation message>".to_string()
+        } else {
+            unsafe { CStr::from_ptr(data.p_message) }
+                .to_string_lossy()
+                .into_owned()
+        }
+    };
+    let tag = if severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT != 0 {
+        "ERROR"
+    } else if severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT != 0 {
+        "WARN"
+    } else {
+        "INFO"
+    };
+    eprintln!("[VK_VALIDATION][{tag}] {msg}");
+    VK_FALSE
+}
+
 pub struct VkInst {
     _lib: *mut c_void,
     pub lib_path: String,
@@ -755,18 +851,34 @@ pub struct VkInst {
     create_device: FnCreateDevice,
     get_device_proc_addr: FnGetDeviceProcAddr,
     destroy_instance: FnDestroyInstance,
+    debug_messenger: VkDebugUtilsMessengerEXT,
+    destroy_debug_utils_messenger: Option<FnDestroyDebugUtilsMessengerEXT>,
+    validation_state: *mut ValidationCounters,
 }
 
 impl Drop for VkInst {
     fn drop(&mut self) {
         if !self.inst.is_null() {
+            if self.debug_messenger != VK_NULL_HANDLE {
+                if let Some(destroy_dbg) = self.destroy_debug_utils_messenger {
+                    unsafe { destroy_dbg(self.inst, self.debug_messenger, ptr::null()) };
+                }
+            }
             unsafe { (self.destroy_instance)(self.inst, ptr::null()) };
+        }
+        if !self.validation_state.is_null() {
+            drop(unsafe { Box::from_raw(self.validation_state) });
+            self.validation_state = ptr::null_mut();
         }
     }
 }
 
 impl VkInst {
     pub fn load(override_lib: Option<&str>) -> Self {
+        Self::load_with_validation(override_lib, false)
+    }
+
+    pub fn load_with_validation(override_lib: Option<&str>, enable_validation: bool) -> Self {
         let defaults: &[&str] = if cfg!(target_os = "android") {
             &["/system/lib64/libvulkan.so", "libvulkan.so"]
         } else {
@@ -809,6 +921,31 @@ impl VkInst {
                 unsafe { vk_iproc(gipa, ptr::null_mut(), "vkCreateInstance") }.expect("missing vkCreateInstance");
 
             let app_name = CString::new("async-limits-host").unwrap();
+            let layer_name = CString::new("VK_LAYER_KHRONOS_validation").unwrap();
+            let ext_name = CString::new("VK_EXT_debug_utils").unwrap();
+            let layer_ptrs = [layer_name.as_ptr()];
+            let ext_ptrs = [ext_name.as_ptr()];
+            let validation_state = if enable_validation {
+                Box::into_raw(Box::new(ValidationCounters {
+                    errors: std::sync::atomic::AtomicU32::new(0),
+                    warnings: std::sync::atomic::AtomicU32::new(0),
+                }))
+            } else {
+                ptr::null_mut()
+            };
+            let dbg_ci = VkDebugUtilsMessengerCreateInfoEXT {
+                s_type: VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT,
+                p_next: ptr::null(),
+                flags: 0,
+                message_severity: VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT
+                    | VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT,
+                message_type: VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT
+                    | VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT
+                    | VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT,
+                pfn_user_callback: debug_utils_callback,
+                p_user_data: validation_state as *mut c_void,
+            };
+
             let mut inst: VkInstance = ptr::null_mut();
             let mut created = false;
             for try_ver in [
@@ -831,13 +968,25 @@ impl VkInst {
                 };
                 let ci = VkInstanceCreateInfo {
                     s_type: VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
-                    p_next: ptr::null(),
+                    p_next: if enable_validation {
+                        &dbg_ci as *const _ as *const c_void
+                    } else {
+                        ptr::null()
+                    },
                     flags: 0,
                     p_application_info: &app_info,
-                    enabled_layer_count: 0,
-                    pp_enabled_layer_names: ptr::null(),
-                    enabled_extension_count: 0,
-                    pp_enabled_extension_names: ptr::null(),
+                    enabled_layer_count: u32::from(enable_validation),
+                    pp_enabled_layer_names: if enable_validation {
+                        layer_ptrs.as_ptr()
+                    } else {
+                        ptr::null()
+                    },
+                    enabled_extension_count: u32::from(enable_validation),
+                    pp_enabled_extension_names: if enable_validation {
+                        ext_ptrs.as_ptr()
+                    } else {
+                        ptr::null()
+                    },
                 };
                 if unsafe { create_instance(&ci, ptr::null(), &mut inst) } == VK_SUCCESS {
                     req_ver = try_ver;
@@ -845,7 +994,29 @@ impl VkInst {
                     break;
                 }
             }
-            assert!(created, "vkCreateInstance failed for {cand}");
+            if !created && !validation_state.is_null() {
+                drop(unsafe { Box::from_raw(validation_state) });
+            }
+            assert!(
+                created,
+                "vkCreateInstance failed for {cand} (validation={enable_validation})"
+            );
+
+            let mut debug_messenger = VK_NULL_HANDLE;
+            let mut destroy_debug_utils_messenger = None;
+            if enable_validation {
+                let create_dbg: FnCreateDebugUtilsMessengerEXT =
+                    unsafe { vk_iproc(gipa, inst, "vkCreateDebugUtilsMessengerEXT") }
+                        .expect("missing vkCreateDebugUtilsMessengerEXT with validation enabled");
+                let destroy_dbg: FnDestroyDebugUtilsMessengerEXT =
+                    unsafe { vk_iproc(gipa, inst, "vkDestroyDebugUtilsMessengerEXT") }
+                        .expect("missing vkDestroyDebugUtilsMessengerEXT with validation enabled");
+                vk_check(
+                    unsafe { create_dbg(inst, &dbg_ci, ptr::null(), &mut debug_messenger) },
+                    "vkCreateDebugUtilsMessengerEXT",
+                );
+                destroy_debug_utils_messenger = Some(destroy_dbg);
+            }
 
             return unsafe {
                 Self {
@@ -879,10 +1050,28 @@ impl VkInst {
                     create_device: vk_iproc(gipa, inst, "vkCreateDevice").unwrap(),
                     get_device_proc_addr: vk_iproc(gipa, inst, "vkGetDeviceProcAddr").unwrap(),
                     destroy_instance: vk_iproc(gipa, inst, "vkDestroyInstance").unwrap(),
+                    debug_messenger,
+                    destroy_debug_utils_messenger,
+                    validation_state,
                 }
             };
         }
         panic!("failed to load Vulkan library:\n  {}", errs.join("\n  "));
+    }
+
+    pub fn validation_enabled(&self) -> bool {
+        !self.validation_state.is_null()
+    }
+
+    pub fn validation_counts(&self) -> (u32, u32) {
+        if self.validation_state.is_null() {
+            return (0, 0);
+        }
+        let st = unsafe { &*self.validation_state };
+        (
+            st.errors.load(std::sync::atomic::Ordering::SeqCst),
+            st.warnings.load(std::sync::atomic::Ordering::SeqCst),
+        )
     }
 
     pub fn probe_all(&self) -> Vec<PhysCaps> {

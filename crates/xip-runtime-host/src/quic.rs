@@ -65,7 +65,7 @@ pub(crate) fn from_relay_route(r: &quic_relay::xip::RelayRoute) -> xip_abi::Rela
 /// integers; the id is optional (None: a notification). There is no packet number in a 0x444d0002 packet, so no other source for the id.
 /// The fourth value says the map is an answer (field 6 or 7), never to be dispatched as a request.
 pub fn envelope(cbor: &[u8]) -> Option<(i32, i32, Option<u64>, bool)> {
-    use xip_abi::cbor::{get, get_int};
+    use fval::compat::{get, get_int};
     let c = get_int(cbor, 1).ok()??;
     let m = get_int(cbor, 2).ok()??;
     if c <= 0 || c > i32::MAX as i64 || m <= 0 || m > i32::MAX as i64 {

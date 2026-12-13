@@ -2,11 +2,11 @@
 # Generate everything that is generated in this project, in one place:  . ./env.sh && scripts/gen.sh
 # Whether to commit what it changes (the C header, the manifests inside module images) is the decision to update the runtime or not;
 # scripts/test-host.sh is the cross-version test. The tools (cbindgen, cargo, python3) come from the environment (flake.nix);
-# mesh-api-gen comes from ssh-mesh (flake, or a checkout in front of it with XIP_DEV_BIN).
+# fval-gen comes from fval (/ws/fval, built into $SSH_MESH_DEV/bin or put in front with XIP_DEV_BIN).
 #
 # From the Rust declarations of crates/xip-abi (the source of truth of the C ABI):
 #   include/xip.h                         the C header (cbindgen)
-# From api/*.API.md, modules/*/API.md and crates/*/API.md (mesh-api-gen) and the layout of the types (rustdoc's JSON of xip-abi):
+# From api/*.API.md, modules/*/API.md and crates/*/API.md (fval-gen) and the layout of the types (rustdoc's JSON of xip-abi):
 #   api/generated/<name>.api.json         the full-fidelity form of each API (docs, enums, the C layout of types and functions)
 #   target/schemas/xip-<name>/<VERSION>/tools.json   the service catalogs for mesh clients (build artifact, not checked in)
 #   modules/<name>/API.manifest           the module's name, component and API catalog (tools/mkmod.py packs only keys 1 and 2 into an image)
@@ -18,12 +18,24 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 
-# mesh-api-gen comes from the ssh-mesh flake (the `deps` profile puts it on PATH); the XIP table/catalog passes below need a version with
-# --out-xip-vtable / --out-console-native-rs (a checkout of ssh-mesh: XIP_DEV_BIN=/ws/rust/ssh-mesh/target/x86_64-unknown-linux-musl/debug . ./env.sh).
-gen=$(command -v mesh-api-gen || true)
-[ -n "$gen" ] || { echo "mesh-api-gen not found: run scripts/esp-deps.sh (nix build .#esp-dev --out-link \$ESP_DEV) and . ./env.sh" >&2; exit 1; }
-"$gen" --help | grep -q -- --out-xip-vtable || { echo "$gen is too old (no --out-xip-vtable): build ssh-mesh's crates/mesh-api-gen and put it first with XIP_DEV_BIN" >&2; exit 1; }
+# fval-gen comes from fval (/ws/fval, e.g. XIP_DEV_BIN=/ws/fval/target/release . ./env.sh).
+gen=$(command -v fval-gen || command -v mesh-api-gen || true)
+[ -n "$gen" ] || { echo "fval-gen not found: build /ws/fval with 'cargo build --release -p fval-gen' or set XIP_DEV_BIN" >&2; exit 1; }
+"$gen" --help | grep -q -- --out-xip-vtable || { echo "$gen is too old (no --out-xip-vtable): build /ws/fval's crates/fval-gen and put it first with XIP_DEV_BIN" >&2; exit 1; }
+if ! "$gen" --api modules/mod_ble/API.md --xip-types crates/xip-abi/src/ble.rs --out-xip-module "$tmp/probe.rs" >/dev/null 2>&1 \
+   || ! grep -q 'fval::' "$tmp/probe.rs" \
+   || ! "$gen" --api crates/hw/API.md --out-api-cbor "$tmp/probe.cbor" --out-proto "$tmp/probe.proto" >/dev/null 2>&1; then
+    echo "$gen is too old (pre-fval or missing --out-api-cbor/--out-proto): build /ws/fval's crates/fval-gen and update \$SSH_MESH_DEV/bin/fval-gen or set XIP_DEV_BIN" >&2
+    exit 1
+fi
 python3 -c 'import sys; sys.exit(sys.version_info < (3, 12))' || { echo "python3 $(python3 --version) is too old: use the one of the flake (scripts/esp-deps.sh, then . ./env.sh)" >&2; exit 1; }
+
+layout=$PWD/target/rustdoc/doc/xip_abi.json
+gen_rustdoc() {
+    (cd crates/xip-abi && RUSTC_BOOTSTRAP=1 CARGO_TARGET_DIR="$PWD/../../target/rustdoc" \
+        cargo rustdoc --quiet --lib -- -Z unstable-options --output-format json >/dev/null 2>"$tmp/rustdoc.log") \
+        || { cat "$tmp/rustdoc.log" >&2; exit 1; }
+}
 
 if [[ ${1:-} != --schemas-only ]]; then
 # the table of each component a module hosts, and the module's glue for it, from the module's API.md and the C types it names
@@ -48,9 +60,7 @@ if [[ ${1:-} != --schemas-only ]]; then
 (cd crates/xip-abi && cbindgen --config cbindgen.toml --crate xip-abi 2>/dev/null) | sed 's/\bxip_\([A-Z]\)/XIP_\1/g' > include/xip.h
 
 # the layout of the xip-abi types (RUSTC_BOOTSTRAP lets the stable compiler write rustdoc's JSON)
-(cd crates/xip-abi && RUSTC_BOOTSTRAP=1 CARGO_TARGET_DIR="$PWD/../../target/rustdoc" \
-    cargo rustdoc --quiet --lib -- -Z unstable-options --output-format json >/dev/null 2>"$tmp/rustdoc.log") || { cat "$tmp/rustdoc.log" >&2; exit 1; }
-layout=$PWD/target/rustdoc/doc/xip_abi.json
+gen_rustdoc
 
 # the schema of the component tables and the wasm32 stubs, from the table structs in that layout (api/vtables.conf lists the tables)
 #   crates/xip-abi/src/schema_data.rs, crates/xip-abi/src/vt_shims.rs
@@ -75,6 +85,7 @@ done
 
 rm -rf api/generated/schemas
 fi
+[ -f "$layout" ] || gen_rustdoc
 for api in crates/*/API.md; do
     [ -f "$api" ] || continue
     head -1 "$api" | grep -qE '^# `[a-z0-9_-]+` API \([0-9]+\)$' || { echo "$api: the title must be # \`name\` API (id)" >&2; exit 1; }
@@ -94,17 +105,16 @@ for api in api/*.API.md modules/*/API.md crates/*/API.md; do
     esac
     dest="target/schemas/xip-$name/$version"
     mkdir -p "$dest"
-    if [ -n "${layout:-}" ] && [ -f "$layout" ]; then
-        "$gen" --api "$api" --rustdoc "$layout" --pointer-width 4 \
-            --out-api-cbor "$dest/api.cbor" \
-            --out-tools "$dest/tools.json" \
-            --out-schema "$dest/schema.json"
-    else
-        "$gen" --api "$api" \
-            --out-tools "$dest/tools.json" \
-            --out-schema "$dest/schema.json"
-        "$gen" --api "$api" --out-api-cbor "$dest/api.cbor" >/dev/null 2>&1 || true
+    proto_args=()
+    if [[ ${1:-} != --schemas-only ]]; then
+        mkdir -p proto
+        proto_args=(--out-proto "proto/$name.proto")
     fi
+    "$gen" --api "$api" --rustdoc "$layout" --pointer-width 4 \
+        --out-api-cbor "$dest/api.cbor" \
+        "${proto_args[@]}" \
+        --out-tools "$dest/tools.json" \
+        --out-schema "$dest/schema.json"
     cp "$api" "$dest/API.md"
 done
 mkdir -p "target/schemas/lmesh/$version"

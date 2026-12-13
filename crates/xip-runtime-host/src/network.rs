@@ -316,11 +316,11 @@ impl crate::Instance {
             ));
         }
         let manifest = self.manifest();
-        let port = xip_abi::cbor::get_int(&manifest, 9)
+        let port = fval::compat::get_int(&manifest, 9)
             .ok()
             .flatten()
             .unwrap_or(0);
-        let stream = xip_abi::cbor::get_int(&manifest, 10)
+        let stream = fval::compat::get_int(&manifest, 10)
             .ok()
             .flatten()
             .unwrap_or(0);

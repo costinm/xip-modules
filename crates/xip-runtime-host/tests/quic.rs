@@ -5,7 +5,8 @@ mod common;
 use common::*;
 use std::cell::RefCell;
 use std::rc::Rc;
-use xip_abi::cbor::{self, Writer};
+use fval::compat as cbor;
+use fval::compat::{Writer};
 use xip_abi::*;
 use xip_runtime_host::quic::{self, VERSION_CBOR, VERSION_DMESH};
 use xip_runtime_host::{NativeTx, QuicInfo, QuicKind, QuicPacket, Runtime};
@@ -84,9 +85,9 @@ fn golden_headers_classify_like_quic_lite() {
     assert_eq!(quic::classify(&SHORT4[..], 3).1.dcid.len(), 3, "a fixed length overrides the class rule");
     for n in 0..INITIAL.len() { let _ = quic::classify(&INITIAL[..n], 0); }
     for n in 0..SHORT4.len() { let _ = quic::classify(&SHORT4[..n], 0); }
-    assert_eq!(quic::envelope(&enc(|w| { w.map(2).uint(1).uint(49).uint(2).uint(5); })), Some((49, 5, None, false)));
-    assert_eq!(quic::envelope(&enc(|w| { w.map(3).uint(1).uint(49).uint(2).uint(5).uint(3).uint(987); })), Some((49, 5, Some(987), false)));
-    assert_eq!(quic::envelope(&enc(|w| { w.map(1).uint(1).uint(49); })), None);
+    assert_eq!(quic::envelope(&enc(|w| { w.begin_tagged().uint(1).uint(49).uint(2).uint(5).end(); })), Some((49, 5, None, false)));
+    assert_eq!(quic::envelope(&enc(|w| { w.begin_tagged().uint(1).uint(49).uint(2).uint(5).uint(3).uint(987).end(); })), Some((49, 5, Some(987), false)));
+    assert_eq!(quic::envelope(&enc(|w| { w.begin_tagged().uint(1).uint(49).end(); })), None);
 }
 
 #[test]
@@ -159,7 +160,7 @@ fn a_cbor_datagram_is_routed_to_the_sys_module_and_answered_as_a_cbor_datagram()
     let t = T::new();
     let (d, s) = ([0xa0u8, 0, 0, 7], [0x2au8]);
     // sys.status (49/5), with an id
-    let env = enc(|w| { w.map(4).uint(1).uint(49).uint(2).uint(5).uint(3).uint(0x1_0000_0077).uint(5).map(0); });
+    let env = enc(|w| { w.begin_tagged().uint(1).uint(49).uint(2).uint(5).uint(3).uint(0x1_0000_0077).uint(5).begin_tagged().end().end(); });
     t.rx("ble", &datagram(&d, &s, &env));
     t.pump();
     assert_eq!(t.rt.packets_in_use(), 0);
@@ -175,7 +176,7 @@ fn a_cbor_datagram_is_routed_to_the_sys_module_and_answered_as_a_cbor_datagram()
     assert_eq!(cbor::get_int(answer, 3).unwrap(), Some(0x1_0000_0077));
     assert!(cbor::get(answer, 6).unwrap().is_some() && cbor::get(answer, 7).unwrap().is_none());
     // an unsupported method answers with the numeric error (field 7)
-    let env = enc(|w| { w.map(4).uint(1).uint(49).uint(2).uint(900).uint(3).uint(78).uint(5).map(0); });
+    let env = enc(|w| { w.begin_tagged().uint(1).uint(49).uint(2).uint(900).uint(3).uint(78).uint(5).begin_tagged().end().end(); });
     t.rx("ble", &datagram(&d, &s, &env));
     t.pump();
     let sent = t.rt.take_link_tx("ble");
@@ -184,7 +185,7 @@ fn a_cbor_datagram_is_routed_to_the_sys_module_and_answered_as_a_cbor_datagram()
     let answer = &sent[0].1[h.body..];
     assert_eq!((cbor::get_int(answer, 3).unwrap(), cbor::get_int(answer, 7).unwrap()), (Some(78), Some(ERR_UNSUPPORTED as i64)));
     // a component nobody serves goes to the sys module too, which answers the error
-    let env = enc(|w| { w.map(4).uint(1).uint(9999).uint(2).uint(1).uint(3).uint(79).uint(5).map(0); });
+    let env = enc(|w| { w.begin_tagged().uint(1).uint(9999).uint(2).uint(1).uint(3).uint(79).uint(5).begin_tagged().end().end(); });
     t.rx("ble", &datagram(&d, &s, &env));
     t.pump();
     let sent = t.rt.take_link_tx("ble");
@@ -199,7 +200,7 @@ fn a_cbor_datagram_is_routed_to_the_sys_module_and_answered_as_a_cbor_datagram()
 fn bad_envelopes_and_other_long_versions() {
     let t = T::new();
     let (d, s) = ([0xa0u8, 0, 0, 7], [0x2au8]);
-    for bad in [&[][..], &[0xff, 0x00], &[0xa1, 0x01, 0x14], &enc(|w| { w.map(2).uint(1).uint(0).uint(2).uint(5); })] {
+    for bad in [&[][..], &[0xff, 0x00], &[0xf4, 0x01, 20, 0xff], &enc(|w| { w.begin_tagged().uint(1).uint(0).uint(2).uint(5).end(); })] {
         t.rx("ble", &datagram(&d, &s, bad));
     }
     t.pump();
@@ -224,7 +225,7 @@ fn bad_envelopes_and_other_long_versions() {
 #[test]
 fn malformed_and_truncated_packets_are_dropped_without_a_leak() {
     let t = T::new();
-    let env = enc(|w| { w.map(3).uint(1).uint(49).uint(2).uint(5).uint(3).uint(1); });
+    let env = enc(|w| { w.begin_tagged().uint(1).uint(49).uint(2).uint(5).uint(3).uint(1).end(); });
     let cases = [datagram(&[0xa0, 0, 0, 7], &[0x2a], &env), INITIAL.to_vec(), SHORT4.to_vec()];
     for pkt in &cases {
         for n in 1..pkt.len() {
@@ -261,6 +262,12 @@ fn what_is_not_quic_is_declined_to_the_old_path_and_other_links_are_untouched() 
     // ESP-NOW is a QUIC link by default (the NAN carrier goes to the NAN port before the link)
     t.rx("espnow", &SHORT4);
     assert_eq!(t.rt.quic_stats().short_unknown, 2);
+    // "udp" drops non-QUIC and malformed packets directly without declining to the old path
+    t.rt.add_native_link("udp", 1500, NativeTx::Done);
+    t.rx("udp", &[0x00, 1, 2, 3]);
+    t.rx("udp", &[0xf4, 0xff]);
+    assert_eq!(t.declined.borrow().len(), 2);
+    assert_eq!((t.rt.quic_stats().declined, t.rt.quic_stats().malformed), (2, 1));
     assert_eq!(t.rt.packets_in_use(), 0);
 }
 
@@ -281,8 +288,8 @@ fn an_answer_is_never_dispatched_as_a_request() {
     let t = T::new();
     let (d, s) = ([0xa0u8, 0, 0, 7], [0x2au8]);
     // what the sys module answered earlier, arriving on the other device: component, method and id of a request plus a result (6) or an error (7)
-    let answer = enc(|w| { w.map(4).uint(1).uint(49).uint(2).uint(5).uint(3).uint(77).uint(6).map(0); });
-    let failure = enc(|w| { w.map(4).uint(1).uint(49).uint(2).uint(5).uint(3).uint(77).uint(7).int(-2); });
+    let answer = enc(|w| { w.begin_tagged().uint(1).uint(49).uint(2).uint(5).uint(3).uint(77).uint(6).begin_tagged().end().end(); });
+    let failure = enc(|w| { w.begin_tagged().uint(1).uint(49).uint(2).uint(5).uint(3).uint(77).uint(7).int(-2).end(); });
     t.rx("ble", &datagram(&d, &s, &answer));
     t.rx("ble", &datagram(&d, &s, &failure));
     t.pump();
@@ -321,7 +328,7 @@ fn an_answer_is_sent_only_with_the_request_id_and_to_the_requesting_peer() {
     let (d, s) = ([0xa0u8, 0, 0, 7], [0x2au8]);
     // two requests from two peers at once, both with id 77: each answer goes back to its own peer
     for peer in [5u64, 6] {
-        let env = enc(|w| { w.map(4).uint(1).uint(49).uint(2).uint(5).uint(3).uint(77).uint(5).map(0); });
+        let env = enc(|w| { w.begin_tagged().uint(1).uint(49).uint(2).uint(5).uint(3).uint(77).uint(5).begin_tagged().end().end(); });
         assert_eq!(t.rt.inject_frame("ble", peer, 0, &datagram(&d, &s, &env)), 0);
     }
     t.pump();

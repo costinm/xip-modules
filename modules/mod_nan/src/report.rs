@@ -1,5 +1,6 @@
 //! Live best-effort observations; no subscriptions, peer cache or output queue.
-use xip_abi::{cbor::Writer, *};
+use fval::compat::Writer;
+use xip_abi::{*};
 use crate::runtime::protocol::Plan;
 
 /// UART report port; BLE carries the same map as an unsolicited nan.report result.
@@ -55,19 +56,19 @@ impl Reports {
         if cycle==0 || self.offline_cycle==Some(cycle) {return None;}
         self.offline_cycle=Some(cycle);
         let mut w=Writer::new(out);
-        w.map(3).uint(1).uint(0).uint(2).bytes(&[]).uint(5).boolean(false);
+        w.begin_tagged().uint(1).uint(0).uint(2).bytes(&[]).uint(5).boolean(false).end();
         w.finish().map(|b|b.len())
     }
     /// Status callers read the current receive timing without keeping report history.
     pub fn snapshot(&self, cluster: Option<[u8;6]>, now_cluster: bool, out: &mut [u8]) -> Option<usize> {
         let (first,sync)=self.completed.unwrap_or((self.delay(self.first),self.delay(self.sync)));
         let mut w=Writer::new(out);
-        w.map(3+usize::from(first.is_some())+usize::from(sync.is_some()))
-            .uint(1).uint(0).uint(2).bytes(cluster.as_ref().map_or(&[],|c|&c[3..]))
-            .uint(5).boolean(now_cluster);
+        w.begin_tagged()
+            .uint(1).uint(0).uint(2).bytes(cluster.as_ref().map_or(&[],|c|&c[3..]));
         for (tag,ms) in [(3,first),(4,sync)] {
             if let Some(ms)=ms {w.uint(tag).uint(ms as u64);}
         }
+        w.uint(5).boolean(now_cluster).end();
         w.finish().map(|b|b.len())
     }
 }
@@ -84,7 +85,7 @@ pub fn emit(hw: &Hw, record: &[u8]) {
         let mut packet=[0;1500];
         packet[..7].copy_from_slice(&[0xc0,0x44,0x4d,0,2,0,0]);
         let mut w=Writer::new(&mut packet[7..]);
-        w.map(3).uint(1).uint(46).uint(2).uint(12).uint(6).raw(record);
+        w.begin_tagged().uint(1).uint(46).uint(2).uint(12).uint(6).raw(record).end();
         if let Some(data)=w.finish() {let n=data.len();hw.message(link as u32,0,0,0,&packet[..7+n]);}
     } else {
         hw.message(link as u32,0,0,PORT as u64,record);
@@ -94,9 +95,10 @@ pub fn emit(hw: &Hw, record: &[u8]) {
 /// Radio ingress mirrors a service observation immediately, without retaining it.
 fn observation_to(kind: u64, peer: [u8;6], service: Option<[u8;6]>, instance: u8, now: bool, rssi: i8, payload: &[u8], emit: &mut impl FnMut(&[u8])) {
     let mut data=[0;1400];let mut w=Writer::new(&mut data);
-    w.map(6+usize::from(service.is_some())).uint(1).uint(kind).uint(6).bytes(&peer)
-        .uint(7).bytes(payload).uint(8).int(rssi as i64).uint(10).uint(instance as u64).uint(11).boolean(now);
+    w.begin_tagged().uint(1).uint(kind).uint(6).bytes(&peer)
+        .uint(7).bytes(payload).uint(8).int(rssi as i64);
     if let Some(service)=service {w.uint(9).bytes(&service);}
+    w.uint(10).uint(instance as u64).uint(11).boolean(now).end();
     if let Some(data)=w.finish() {emit(data);}
 }
 
@@ -149,8 +151,8 @@ mod tests {
         r.wake(0);r.plan(&plan(0,true),1000);r.received(9000,false);r.received(18000,true);
         let n=r.periodic(&plan(0,true),Some([0x50,0x6f,0x9a,1,2,3]),true,&mut out).unwrap();
         assert!(n<=24);
-        assert_eq!(cbor::get_int(&out[..n],3).unwrap(),Some(9));
-        assert_eq!(cbor::get_int(&out[..n],4).unwrap(),Some(18));
+        assert_eq!(fval::compat::get_int(&out[..n],3).unwrap(),Some(9));
+        assert_eq!(fval::compat::get_int(&out[..n],4).unwrap(),Some(18));
         r.plan(&plan(8,true),1000);assert!(r.periodic(&plan(8,true),None,false,&mut out).is_none());
         r.plan(&plan(16,true),1000);assert!(r.periodic(&plan(16,true),None,false,&mut out).is_some());
         assert!(r.periodic(&plan(16,true),None,false,&mut out).is_none());

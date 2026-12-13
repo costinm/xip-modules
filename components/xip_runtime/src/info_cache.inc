@@ -12,24 +12,7 @@ static xip_info_entry *info_entries;
 
 static bool info_map_valid(const uint8_t *data, size_t len)
 {
-    if (!data || !len) return false;
-    xip_cbor_r r; xip_cbor_item it;
-    xip_cbor_reader(&r, data, len);
-    if (xip_cbor_next(&r, &it) || it.type != XIP_CBOR_MAP) return false;
-    if (it.n > r.len / 2) return false;
-    size_t pending = 2 * it.n;
-    while (pending) {
-        if (xip_cbor_next(&r, &it)) return false;
-        pending--;
-        size_t children = 0;
-        if (it.type == XIP_CBOR_MAP) {
-            if (it.n > r.len / 2) return false;
-            children = 2 * it.n;
-        } else if (it.type == XIP_CBOR_ARRAY) children = it.n;
-        if (children > r.len || pending > r.len - children) return false;
-        pending += children;
-    }
-    return r.len == 0;
+    return xip_cbor_valid_map(data, len) != 0;
 }
 
 static int info_publish(uint32_t owner, int32_t component, int32_t method,

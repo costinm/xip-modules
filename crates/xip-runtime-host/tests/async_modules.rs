@@ -17,7 +17,7 @@ fn async_echo_owns_data_across_calls_and_instances_idle_without_polling() {
     rt.run(3600000);
     assert_eq!(a.calls(), calls);
     let available = rt.pool_available();
-    let mut payload = vec![0xa1, 1, 0x63, b'o', b'n', b'e'];
+    let mut payload = vec![0xf4, 1, 0x83, b'o', b'n', b'e', 0xff];
     assert_eq!(a.send(2, 1, 123, &payload), 0);
     assert_eq!(b.send(2, 1, 456, &payload), 0);
     rt.run(0);
@@ -32,7 +32,7 @@ fn async_echo_owns_data_across_calls_and_instances_idle_without_polling() {
     let state = rt.state();
     let replies: Vec<_> = state.main.iter().filter(|m| m.id != 0).collect();
     assert_eq!(replies.len(), 2);
-    assert_eq!(replies[0].data, [0xa1, 1, 0x63, b'o', b'n', b'e']);
+    assert_eq!(replies[0].data, [0xf4, 1, 0x83, b'o', b'n', b'e', 0xff]);
     assert_eq!((replies[0].id, replies[1].id), (123, 456));
     assert_eq!((replies[0].from, replies[1].from), (2, 3));
     drop(state);
@@ -52,7 +52,7 @@ fn stop_drops_pending_sleep_and_queued_owned_calls() {
     m.set_component(2);
     rt.run(0);
     for id in 1..=3 {
-        assert_eq!(m.send(2, 1, id, &[0xa1, 1, 0x61, b'x']), 0);
+        assert_eq!(m.send(2, 1, id, &[0xf4, 1, 0x81, b'x', 0xff]), 0);
     }
     rt.run(0);
     assert!(m.active_alarms() > 0);
@@ -115,13 +115,13 @@ fn async_inbox_overflow_replies_busy_and_keeps_running() {
     m.set_component(2);
     rt.run(0);
     for _ in 0..5 {
-        assert_eq!(m.post(2, 1, &[0xa1, 1, 0x61, b'x']), 0);
+        assert_eq!(m.post(2, 1, &[0xf4, 1, 0x81, b'x', 0xff]), 0);
     }
     rt.run(0);
-    assert_eq!(m.send(2, 1, 123, &[0xa1, 1, 0x61, b'y']), 0);
+    assert_eq!(m.send(2, 1, 123, &[0xf4, 1, 0x81, b'y', 0xff]), 0);
     rt.run(0);
     assert!(!m.ended());
-    assert!(rt.state().main.iter().any(|m|m.id==123 && m.data==[0x24]),"overflow preserves correlation");
+    assert!(rt.state().main.iter().any(|m|m.id==123 && m.data==[0xd4]),"overflow preserves correlation");
     rt.run(25);
     assert_eq!(m.events().iter().filter(|e|e.id==0x7e10).count(),5);
     assert!(!m.ended());
@@ -138,7 +138,7 @@ fn async_packets_are_not_limited_by_a_module_quota() {
     rt.run(0);
     let available = rt.pool_available();
     for id in 1..=5 {
-        assert_eq!(m.send(2, 1, id, &[0xa1, 1, 0x61, b'x']), 0);
+        assert_eq!(m.send(2, 1, id, &[0xf4, 1, 0x81, b'x', 0xff]), 0);
         rt.run(0);
     }
     assert!(!m.ended());
@@ -208,7 +208,7 @@ fn packetless_snapshot_allocation_failure_drops_call_then_recovers() {
         "failed snapshot allocation does not abort or cancel the task"
     );
     assert!(m.events().is_empty());
-    assert_eq!(m.post(2, 1, &[0xa1, 1, 0x61, b'z']), 0);
+    assert_eq!(m.post(2, 1, &[0xf4, 1, 0x81, b'z', 0xff]), 0);
     rt.run(5);
     assert!(!m.ended());
     assert!(m.find_event(0x7e10, "z").is_some());
@@ -224,7 +224,7 @@ fn successive_sleeps_complete_queued_echoes() {
     m.set_component(2);
     rt.run(0);
     for id in 1..=3 {
-        assert_eq!(m.send(2, 1, id, &[0xa1, 1, 0x61, b'x']), 0);
+        assert_eq!(m.send(2, 1, id, &[0xf4, 1, 0x81, b'x', 0xff]), 0);
     }
     rt.run(16);
     let ids: Vec<_> = rt

@@ -6,6 +6,36 @@
 #include <stddef.h>
 #include <stdint.h>
 
+// Host table ABI version expected by modules built against this crate.
+#define XIP_ABI_VERSION 4
+
+// A module stopped while still owning runtime-allocated memory (`mem_alloc`); not recoverable live.
+#define XIP_ERR_LEAK -9
+
+// Malformed or unexpected CBOR payload (alias of portable [`frpc::status::ERR_WIRE`]).
+#define XIP_ERR_CBOR -13
+
+// Bytes reserved before the active packet payload for link, relay, crypto, and envelope headers.
+#define XIP_PKT_HEADROOM 144
+
+// Largest payload bytes a module can write or send in one packet.
+#define XIP_PKT_MAX 1500
+
+// Smallest packet pool slot size holding [`PKT_HEADROOM`], [`PKT_MAX`], and [`PKT_TAIL`].
+#define XIP_PKT_SLOT_MIN 1704
+
+// Tail reserve behind the active payload window for AEAD tags and frame check sequences.
+#define XIP_PKT_TAIL 60
+
+// Host application packet-hook address (`from` = 0 when originating from main/host).
+#define XIP_ADDR_MAIN 0
+
+// Base address for runtime/module-provided links (`ADDR_LINK + n`), staying below `2^31`.
+#define XIP_ADDR_LINK 1073741824
+
+// Reserved destination address instructing the runtime to parse and dispatch a CBOR envelope.
+#define XIP_ADDR_ENVELOPE 1073741808
+
 // The host's component number.
 #define XIP_HOST_COMPONENT 0
 
@@ -422,98 +452,70 @@
 
 #define XIP_FILES_NS_SYS 5
 
-#define XIP_ABI_VERSION 4
-
-// Success.
+// Operation succeeded.
 #define XIP_OK 0
 
-// Invalid argument.
+// Invalid argument or malformed call/envelope payload.
 #define XIP_ERR_ARG -1
 
-// The host does not implement this call (or the pin or bus is not allowed).
+// Component, method, or operation is not supported by the target.
 #define XIP_ERR_UNSUPPORTED -2
 
-// The peripheral failed.
+// Underlying I/O or peripheral operation failed.
 #define XIP_ERR_IO -3
 
-// A bounded wait expired.
+// Caller-supplied or link deadline expired.
 #define XIP_ERR_TIMEOUT -4
 
-// The resource is in use (pin owned by another module, no free handle, previous request not yet dispatched).
+// Resource is temporarily busy or correlation table is full; caller may retry.
 #define XIP_ERR_BUSY -5
 
-// Out of memory.
+// Memory or pool slot allocation failed.
 #define XIP_ERR_NOMEM -6
 
-// No such setting, handle or service.
+// Named component, method, handle, or entry does not exist.
 #define XIP_ERR_NOTFOUND -7
 
-// The buffer is too small (`*len` says how much is needed).
+// Payload or encoded output exceeds buffer or slot bounds.
 #define XIP_ERR_SIZE -8
 
-// A module ended holding managed memory (`mem_alloc`: not recoverable, the slot needs a reboot to be replaced). The stop is reported as failed.
-#define XIP_ERR_LEAK -9
-
-// A nonblocking socket operation would block; wait for another readiness event.
+// Non-blocking operation would block; retry after the next readiness signal.
 #define XIP_ERR_AGAIN -10
 
-// A signature or authentication tag did not verify.
+// Signature, verifier, or authentication check failed.
 #define XIP_ERR_AUTH -11
 
-// Policy or access check denied the request.
+// Policy or authorization check rejected the request.
 #define XIP_ERR_DENIED -12
 
-// Malformed or unexpected CBOR payload.
-#define XIP_ERR_CBOR -13
+// Malformed or unexpected framed wire (`fval`) payload.
+#define XIP_ERR_WIRE -13
 
-// Event exceeded the bus hop limit.
+// Message exceeded the routing hop limit.
 #define XIP_ERR_HOPS -14
 
 // In-flight operation or context was canceled.
 #define XIP_ERR_CANCELED -15
 
-// Ethernet II + IPv6 + UDP require 62 bytes (66 with one VLAN tag), within this reserve.
-// Bytes in front of the payload window: 80 for link and relay headers, 13 short header, 3 frame header, 36 tagged-CBOR envelope, rounded up to 16.
-#define XIP_PKT_HEADROOM 144
-
-// Largest payload a module can write or send. Larger records are refused with `ERR_SIZE`.
-#define XIP_PKT_MAX 1500
-
-// Smallest pool slot that holds `HEADROOM`, `MAX` and a 60-byte tail (AEAD tag, FCS).
-#define XIP_PKT_SLOT_MIN 1704
-
-// Packet handle meaning "no packet".
+// Sentinel packet handle representing "no packet".
+//
+// Using `0` allows zero-initialized [`Event`] descriptors to omit packet
+// ownership without requiring `Option<NonZeroU32>` across C ABI boundaries.
 #define XIP_PKT_NONE 0
 
-// Tail reserve behind the payload window (AEAD tag, FCS).
-#define XIP_PKT_TAIL 60
-
-// The application (its packet hook). As `from`: the message came from the application, or the sender cannot be answered.
-#define XIP_ADDR_MAIN 0
-
-// The first address of a link (`link` component): `ADDR_LINK + n`. Frames arrive `from` it, and `send` to it transmits. It is below 2^31 so that
-// `link.open` can return an address like a result, positive, and an error stays negative. Module addresses (component numbers) are below it.
-#define XIP_ADDR_LINK 1073741824
-
-// `send` to this address hands the runtime a CBOR envelope `{1: component, 2: method, 3: id, 5: fields}` to dispatch, the way it dispatches a 0x444d0002 datagram: parsed
-// by the runtime, delivered to the module of the component (or to the sys module, the native fallback, for a native component) as an ordinary request (`CALL_ENVELOPE`), with `from` the
-// sender and `id` the `id` argument of the `send`. The answer comes back to the sender as a message from the module, wrapped as `{1, 2, 3, 6: result}` or `{.., 7: error}`,
-// with the request's component and method and the same `id`. `ERR_ARG` if it is not a valid request envelope, `ERR_NOTFOUND` if no module serves it.
-#define XIP_ADDR_ENVELOPE 1073741808
-
-// Request expecting an answer (`EV_REPLY` back to `src_component` with `correlation_id`).
+// Event flag: request expecting an `EV_REPLY` back to `src_component` with `correlation_id`.
 #define XIP_EV_REQUEST (1 << 0)
 
-// Fire-and-forget notification.
+// Event flag: fire-and-forget notification requiring no reply.
 #define XIP_EV_ONEWAY (1 << 1)
 
-// Reply to an earlier `EV_REQUEST`.
+// Event flag: reply correlated with an earlier `EV_REQUEST`.
 #define XIP_EV_REPLY (1 << 2)
 
-// Topic publish (router fans out to all matching subscribers).
+// Event flag: topic publish fanned out to all matching subscribers.
 #define XIP_EV_PUBLISH (1 << 3)
 
-// Cancel an in-flight context/request.
+// Event flag: cancel an in-flight `context_id` / request.
 #define XIP_EV_CANCEL (1 << 4)
 
 // Prepared, one-shot panic file. arm checks erased bytes during normal operation.
@@ -1603,21 +1605,38 @@ typedef struct {
 } xip_host;
 
 // Fixed 64-byte portable event descriptor shared across CPU, MCU, WASM, and GPU runtimes.
-// Payloads live in packet slot `pkt_id` at `[data_off .. data_off + data_len]`.
+//
+// Rather than embedding variable-length payloads on the heap or inside queues,
+// payloads stay in packet slot `pkt_id` at `[data_off .. data_off + data_len]`
+// so event rings stay fixed-stride, copy-cheap, and cache-line aligned.
 typedef struct {
+  // Caller-assigned correlation token echoed in replies.
   uint64_t correlation_id;
+  // Originating component identifier (`0` for host/main).
   uint32_t src_component;
+  // Target component or address identifier.
   uint32_t dst_component;
+  // Target method or notification identifier.
   uint32_t method;
+  // Delivery flags (`EV_REQUEST`, `EV_ONEWAY`, `EV_REPLY`, `EV_PUBLISH`, `EV_CANCEL`).
   uint32_t flags;
+  // Execution context slot for stateful or async handlers.
   uint32_t context_id;
+  // Context slot generation preventing stale replies/cancels from matching reused slots.
   uint32_t generation;
+  // Packet pool handle (`PKT_NONE` when payload is absent).
   uint32_t pkt_id;
+  // Byte offset of the payload within the packet slot.
   uint16_t data_off;
+  // Byte length of the payload within the packet slot.
   uint16_t data_len;
+  // Routing hop counter incremented by forwarders to detect loops.
   uint16_t hop_count;
+  // Compact negative status (`0` on success, `ERR_*` on failure).
   int16_t status;
+  // Monotonic microsecond timestamp captured at ingress/emission.
   uint32_t timestamp_us;
+  // Transport- or runtime-specific auxiliary words.
   uint32_t aux[4];
 } xip_event;
 

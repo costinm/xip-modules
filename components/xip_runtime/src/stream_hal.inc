@@ -55,36 +55,19 @@ static void streams_release(uint32_t owner)
     module_stream *s=module_streams;
     while(s){module_stream *next=s->next;if(s->provider==owner || s->consumer==owner)stream_remove(s,owner);s=next;}
 }
-/* Definite CBOR prefix framing. Enforce the same 512-byte opening bound for
+/* FVal2 prefix framing. Enforce the same 512-byte opening bound for
  * every stream provider; body bytes are borrowed directly, never buffered here. */
 #define STREAM_HEADER_MAX 512
 static int stream_header_ready(const uint8_t *data,size_t len)
 {
     if(!len)return 0;
-    if((data[0]>>5)!=5)return XIP_ERR_ARG;
-    size_t at=0,pending=1;
-    while(pending){
-        if(at==len)return 0;
-        unsigned b=data[at++],major=b>>5,info=b&31;
-        if(major==6 || info>=28 || (major==7 && (info<20 || info>23)))return XIP_ERR_ARG;
-        uint64_t arg=info;
-        if(major!=7 && info>=24){
-            unsigned extra=1u<<(info-24);
-            if(extra>len-at)return 0;
-            arg=0;for(unsigned i=0;i<extra;i++)arg=(arg<<8)|data[at++];
-        }
-        pending--;
-        if(major==2 || major==3){
-            if(arg>STREAM_HEADER_MAX)return XIP_ERR_SIZE;
-            if(arg>len-at)return 0;
-            at+=(size_t)arg;
-        }else if(major==4 || major==5){
-            unsigned multiple=major==5?2:1;
-            if(arg>(STREAM_HEADER_MAX-pending)/multiple)return XIP_ERR_SIZE;
-            pending+=(size_t)arg*multiple;
-        }
-    }
-    return at==len?1:XIP_ERR_ARG;
+    if(!xip_cbor_is_map_head(data,len))return XIP_ERR_ARG;
+    fval_r fr;
+    fval_reader(&fr,data,len);
+    const int rc=fval_validate_value(&fr);
+    if(rc==FVAL_ERR_NEED_MORE)return 0;
+    if(rc!=FVAL_OK)return XIP_ERR_ARG;
+    return fr.len==0?1:XIP_ERR_ARG;
 }
 static int stream_bind(module_stream *s,const uint8_t *data,size_t len)
 {

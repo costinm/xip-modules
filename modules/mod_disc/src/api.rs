@@ -1,6 +1,6 @@
 //! Module-owned experimental route-discovery wire contract (disc/API.md).
 //! These are unauthenticated candidates, not authority to install a forwarding.
-use xip_abi::cbor::{Item, Reader, Writer};
+use fval::compat::{Item, Reader, Writer};
 
 // Negative notification methods use the runtime's existing no-auto-activation path.
 pub const INGRESS: i32 = -120;
@@ -39,7 +39,7 @@ impl Record {
         }
         let mut w = Writer::new(out);
         // A distinct magic/version prevents treating ordinary announcements as work.
-        w.map(9)
+        w.map()
             .uint(0)
             .uint(0x485701)
             .uint(1)
@@ -57,18 +57,19 @@ impl Record {
             .uint(7)
             .uint(self.limit as u64)
             .uint(8)
-            .uint(0); // reserved flags, must be zero
+            .uint(0) // reserved flags, must be zero
+            .end();
         w.finish()
     }
     pub fn decode(data: &[u8]) -> Option<Self> {
         let mut r = Reader::new(data);
-        if r.next()? != Item::Map(9) {
+        if r.next()? != Item::BeginMap {
             return None;
         }
         let mut ints = [0u64; 9];
         let mut macs = [[0; 6]; 2];
         let mut seen = 0u16;
-        for _ in 0..9 {
+        while !r.at_end() {
             let Item::Uint(k @ 0..=8) = r.next()? else {
                 return None;
             };
@@ -88,7 +89,7 @@ impl Record {
                 ints[k as usize] = v;
             }
         }
-        if !r.rest().is_empty() || ints[0] != 0x485701 || ints[8] != 0 {
+        if seen != 0x1ff || !r.rest().is_empty() || ints[0] != 0x485701 || ints[8] != 0 {
             return None;
         }
         let record = Self {
@@ -125,10 +126,10 @@ mod tests {
         let n = p.encode(&mut out).unwrap().len();
         assert_eq!(Record::decode(&out[..n]), Some(p));
         assert!(Record::decode(&out[..n + 1]).is_none());
-        out[n - 1] = 1;
+        out[n - 2] = 1;
         assert!(Record::decode(&out[..n]).is_none());
         p.encode(&mut out).unwrap();
-        out[n - 2] = 7;
+        out[n - 3] = 7;
         assert!(Record::decode(&out[..n]).is_none());
         assert!(Record { hops: 4, ..p }.encode(&mut out).is_none());
         assert!(Record {

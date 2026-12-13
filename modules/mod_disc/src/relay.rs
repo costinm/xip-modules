@@ -13,12 +13,12 @@ fn table(hw: &Hw) -> Result<&'static Quic, i32> {
     }
     Ok(unsafe { &*p })
 }
-fn field<'a>(data: &'a [u8], tag: u64) -> Result<Option<Item<'a>>, i32> {
+fn field<'a>(data: &'a [u8], tag: u32) -> Result<Option<Item<'a>>, i32> {
     Ok(cbor::get(data, tag)
         .map_err(|_| ERR_ARG)?
         .and_then(|mut r| r.next()))
 }
-fn flag(data: &[u8], tag: u64, default: bool) -> Result<bool, i32> {
+fn flag(data: &[u8], tag: u32, default: bool) -> Result<bool, i32> {
     match field(data, tag)? {
         None => Ok(default),
         Some(Item::Bool(v)) => Ok(v),
@@ -40,7 +40,7 @@ fn cid(data: &[u8]) -> Result<&[u8], i32> {
 }
 fn hop(hw: &Hw, cx: &mut Context, data: &[u8]) -> Result<RelayHop, i32> {
     let name = match field(data, 2)? {
-        Some(Item::Text(b))
+        Some(Item::Bytes(b))
             if !b.is_empty() && b.len() < 16 && !b.contains(&0) && b != b"relay" =>
         {
             b
@@ -136,11 +136,11 @@ fn encode(
 ) -> Result<(), i32> {
     let s = stats(hw, t, r)?;
     let link = hw.link().ok_or(ERR_UNSUPPORTED)?;
-    w.map(if reused.is_some() { 7 } else { 6 })
+    w.begin_tagged()
         .uint(1)
         .bytes(&r.dcid[..r.dcid_len as usize])
         .uint(2)
-        .array(r.hop_count as usize);
+        .array();
     for h in &r.hops[..r.hop_count as usize] {
         let mut info = LinkInfo::default();
         let rc = unsafe { link.info.ok_or(ERR_UNSUPPORTED)?(hw.ctx(), h.link, &mut info) };
@@ -148,7 +148,7 @@ fn encode(
             return Err(rc);
         }
         let n = info.name.iter().position(|b| *b == 0).unwrap_or(16);
-        w.map(4).uint(1).text_raw(&info.name[..n]).uint(2);
+        w.begin_tagged().uint(1).text_raw(&info.name[..n]).uint(2);
         if h.address_len == 22 {
             w.bytes(&h.address[..22]);
         } else {
@@ -157,9 +157,11 @@ fn encode(
         w.uint(3)
             .bytes(&h.rewritten_dcid[..h.cid_len as usize])
             .uint(4)
-            .uint(h.weight as u64);
+            .uint(h.weight as u64)
+            .end();
     }
-    w.uint(3)
+    w.end()
+        .uint(3)
         .boolean(r.endpoint != 0)
         .uint(4)
         .uint(s.idle_ms as u64)
@@ -170,6 +172,7 @@ fn encode(
     if let Some(reused) = reused {
         w.uint(7).boolean(reused);
     }
+    w.end();
     Ok(())
 }
 fn arm(hw: &Hw, cx: &mut Context) -> Result<(), i32> {
@@ -277,7 +280,7 @@ pub(super) fn handle(
                     if rc < 0 {
                         return Err(rc);
                     }
-                    w.map(0);
+                    w.begin_tagged().end();
                 }
             }
             5 => {
@@ -308,11 +311,11 @@ pub(super) fn handle(
                     }
                     n += 1;
                 }
-                w.map(2).uint(1).array(n);
+                w.begin_tagged().uint(1).array();
                 for r in &routes[..n] {
                     encode(hw, t, &mut w, r, None)?;
                 }
-                w.uint(2).uint(index as u64 + n as u64);
+                w.end().uint(2).uint(index as u64 + n as u64).end();
             }
             7 => {
                 let cid = cid(data)?;
@@ -322,7 +325,7 @@ pub(super) fn handle(
                 if rc < 0 {
                     return Err(rc);
                 }
-                w.map(0);
+                w.begin_tagged().end();
             }
             9 => {
                 let r = get(hw, t, cid(data)?)?;
@@ -467,20 +470,21 @@ mod tests {
         };
         let mut b = [0; 128];
         let mut w = Writer::new(&mut b);
-        w.map(3)
+        w.begin_tagged()
             .uint(2)
             .text("espnow")
             .uint(3)
             .bytes(&[1, 2, 3, 4, 5, 6])
             .uint(4)
-            .bytes(&[]);
+            .bytes(&[])
+            .end();
         assert!(matches!(
             hop(&hw, &mut cx, w.finish().unwrap()),
             Err(ERR_ARG)
         ));
         assert_eq!(f.opens, 0);
         let mut w = Writer::new(&mut b);
-        w.map(4)
+        w.begin_tagged()
             .uint(2)
             .text("espnow")
             .uint(3)
@@ -488,7 +492,8 @@ mod tests {
             .uint(4)
             .bytes(&[3])
             .uint(5)
-            .uint(2);
+            .uint(2)
+            .end();
         let h = hop(&hw, &mut cx, w.finish().unwrap()).unwrap();
         assert_eq!(h.token, mac_token([1, 2, 3, 4, 5, 6]));
         assert_eq!(h.weight, 2);

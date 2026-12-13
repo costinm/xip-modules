@@ -1,6 +1,7 @@
 //! Real mod_flash Wasm, module streams, physical flash ABI, persistent 4 MiB file.
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use fval::compat as cbor;
 use xip_abi::*;
 use xip_runtime_host::{flash::FlashFile, Instance, Runtime};
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -16,12 +17,11 @@ fn image() -> PathBuf {
 fn fields(name: &[u8], size: Option<usize>) -> Vec<u8> {
     let mut b = [0; 64];
     let mut w = cbor::Writer::new(&mut b);
-    w.map(if size.is_some() { 2 } else { 1 })
-        .uint(1)
-        .bytes(name);
+    w.begin_tagged().uint(1).bytes(name);
     if let Some(n) = size {
         w.uint(2).uint(n as u64);
     }
+    w.end();
     w.finish().unwrap().to_vec()
 }
 struct Device {
@@ -41,8 +41,8 @@ impl Device {
         if let Some(page) = page {
             let mut b = [0; 64];
             let mut w = cbor::Writer::new(&mut b);
-            w.array(1)
-                .map(4)
+            w.array()
+                .begin_tagged()
                 .uint(1)
                 .text("flash")
                 .uint(2)
@@ -50,7 +50,9 @@ impl Device {
                 .uint(4)
                 .boolean(true)
                 .uint(12)
-                .uint(page);
+                .uint(page)
+                .end()
+                .end();
             rt.state_mut().modules_cbor = w.finish().unwrap().to_vec();
         }
         rt.attach_flash(
@@ -74,13 +76,14 @@ impl Device {
         let t = hw.stream().unwrap();
         let mut b = [0; 128];
         let mut w = cbor::Writer::new(&mut b);
-        w.map(3)
+        w.begin_tagged()
             .uint(1)
             .uint(44)
             .uint(2)
             .int(method as i64)
             .uint(5)
-            .raw(fields);
+            .raw(fields)
+            .end();
         let b = w.finish().unwrap();
         let id = unsafe { t.open.unwrap()(hw.ctx(), b.as_ptr(), b.len()) };
         assert!(id > 0);
@@ -103,7 +106,7 @@ impl Device {
         let t = hw.stream().unwrap();
         let mut e = [0; 256];
         let mut w = cbor::Writer::new(&mut e);
-        w.map(4)
+        w.begin_tagged()
             .uint(1)
             .uint(44)
             .uint(2)
@@ -111,7 +114,8 @@ impl Device {
             .uint(3)
             .uint(9)
             .uint(5)
-            .raw(fields);
+            .raw(fields)
+            .end();
         let e = w.finish().unwrap();
         let id = unsafe { t.open.unwrap()(hw.ctx(), e.as_ptr(), e.len()) };
         assert!(id > 0, "open {method}: {id}, {:?}", self.m.logs());
@@ -201,13 +205,14 @@ fn streamed_files_survive_fresh_runtime_replace_remove_and_unaligned_chunks() {
         let t = hw.stream().unwrap();
         let mut e = [0; 128];
         let mut w = cbor::Writer::new(&mut e);
-        w.map(3)
+        w.begin_tagged()
             .uint(1)
             .uint(44)
             .uint(2)
             .uint(2)
             .uint(5)
-            .raw(&fields(b"example", None));
+            .raw(&fields(b"example", None))
+            .end();
         let e = w.finish().unwrap();
         assert_eq!(
             unsafe { t.open.unwrap()(hw.ctx(), e.as_ptr(), e.len()) },
@@ -219,7 +224,7 @@ fn streamed_files_survive_fresh_runtime_replace_remove_and_unaligned_chunks() {
 fn module_fields(size: usize, id: u64) -> Vec<u8> {
     let mut b = [0; 100];
     let mut w = cbor::Writer::new(&mut b);
-    w.map(4)
+    w.begin_tagged()
         .uint(1)
         .bytes(b"sample")
         .uint(2)
@@ -227,7 +232,8 @@ fn module_fields(size: usize, id: u64) -> Vec<u8> {
         .uint(8)
         .uint(id)
         .uint(9)
-        .uint(17);
+        .uint(17)
+        .end();
     w.finish().unwrap().to_vec()
 }
 fn module_bytes() -> Vec<u8> {
@@ -240,7 +246,7 @@ fn module_bytes() -> Vec<u8> {
     bytes[4..8].copy_from_slice(&size.to_le_bytes());
     let mut b = [0; 48];
     let mut w = cbor::Writer::new(&mut b);
-    w.map(2).uint(1).text("sample").uint(8).uint(17);
+    w.begin_tagged().uint(1).text("sample").uint(8).uint(17).end();
     let manifest = w.finish().unwrap();
     bytes[44..48].copy_from_slice(&64u32.to_le_bytes());
     bytes[48..52].copy_from_slice(&(manifest.len() as u32).to_le_bytes());
@@ -258,13 +264,14 @@ fn interrupted_module_is_reclaimed_after_reset_and_completed_retry_uses_identity
         let t = hw.stream().unwrap();
         let mut e = [0; 256];
         let mut w = cbor::Writer::new(&mut e);
-        w.map(3)
+        w.begin_tagged()
             .uint(1)
             .uint(44)
             .uint(2)
             .uint(13)
             .uint(5)
-            .raw(&fields);
+            .raw(&fields)
+            .end();
         let e = w.finish().unwrap();
         let id = unsafe { t.open.unwrap()(hw.ctx(), e.as_ptr(), e.len()) };
         assert!(id > 0, "{id} {:?}", d.m.logs());
@@ -318,19 +325,20 @@ fn interrupted_module_is_reclaimed_after_reset_and_completed_retry_uses_identity
 fn log_fields(size: usize, first: u64, count: u16) -> Vec<u8> {
     let mut b = [0; 64];
     let mut w = cbor::Writer::new(&mut b);
-    w.map(3)
+    w.begin_tagged()
         .uint(2)
         .uint(size as u64)
         .uint(10)
         .uint(first)
         .uint(11)
-        .uint(count as u64);
+        .uint(count as u64)
+        .end();
     w.finish().unwrap().to_vec()
 }
 fn seq_field(seq: u64) -> Vec<u8> {
     let mut b = [0; 32];
     let mut w = cbor::Writer::new(&mut b);
-    w.map(1).uint(10).uint(seq);
+    w.begin_tagged().uint(10).uint(seq).end();
     w.finish().unwrap().to_vec()
 }
 #[test]
@@ -352,19 +360,19 @@ fn logs_stream_in_batches_acknowledge_without_erasing_named_files_and_collect() 
             assert_eq!(out[i + 1..i + 1 + n].concat(), data);
             i += 1 + n;
         }
-        assert_eq!(out[i], [0xa0]);
+        assert_eq!(out[i], [0xf4, 0xff]);
         d.call(12, &seq_field(6014), &[], 1);
-        assert_eq!(d.call(11, &seq_field(0), &[], 1), vec![vec![0xa0]]);
+        assert_eq!(d.call(11, &seq_field(0), &[], 1), vec![vec![0xf4, 0xff]]);
         let out = d.call(3, &fields(b"keep", None), &[], 1);
         assert_eq!(out[1..].concat(), vec![0x52; 5001]);
-        d.call(9, &[0xa0], &[], 1); // First victim may be an emptied log page; a second call compacts named data.
-        d.call(9, &[0xa0], &[], 1);
+        d.call(9, &[0xf4, 0xff], &[], 1); // First victim may be an emptied log page; a second call compacts named data.
+        d.call(9, &[0xf4, 0xff], &[], 1);
     }
     {
         let d = Device::open(&path);
         let out = d.call(3, &fields(b"keep", None), &[], 1);
         assert_eq!(out[1..].concat(), vec![0x52; 5001]);
-        let list = d.call(6, &[0xa0], &[], 1);
+        let list = d.call(6, &[0xf4, 0xff], &[], 1);
         assert!(list[0].windows(4).any(|v| v == b"keep"));
     }
     std::fs::remove_file(path).unwrap();
@@ -396,13 +404,14 @@ fn runtime_fields(size: usize, id: u64) -> Vec<u8> {
 fn runtime_fields_version(size: usize, id: u64, version: u64) -> Vec<u8> {
     let mut b = [0; 100];
     let mut w = cbor::Writer::new(&mut b);
-    w.map(3)
+    w.begin_tagged()
         .uint(2)
         .uint(size as u64)
         .uint(8)
         .uint(id)
         .uint(9)
-        .uint(version);
+        .uint(version)
+        .end();
     w.finish().unwrap().to_vec()
 }
 #[test]
@@ -455,15 +464,17 @@ fn usb_front_cleanup_crossing_page_boundary_is_repeatable_and_keeps_back_data() 
         let stream = hw.stream().unwrap();
         let mut request = [0; 64];
         let mut w = cbor::Writer::new(&mut request);
-        w.map(3)
+        w.begin_tagged()
             .uint(1)
             .uint(44)
             .uint(2)
             .uint(15)
             .uint(5)
-            .map(1)
+            .begin_tagged()
             .uint(6)
-            .uint(0);
+            .uint(0)
+            .end()
+            .end();
         let request = w.finish().unwrap();
         assert_eq!(
             unsafe { stream.open.unwrap()(hw.ctx(), request.as_ptr(), request.len()) },
@@ -503,7 +514,7 @@ fn image_remove_reclaims_installed_module() {
         let start = cbor::get_int(&out[0], 6).unwrap().unwrap() as u32;
         let mut b = [0; 32];
         let mut w = cbor::Writer::new(&mut b);
-        w.map(1).uint(6).uint(start as u64);
+        w.begin_tagged().uint(6).uint(start as u64).end();
         let fields = w.finish().unwrap();
         d.call(15, fields, &[], 1);
         let data = std::fs::read(&path).unwrap();
@@ -527,13 +538,14 @@ fn interrupted_file_replacement_keeps_previous_version_after_runtime_restart() {
         let request = fields(b"atomic", Some(40001));
         let mut b = [0; 128];
         let mut w = cbor::Writer::new(&mut b);
-        w.map(3)
+        w.begin_tagged()
             .uint(1)
             .uint(44)
             .uint(2)
             .uint(4)
             .uint(5)
-            .raw(&request);
+            .raw(&request)
+            .end();
         let b = w.finish().unwrap();
         let id = unsafe { t.open.unwrap()(hw.ctx(), b.as_ptr(), b.len()) };
         assert!(id > 0);
@@ -580,13 +592,14 @@ fn file_commit_power_cut_sweep_returns_only_complete_old_or_new_content() {
             let request = fields(b"cut", Some(replacement.len()));
             let mut b = [0; 128];
             let mut w = cbor::Writer::new(&mut b);
-            w.map(3)
+            w.begin_tagged()
                 .uint(1)
                 .uint(44)
                 .uint(2)
                 .uint(4)
                 .uint(5)
-                .raw(&request);
+                .raw(&request)
+                .end();
             let b = w.finish().unwrap();
             let id = unsafe { t.open.unwrap()(hw.ctx(), b.as_ptr(), b.len()) };
             assert!(id > 0);
@@ -694,13 +707,14 @@ fn startup_reclaims_abandoned_image_without_erasing_named_data() {
         let fields = module_fields(bytes.len(), 8181);
         let mut b = [0; 128];
         let mut w = cbor::Writer::new(&mut b);
-        w.map(3)
+        w.begin_tagged()
             .uint(1)
             .uint(44)
             .uint(2)
             .uint(13)
             .uint(5)
-            .raw(&fields);
+            .raw(&fields)
+            .end();
         let b = w.finish().unwrap();
         let id = unsafe { t.open.unwrap()(hw.ctx(), b.as_ptr(), b.len()) };
         assert!(id > 0);
@@ -757,7 +771,7 @@ fn startup_reclaims_dirty_pages_and_rejects_short_module_headers() {
     }
     {
         let d = Device::open(&path);
-        d.call(7, &[0xa0], &[], 1);
+        d.call(7, &[0xf4, 0xff], &[], 1);
     }
     let bytes = std::fs::read(&path).unwrap();
     assert!(bytes[dirty as usize..short as usize + 0x60000]
@@ -796,13 +810,14 @@ fn exhausted_allocator_reads_scale_linearly_through_sixteen_megabytes() {
             let request = fields(b"full", Some(8));
             let mut b = [0; 128];
             let mut w = cbor::Writer::new(&mut b);
-            w.map(3)
+            w.begin_tagged()
                 .uint(1)
                 .uint(44)
                 .uint(2)
                 .uint(4)
                 .uint(5)
-                .raw(&request);
+                .raw(&request)
+                .end();
             let b = w.finish().unwrap();
             let before = d.rt.flash_read_count().unwrap();
             assert_eq!(
@@ -830,13 +845,14 @@ fn collection_is_busy_until_the_writer_releases_its_stream() {
         let request = fields(b"writer", Some(5003));
         let mut b = [0; 128];
         let mut w = cbor::Writer::new(&mut b);
-        w.map(3)
+        w.begin_tagged()
             .uint(1)
             .uint(44)
             .uint(2)
             .uint(4)
             .uint(5)
-            .raw(&request);
+            .raw(&request)
+            .end();
         let b = w.finish().unwrap();
         let id = unsafe { t.open.unwrap()(hw.ctx(), b.as_ptr(), b.len()) };
         assert!(id > 0);
@@ -846,7 +862,7 @@ fn collection_is_busy_until_the_writer_releases_its_stream() {
         assert!(n > 0);
         d.rt.run(100);
         let before = std::fs::read(&path).unwrap();
-        let gc = [0xa3, 1, 0x18, 44, 2, 9, 5, 0xa0];
+        let gc = [0xf4, 1, 44, 2, 9, 5, 0xf4, 0xff, 0xff];
         assert_eq!(
             unsafe { t.open.unwrap()(hw.ctx(), gc.as_ptr(), gc.len()) },
             ERR_BUSY
@@ -937,7 +953,7 @@ fn boot_marker_formatting_recovers_from_power_cuts_and_distinguishes_fresh_from_
                     let out = d.call(3, &fields(b"keep", None), &[], 1);
                     assert_eq!(out[1..].concat(), b"persist");
                 } else {
-                    let out = d.call(6, &[0xa0], &[], 1);
+                    let out = d.call(6, &[0xf4, 0xff], &[], 1);
                     assert!(!out.concat().windows(4).any(|w| w == b"keep"));
                 }
             }
@@ -1008,7 +1024,7 @@ fn streamed_front_runtime_has_completed_marker_and_enables_existing_second_image
             d.rt.state_mut().running_flash = Some((0x3c0000, 0x30000));
             let mut b = [0; 64];
             let mut w = cbor::Writer::new(&mut b);
-            w.map(4)
+            w.begin_tagged()
                 .uint(2)
                 .uint(image.len() as u64)
                 .uint(8)
@@ -1016,7 +1032,8 @@ fn streamed_front_runtime_has_completed_marker_and_enables_existing_second_image
                 .uint(9)
                 .uint(17)
                 .uint(12)
-                .boolean(true);
+                .boolean(true)
+                .end();
             let out = d.call(14, w.finish().unwrap(), &image, 997);
             assert_eq!(cbor::get_int(&out[0], 1).unwrap(), Some(17));
         }
@@ -1086,7 +1103,7 @@ fn interrupted_upload_reuses_ram_allocation_and_excludes_it_from_other_writes() 
     let bytes = module_bytes();
     {
         let d = Device::open(&path);
-        let before = d.call(8, &[0xa0], &[], 1);
+        let before = d.call(8, &[0xf4, 0xff], &[], 1);
         let free = cbor::get_int(&before[0], 1).unwrap().unwrap();
         d.interrupt_image(13, &module_fields(bytes.len(), 9191), &bytes);
         let pending = std::fs::read(&path).unwrap();
@@ -1094,7 +1111,7 @@ fn interrupted_upload_reuses_ram_allocation_and_excludes_it_from_other_writes() 
             .step_by(65536)
             .find(|p| pending[*p] == 0x4f)
             .unwrap();
-        let info = d.call(8, &[0xa0], &[], 1);
+        let info = d.call(8, &[0xf4, 0xff], &[], 1);
         assert_eq!(cbor::get_int(&info[0], 1).unwrap(), Some(free - 2));
         assert_eq!(cbor::get_int(&info[0], 2).unwrap(), Some(0));
         d.call(4, &fields(b"other", Some(7)), b"persist", 3);
@@ -1171,11 +1188,11 @@ fn collection_reclaims_eleven_deleted_pages_and_keeps_live_file() {
             d.call(4, &fields(b"dead", Some(60001)), &vec![value; 60001], 997);
             d.call(5, &fields(b"dead", None), &[], 1);
         }
-        let before = d.call(8, &[0xa0], &[], 1);
+        let before = d.call(8, &[0xf4, 0xff], &[], 1);
         let before = cbor::get_int(&before[0], 1).unwrap().unwrap();
         for count in 1..=11 {
-            d.call(9, &[0xa0], &[], 1);
-            let after = d.call(8, &[0xa0], &[], 1);
+            d.call(9, &[0xf4, 0xff], &[], 1);
+            let after = d.call(8, &[0xf4, 0xff], &[], 1);
             assert_eq!(cbor::get_int(&after[0], 1).unwrap(), Some(before + count),
                 "each collection must return one deleted file page to the allocator");
         }
@@ -1199,11 +1216,11 @@ async fn tcp_collection_reclaims_deleted_large_file_page() {
         let d = Device::open(&path);
         d.call(4, &fields(b"dead", Some(60001)), &vec![0x31; 60001], 997);
         d.call(5, &fields(b"dead", None), &[], 1);
-        let before = d.call(8, &[0xa0], &[], 1);
+        let before = d.call(8, &[0xf4, 0xff], &[], 1);
         let ports = d.m.listen_network(IpAddr::V4(Ipv4Addr::LOCALHOST), 0).await.unwrap();
         let client = async {
             let mut socket = TcpStream::connect(ports.stream.unwrap()).await.unwrap();
-            socket.write_all(&[0xa4, 1, 0x18, 44, 2, 9, 3, 1, 5, 0xa0]).await.unwrap();
+            socket.write_all(&[0xf4, 1, 44, 2, 9, 3, 1, 5, 0xf4, 0xff, 0xff]).await.unwrap();
             // dmesh-cli uses the declared zero body length, without a half-close.
             let mut response = Vec::new();
             socket.read_to_end(&mut response).await.unwrap();
@@ -1213,7 +1230,7 @@ async fn tcp_collection_reclaims_deleted_large_file_page() {
             _ = d.rt.run_realtime(Duration::from_secs(45)) => panic!("TCP collect timed out; ended={} logs={:?} data_pages={:?}", d.m.ended(), d.m.logs(), data_pages(&path)),
             _ = client => {}
         }
-        let after = d.call(8, &[0xa0], &[], 1);
+        let after = d.call(8, &[0xf4, 0xff], &[], 1);
         assert_eq!(cbor::get_int(&after[0], 1).unwrap(),
             cbor::get_int(&before[0], 1).unwrap().map(|n| n + 1),
             "TCP collection must complete the erase before replying");
@@ -1224,7 +1241,7 @@ async fn tcp_collection_reclaims_deleted_large_file_page() {
 fn collect_request(bytes: u32, full: bool, erase: bool) -> Vec<u8> {
     let mut b = [0; 32];
     let mut w = cbor::Writer::new(&mut b);
-    w.map(3).uint(2).uint(bytes as u64).uint(3).boolean(full).uint(4).boolean(erase);
+    w.begin_tagged().uint(2).uint(bytes as u64).uint(3).boolean(full).uint(4).boolean(erase).end();
     w.finish().unwrap().to_vec()
 }
 
@@ -1337,14 +1354,14 @@ fn image_inventory_pages_report_actual_sizes_and_do_not_change_flash() {
         let offset = cbor::get_int(&upload[0], 6).unwrap().unwrap() as u32;
         let mut slots = [0; 80];
         let mut w = cbor::Writer::new(&mut slots);
-        w.array(1).map(4).uint(1).text("sample").uint(2).uint(55)
-            .uint(4).boolean(true).uint(12).uint(((0x10000 + offset) / 65536) as u64);
+        w.array().begin_tagged().uint(1).text("sample").uint(2).uint(55)
+            .uint(4).boolean(true).uint(12).uint(((0x10000 + offset) / 65536) as u64).end().end();
         d.rt.state_mut().modules_cbor = w.finish().unwrap().to_vec();
         let snapshot = std::fs::read(&path).unwrap();
-        let listed = d.call(23, &[0xa0], &[], 1);
+        let listed = d.call(23, &[0xf4, 0xff], &[], 1);
         assert_eq!(listed.len(), 1);
         let mut entries = cbor::get(&listed[0], 1).unwrap().unwrap();
-        assert!(matches!(entries.next(), Some(cbor::Item::Array(1))));
+        assert!(matches!(entries.next(), Some(cbor::Item::BeginList)));
         let item = entries.rest();
         assert_eq!(cbor::get_int(item, 3).unwrap(), Some(17));
         assert_eq!(cbor::get_int(item, 4).unwrap(), Some(module.len() as i64));
@@ -1354,7 +1371,7 @@ fn image_inventory_pages_report_actual_sizes_and_do_not_change_flash() {
         let cursor = cbor::get_int(&listed[0], 2).unwrap().unwrap();
         assert_eq!(cursor, offset + 131072);
         let mut b = [0; 16];
-        let mut w = cbor::Writer::new(&mut b);w.map(1).uint(6).uint(cursor as u64);
+        let mut w = cbor::Writer::new(&mut b);w.begin_tagged().uint(6).uint(cursor as u64).end();
         let end = d.call(23, w.finish().unwrap(), &[], 1);
         assert_eq!(cbor::get_int(&end[0], 2).unwrap(), Some(0));
         assert_eq!(std::fs::read(&path).unwrap(), snapshot, "inventory is strictly read-only");
@@ -1369,14 +1386,14 @@ fn file_supplied_versions_and_automatic_increments_are_monotonic() {
         let d=Device::open(&path);
         let versioned=|name:&[u8],size:u32,version:u32|{
             let mut b=[0;64];let mut w=cbor::Writer::new(&mut b);
-            w.map(3).uint(1).bytes(name).uint(2).uint(size as u64).uint(9).uint(version as u64);w.finish().unwrap().to_vec()
+            w.begin_tagged().uint(1).bytes(name).uint(2).uint(size as u64).uint(9).uint(version as u64).end();w.finish().unwrap().to_vec()
         };
         let out=d.call(4,&versioned(b"epoch",3,42),b"one",3);assert_eq!(cbor::get_int(&out[0],1).unwrap(),Some(42));
         let out=d.call(4,&fields(b"epoch",Some(3)),b"two",3);assert_eq!(cbor::get_int(&out[0],1).unwrap(),Some(43));
         let out=d.call(4,&versioned(b"epoch",3,900),b"new",3);assert_eq!(cbor::get_int(&out[0],1).unwrap(),Some(900));
         let rejected=|fields:&[u8]| {
             let hw=unsafe{Hw::new(d.p.host())}.unwrap();let stream=hw.stream().unwrap();
-            let mut b=[0;128];let mut w=cbor::Writer::new(&mut b);w.map(3).uint(1).uint(44).uint(2).uint(4).uint(5).raw(fields);let b=w.finish().unwrap();
+            let mut b=[0;128];let mut w=cbor::Writer::new(&mut b);w.begin_tagged().uint(1).uint(44).uint(2).uint(4).uint(5).raw(fields).end();let b=w.finish().unwrap();
             unsafe{stream.open.unwrap()(hw.ctx(),b.as_ptr(),b.len())}
         };
         let snapshot=std::fs::read(&path).unwrap();

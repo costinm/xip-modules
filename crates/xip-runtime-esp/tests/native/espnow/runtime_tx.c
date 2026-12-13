@@ -52,13 +52,21 @@ void test_runtime_ownership(void) {
         assert(port_bind(&sender) == XIP_OK && port_bind(&sender) == XIP_OK);
         unsigned held = 0;
         for (unsigned i = 0; i < XIP_PORTS_MAX; i++) held += ports[i].port != 0;
-        assert(held == 1); /* repeated bind is idempotent, not duplicate fan-out */
-        assert(port_bind(&provider) == XIP_ERR_BUSY);
+        assert(held == 1); /* repeated bind by the same component is idempotent */
+        assert(port_bind(&provider) == XIP_OK && port_bind(&provider) == XIP_OK);
+        held = 0;
+        for (unsigned i = 0; i < XIP_PORTS_MAX; i++) held += ports[i].port != 0;
+        assert(held == 2); /* shared fan-out allows distinct components on one port */
         serial_release(&provider);
-        assert(ports[0].component == sender.component); /* another owner cannot release it */
+        held = 0;
+        for (unsigned i = 0; i < XIP_PORTS_MAX; i++) held += ports[i].port != 0;
+        assert(held == 1);
+        serial_release(&provider);
+        assert(ports[0].component == sender.component && ports[0].port == sender.port); /* another owner cannot release it */
         serial_release(&sender);
-        assert(port_bind(&provider) == XIP_OK);
-        serial_release(&provider);
+        held = 0;
+        for (unsigned i = 0; i < XIP_PORTS_MAX; i++) held += ports[i].port != 0;
+        assert(held == 0);
     }
     pool=xip_pool_create(3,XIP_PKT_SLOT_MIN);assert(pool);xip_pool_prepare_rx(pool);
     link=(link_t){.used=true,.provider=XIP_LINK_NATIVE,.tx=native_tx};

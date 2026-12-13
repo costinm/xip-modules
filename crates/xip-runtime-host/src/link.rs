@@ -348,7 +348,8 @@ pub(crate) fn send(sh: &Shared, me: &Rc<Inst>, pkt: u32, len: usize, dst: u32, c
             let at = unsafe { std::slice::from_raw_parts_mut(sh.pool.slot(slot).add(e.start as usize), len) };
             let failed = crate::envelope::is_error(at);
             let head = crate::envelope::head(p.component, p.method, p.id, failed.unwrap_or(0));
-            if len + head.len() > PKT_MAX as usize || e.start as usize + len + head.len() > sh.pool.slot_size() as usize {
+            let tail = usize::from(failed.is_none());
+            if len + head.len() + tail > PKT_MAX as usize || e.start as usize + len + head.len() + tail > sh.pool.slot_size() as usize {
                 if !more {
                     me.st.borrow_mut().env.done(&p);
                 }
@@ -359,8 +360,11 @@ pub(crate) fn send(sh: &Shared, me: &Rc<Inst>, pkt: u32, len: usize, dst: u32, c
                 let base = sh.pool.slot(slot).add(e.start as usize);
                 std::ptr::copy(base, base.add(head.len()), len);
                 std::ptr::copy_nonoverlapping(head.as_ptr(), base, head.len());
+                if failed.is_none() {
+                    *base.add(head.len() + len) = 0xff;
+                }
             }
-            (if failed.is_some() { head.len() } else { len + head.len() }, head.len())
+            (if failed.is_some() { head.len() } else { len + head.len() + 1 }, head.len())
         }
         None => (len, 0),
     };
@@ -532,6 +536,10 @@ fn quic_common_rx(sh: &Shared, addr: u32, slot: i32, start: u16, len: u16, sourc
     match class {
         QuicClass::NotQuic => {
             stat(|s| &mut s.declined);
+            if name == "udp" {
+                sh.pool.release(slot);
+                return true;
+            }
             return false;
         }
         QuicClass::Malformed => {
@@ -598,6 +606,8 @@ fn quic_common_rx(sh: &Shared, addr: u32, slot: i32, start: u16, len: u16, sourc
         sh.pool.release(slot);
         return true;
     }
+    // Retain 0x444d_0002 CBOR datagrams (encryption planned separately): on ESP32 they have lower overhead and
+    // are simpler than QUIC datagrams inside a framed QUIC payload.
     if h.version != quic::VERSION_CBOR {
         if quic_module_offer(sh, addr, slot, start, len, source, signal, time_us) {
             return true;
@@ -637,7 +647,8 @@ fn quic_common_rx(sh: &Shared, addr: u32, slot: i32, start: u16, len: u16, sourc
             stat(|s|&mut s.long_cbor_no_target);
             if let Some(id)=_id {
                 if let Some(mut reply)=quic::long_build(quic::VERSION_CBOR,&h.scid,&h.dcid){
-                    reply.extend(crate::envelope::head(component,_method,id,error));
+                    let err = if error < 0 { error } else { ERR_NOTFOUND };
+                    reply.extend(crate::envelope::head(component,_method,id,err));
                     if reply.len()<=PKT_MAX as usize {
                         unsafe{std::ptr::copy_nonoverlapping(reply.as_ptr(),sh.pool.slot(slot).add(start as usize),reply.len());}
                         if link_tx(sh,addr,slot,start,reply.len() as u16,source,0,0,0)==0{return true;}
@@ -667,7 +678,7 @@ fn quic_common_rx(sh: &Shared, addr: u32, slot: i32, start: u16, len: u16, sourc
 fn quic_reply_prefix(sh: &Shared, dst: u32, token: u64, slot: i32, start: u16, len: usize) -> Result<Option<(u16, u16, u64)>, i32> {
     // the answer must carry the request's id (field 3; absent = 0)
     let payload = unsafe { std::slice::from_raw_parts(sh.pool.slot(slot).add(start as usize), len) };
-    let id = xip_abi::cbor::get_int(payload, 3).ok().flatten().filter(|i| *i >= 0).unwrap_or(0) as u64;
+    let id = fval::compat::get_int(payload, 3).ok().flatten().filter(|i| *i >= 0).unwrap_or(0) as u64;
     let now_ms = sh.st.borrow().now;
     let header = {
         let links = sh.links.borrow();

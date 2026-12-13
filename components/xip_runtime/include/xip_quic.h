@@ -26,10 +26,13 @@ extern "C" {
 #define XIP_QUIC_CID_MAX 20                      /* the longest connection ID (RFC 9000) kept in tables */
 #define XIP_QUIC_TABLE_MAX 64                    /* entries of the relay table (about 16 relays are expected per device; it starts at 4 and doubles) */
 #define XIP_QUIC_VERSION_DMESH 0x444d0001u       /* quic-lite: Initial / PathOpen / PathOpenAck long packets */
-#define XIP_QUIC_VERSION_CBOR 0x444d0002u        /* "CBOR datagram": after the SCID comes the CBOR envelope {1: component, 2: method, 3: id, 5: fields} */
+/* "CBOR datagram": after the SCID comes the CBOR envelope {1: component, 2: method, 3: id, 5: fields}.
+ * Kept intentionally (with encryption planned separately) because on ESP32 these direct datagrams have lower
+ * overhead and are simpler than QUIC datagrams inside a framed QUIC payload. */
+#define XIP_QUIC_VERSION_CBOR 0x444d0002u
 
 typedef enum {
-    XIP_QUIC_NOT_QUIC = 0,       /* empty, or the fixed bit (0x40) is clear: not a QUIC packet; routing goes on */
+    XIP_QUIC_NOT_QUIC = 0,       /* empty or the fixed bit (0x40) is clear: not a QUIC packet */
     XIP_QUIC_MALFORMED,          /* looks like QUIC but a header is truncated or a length is invalid */
     XIP_QUIC_SHORT,
     XIP_QUIC_LONG,

@@ -4,6 +4,10 @@
 # default $HOME/opt/esp-dev; env.sh puts its bin/ on PATH).
 #   scripts/esp-deps.sh host                      only the host tools
 #   scripts/esp-deps.sh dmesh                     also the DMesh and ssh-mesh tools
+#   scripts/esp-deps.sh sim                       QEMU RISC-V 32 simulation tools ($SIM_DEV)
+#   scripts/esp-deps.sh gpu                       Vulkan, Mesa Lavapipe oracle, validation layers ($GPU_DEV)
+#   scripts/esp-deps.sh wasm                      nightly Rust + rust-src + wasm32/rv32/thumb targets ($WASM_DEV)
+#   scripts/esp-deps.sh verify                    sim + gpu + wasm host verification dependencies
 #   scripts/esp-deps.sh --bootstrap-from-network  imperative upstream git clone + espup fallback
 set -euo pipefail
 
@@ -11,10 +15,13 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 . "$REPO_ROOT/env.sh"
 ESP_ROOT="$XIP_ESP_ROOT"
 DEPS="$ESP_DEV"
+SIM_OUT="$SIM_DEV"
+GPU_OUT="$GPU_DEV"
+WASM_OUT="$WASM_DEV"
 IDF_VERSION="v6.0.2"
 JOBS="${ESP_IDF_GIT_JOBS:-8}"
 export NIX_CONFIG="${NIX_CONFIG:-experimental-features = nix-command flakes}"
-mkdir -p "$(dirname "$DEPS")" "$(dirname "$ESP_ROOT")"
+mkdir -p "$(dirname "$DEPS")" "$(dirname "$ESP_ROOT")" "$(dirname "$SIM_OUT")" "$(dirname "$GPU_OUT")" "$(dirname "$WASM_OUT")"
 
 NIX_BIN="$(command -v nix || true)"
 if [[ -z "$NIX_BIN" && -x /nix/var/nix/profiles/default/bin/nix ]]; then
@@ -32,17 +39,51 @@ if [[ ${1:-} != --bootstrap-from-network ]] && [[ -n "$NIX_BIN" ]]; then
         fi
         [[ -d ${SSH_MESH_DIR:-} ]] && over+=(--override-input ssh-mesh "git+file://$(readlink -f "$SSH_MESH_DIR")")
     fi
-    # the flake of this checkout (tracked files; a `path:` reference would copy the whole target/ tree into the store)
-    "$NIX_BIN" build "${over[@]}" --out-link "$DEPS" "$REPO_ROOT#esp-dev"
-    if [[ ${1:-} == dmesh ]]; then
-        "$NIX_BIN" build "${over[@]}" --out-link "$ESP_DEV-dmesh" "$REPO_ROOT#dmesh"
-        echo "DMesh tools ready: $ESP_DEV-dmesh/bin (dmesh-cli, lmesh, mesh, ...)"
-        exit 0
-    fi
-    if [[ ${1:-} == host ]]; then
-        echo "Host tools ready: $DEPS"
-        exit 0
-    fi
+    case "${1:-}" in
+        dmesh)
+            "$NIX_BIN" build "${over[@]}" --out-link "$DEPS" "$REPO_ROOT#esp-dev"
+            "$NIX_BIN" build "${over[@]}" --out-link "$ESP_DEV-dmesh" "$REPO_ROOT#dmesh"
+            echo "DMesh tools ready: $ESP_DEV-dmesh/bin (dmesh-cli, lmesh, mesh, ...)"
+            exit 0
+            ;;
+        host)
+            "$NIX_BIN" build "${over[@]}" --out-link "$DEPS" "$REPO_ROOT#esp-dev"
+            echo "Host tools ready: $DEPS"
+            exit 0
+            ;;
+        sim)
+            "$NIX_BIN" build "${over[@]}" --out-link "$SIM_OUT" "$REPO_ROOT#sim-dev"
+            echo "Simulation tools ready: $SIM_OUT (qemu-system-riscv32)"
+            exit 0
+            ;;
+        gpu)
+            "$NIX_BIN" build "${over[@]}" --out-link "$GPU_OUT" "$REPO_ROOT#gpu-dev"
+            echo "GPU tools ready: $GPU_OUT (Lavapipe ICD/validation layers remain opt-in)"
+            exit 0
+            ;;
+        wasm)
+            "$NIX_BIN" build "${over[@]}" --out-link "$WASM_OUT" "$REPO_ROOT#wasm-dev"
+            echo "Wasm/no_std embedded Rust tools ready: $WASM_OUT"
+            exit 0
+            ;;
+        verify)
+            "$NIX_BIN" build "${over[@]}" --out-link "$SIM_OUT" "$REPO_ROOT#sim-dev"
+            "$NIX_BIN" build "${over[@]}" --out-link "$GPU_OUT" "$REPO_ROOT#gpu-dev"
+            "$NIX_BIN" build "${over[@]}" --out-link "$WASM_OUT" "$REPO_ROOT#wasm-dev"
+            echo "Verification tools ready: $SIM_OUT, $GPU_OUT, $WASM_OUT"
+            exit 0
+            ;;
+        "")
+            "$NIX_BIN" build "${over[@]}" --out-link "$DEPS" "$REPO_ROOT#esp-dev"
+            "$NIX_BIN" build "${over[@]}" --out-link "$SIM_OUT" "$REPO_ROOT#sim-dev"
+            "$NIX_BIN" build "${over[@]}" --out-link "$GPU_OUT" "$REPO_ROOT#gpu-dev"
+            "$NIX_BIN" build "${over[@]}" --out-link "$WASM_OUT" "$REPO_ROOT#wasm-dev"
+            ;;
+        *)
+            echo "usage: scripts/esp-deps.sh [host|dmesh|sim|gpu|wasm|verify|--bootstrap-from-network]" >&2
+            exit 2
+            ;;
+    esac
     if [[ -L "$ESP_ROOT" ]] && [[ "$(readlink "$ESP_ROOT")" != /nix/store/* ]]; then
         rm -f "$ESP_ROOT"
     fi

@@ -130,7 +130,8 @@ dependencies = [
 name = "dmesh-discovery"
 version = "0.1.0"
 dependencies = [
- "mesh-api",
+ "frpc",
+ "fval",
  "sha2 0.11.1",
 ]
 
@@ -174,7 +175,8 @@ version = "0.1.0"
 dependencies = [
  "dmesh-discovery",
  "esp-mod-nan",
- "mesh-api",
+ "frpc",
+ "fval",
  "p256",
  "sha2 0.10.9",
  "xip-abi",
@@ -184,6 +186,7 @@ dependencies = [
 name = "esp-mod-nan"
 version = "0.1.0"
 dependencies = [
+ "fval",
  "xip-abi",
 ]
 
@@ -196,6 +199,17 @@ dependencies = [
  "rand_core",
  "subtle",
 ]
+
+[[package]]
+name = "frpc"
+version = "0.1.0"
+dependencies = [
+ "fval",
+]
+
+[[package]]
+name = "fval"
+version = "0.1.0"
 
 [[package]]
 name = "generic-array"
@@ -253,10 +267,6 @@ name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
-
-[[package]]
-name = "mesh-api"
-version = "0.1.0"
 
 [[package]]
 name = "p256"
@@ -401,7 +411,8 @@ checksum = "ccf3ec651a847eb01de73ccad15eb7d99f80485de043efb2f370cd654f4ea44b"
 name = "xip-abi"
 version = "0.1.0"
 dependencies = [
- "mesh-api",
+ "frpc",
+ "fval",
 ]
 
 [[package]]
@@ -409,3 +420,47 @@ name = "zeroize"
 version = "1.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e13084392c5e4bc371903e2935a5eaeed24905a7511356b883835e18a78f6879"
+
+[[patch.unused]]
+name = "mesh"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "quic-base"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "quic-link"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "quic-mux"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "quic-relay"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "quic-tools"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "dmesh-rawnan"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "mesh-uart"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "uart-codec"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "fval-convert"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "fval-schema"
+version = "0.1.0"

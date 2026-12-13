@@ -1,7 +1,7 @@
 //! The wasm3 interpreter as a C module (`modules/mod_wasm3`, compiled in by `crates/wasm3-c`), run by the host runtime as a natively
 //! linked handler: the module the device runs, on the host first. A request carries a small wasm app, not aligned to anything; the
 //! module answers `{1: result?, 2: logged text or error?, 3: status}` (0 ok, 1 not loadable, 2 trapped, 3 bad request).
-use xip_abi::cbor;
+use fval::compat as cbor;
 use xip_abi::*;
 use xip_runtime_host::{Config, Instance, Runtime};
 
@@ -35,14 +35,16 @@ struct Answer {
 fn run_with(m: &Instance, wasm: &[u8], export: Option<&str>, args: &[i64], cap: Option<u64>) -> Answer {
     let mut buf = [0u8; 4096];
     let mut w = cbor::Writer::new(&mut buf);
-    w.map(1 + export.is_some() as usize + (!args.is_empty()) as usize + cap.is_some() as usize);
+    w.begin_tagged();
     w.uint(1).bytes(wasm);
     if let Some(e) = export { w.uint(2).text(e); }
     if !args.is_empty() {
-        w.uint(3).array(args.len());
+        w.uint(3).array();
         for a in args { w.int(*a); }
+        w.end();
     }
     if let Some(c) = cap { w.uint(4).uint(c); }
+    w.end();
     let request = w.finish().unwrap().to_vec();
     let answer = m.request(51, 1, &request).expect("request");
     Answer {

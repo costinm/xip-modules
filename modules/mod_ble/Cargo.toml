@@ -11,6 +11,7 @@ publish = false
 
 [dependencies]
 xip-abi = { path = "../../crates/xip-abi", features = ["global-alloc"] }
+fval = { git = "https://github.com/costinm/fval", default-features = false }
 
 [package.metadata]
 # Options for tools/mkmod.py (scripts/build.sh). No port: requests arrive as 0x444d0002 datagrams (PPP port 0xf7), and other modules use the `ble` table.

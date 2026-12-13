@@ -8,7 +8,7 @@
 //! Any config field in a request replaces the module's current value for the rest of the session.
 
 use crate::config::{field_id, LoraConfig};
-use xip_abi::cbor::{Item, Reader};
+use fval::compat::{Item, Reader};
 
 pub const MAX_PAYLOAD: usize = 255;
 
@@ -56,9 +56,9 @@ fn number(s: &[u8]) -> Option<i64> {
 pub fn apply_fields(map: &[u8], config: &mut LoraConfig, payload: &mut [u8; MAX_PAYLOAD]) -> Result<usize, i32> {
     if map.is_empty() { return Ok(0) }
     let mut r = Reader::new(map);
-    let Some(Item::Map(count)) = r.next() else { return Err(-1) };
+    if !matches!(r.next(), Some(Item::BeginMap | Item::BeginTagged)) { return Err(-1); }
     let mut data_len = 0usize;
-    for _ in 0..count {
+    while !r.at_end() {
         let Some(Item::Uint(key)) = r.next() else { return Err(-1) };
         match (key, r.next().ok_or(-1)?) {
             (31, Item::Bytes(b)) => {
@@ -80,17 +80,17 @@ pub fn parse_start(request: &[u8], config: &mut LoraConfig, payload: &mut [u8; M
     while let [first, rest @ ..] = trimmed { if *first == b' ' || *first == 0 { trimmed = rest } else { break } }
     while let [rest @ .., last] = trimmed { if *last == b' ' || *last == 0 || *last == b'\n' { trimmed = rest } else { break } }
     if trimmed.is_empty() { return Ok((OP_PROBE, 0)) }
-    if trimmed[0] & 0xe0 == 0xa0 { parse_cbor(trimmed, config, payload) } else { parse_text(trimmed, config, payload) }
+    if matches!(trimmed[0], 0xf3 | 0xf4) { parse_cbor(trimmed, config, payload) } else { parse_text(trimmed, config, payload) }
 }
 
 fn parse_cbor(request: &[u8], config: &mut LoraConfig, payload: &mut [u8; MAX_PAYLOAD]) -> Result<(u8, usize), i32> {
     let mut r = Reader::new(request);
-    let Some(Item::Map(count)) = r.next() else { return Err(-1) };
+    if !matches!(r.next(), Some(Item::BeginMap | Item::BeginTagged)) { return Err(-1); }
     let (mut op, mut data_len) = (0u8, 0usize);
-    for _ in 0..count {
+    while !r.at_end() {
         let Some(Item::Uint(key)) = r.next() else { return Err(-1) };
         match (key, r.next().ok_or(-1)?) {
-            (0, Item::Text(t)) => op = op_from_name(t).ok_or(-2)?,
+            (0, Item::Bytes(t)) => op = op_from_name(t).ok_or(-2)?,
             (31, Item::Bytes(b)) => {
                 if b.len() > MAX_PAYLOAD { return Err(-1) }
                 payload[..b.len()].copy_from_slice(b);

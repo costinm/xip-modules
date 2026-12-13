@@ -1,6 +1,6 @@
 //! Optional, activation-owned diagnostics. No counters/ring exist when disabled.
 use crate::runtime::protocol::Plan;
-use xip_abi::cbor::Writer;
+use fval::compat::Writer;
 const SAMPLES: usize = 8;
 #[derive(Clone, Copy, Default)]
 pub struct Capture {
@@ -199,7 +199,7 @@ impl Stats {
     /// The tracking request handler serializes optional diagnostics for the caller.
     pub fn encode(&self, out: &mut [u8]) -> usize {
         let mut w = Writer::new(out);
-        w.map(17)
+        w.map()
             .uint(1)
             .boolean(true)
             .uint(2)
@@ -236,10 +236,10 @@ impl Stats {
         } else {
             w.null();
         }
-        w.uint(7).array(self.count);
+        w.uint(7).array();
         for n in 0..self.count {
             let c = &self.samples[(self.next + SAMPLES - self.count + n) % SAMPLES];
-            w.map(14)
+            w.begin_tagged()
                 .uint(1)
                 .uint(c.called)
                 .uint(2)
@@ -267,8 +267,10 @@ impl Stats {
                 .uint(13)
                 .boolean(c.acquiring)
                 .uint(14)
-                .uint(c.tsf);
+                .uint(c.tsf)
+                .end();
         }
+        w.end().end();
         w.finish().map_or(0, |b| b.len())
     }
 }

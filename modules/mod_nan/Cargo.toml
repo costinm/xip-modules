@@ -11,9 +11,10 @@ publish = false
 
 [dependencies]
 xip-abi = { path = "../../crates/xip-abi" }
+fval = { git = "https://github.com/costinm/fval", default-features = false }
 dmesh-discovery = { optional = true, git = "https://github.com/costinm/dmesh", default-features = false }
 dmesh-rawnan = { optional = true, git = "https://github.com/costinm/dmesh", default-features = false }
-mesh-api = { optional = true, git = "https://github.com/costinm/ssh-mesh", default-features = false }
+frpc = { optional = true, git = "https://github.com/costinm/fval", default-features = false }
 
 [dev-dependencies]
 sha2 = "0.10"
@@ -25,7 +26,7 @@ mkmod = "--name nan --tag 46 --stack 12288 --state 128 --port 246 --autostart --
 
 [features]
 default = ["runtime"]
-runtime = ["dep:dmesh-discovery", "dep:dmesh-rawnan", "dep:mesh-api"]
+runtime = ["dep:dmesh-discovery", "dep:dmesh-rawnan", "dep:frpc"]
 # Select with default-features = false; excludes implementation and radio dependencies.
 api-only = []
 flat-image = ["runtime", "xip-abi/global-alloc"]

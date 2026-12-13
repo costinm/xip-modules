@@ -18,15 +18,14 @@ use common::mux_test::{
     connect_mux_client, mux_exchange, mux_probe,
 };
 use quic_tools::{ProbeResponseReader, encode_probe_handler_request};
-use quic_base::wire::StreamPacketPlan;
 use quic_link::{
     AssocConfig, CongestionMode, ConnectionId, LinkFraming, LinkId, LinkProfile, LinkTxOutcome,
     QuicLinkAssoc, SingleStreamCallbacks, SingleStreamConfig, SingleStreamEndpoint,
+    TLS_RECORD_HEADER_LEN, decode_tls_record_header, encode_tls_record_header,
     flow::{RxOutcome as LinkRxOutcome, StreamPriority},
     link::OWNER_ASSOC,
-    pool::{PacketPool as LinkPacketPool, PoolPacket as LinkPoolPacket, StaticPacketLease, StaticPacketPool},
+    pool::{PacketPool as LinkPacketPool, PoolPacket as LinkPoolPacket, StaticPacketLease, StaticPool},
     streams::{RxStreamChunk as LinkRxStreamChunk, TxStreamData as LinkTxStreamData},
-    wire::plan_short_header_stream_packet,
 };
 use quic_mux::{
     AssociationBrokenReason, AssociationId, MuxCallbacks, MuxLimits, QuicMux, RxMeta,
@@ -39,7 +38,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -49,7 +48,8 @@ use tokio::{
     net::TcpStream,
     sync::mpsc,
 };
-use xip_abi::{PKT_MAX, cbor};
+use fval::compat as cbor;
+use xip_abi::{PKT_MAX};
 use xip_runtime_host::{Config, Instance, NativeTx, Runtime, flash::FlashFile};
 
 static NEXT_FLASH_ID: AtomicU64 = AtomicU64::new(1);
@@ -124,12 +124,12 @@ fn attach_flash_and_load_modules(
 fn encode_flash_write_header(name: &[u8], size: usize, req_id: u64) -> Vec<u8> {
     let mut fbuf = [0u8; 64];
     let mut fw = cbor::Writer::new(&mut fbuf);
-    fw.map(2).uint(1).bytes(name).uint(2).uint(size as u64);
+    fw.begin_tagged().uint(1).bytes(name).uint(2).uint(size as u64).end();
     let fields = fw.finish().unwrap();
 
     let mut ebuf = [0u8; 128];
     let mut ew = cbor::Writer::new(&mut ebuf);
-    ew.map(4)
+    ew.begin_tagged()
         .uint(1)
         .uint(44)
         .uint(2)
@@ -137,19 +137,20 @@ fn encode_flash_write_header(name: &[u8], size: usize, req_id: u64) -> Vec<u8> {
         .uint(3)
         .uint(req_id)
         .uint(5)
-        .raw(fields);
+        .raw(fields)
+        .end();
     ew.finish().unwrap().to_vec()
 }
 
 fn encode_flash_read_header(name: &[u8], req_id: u64) -> Vec<u8> {
     let mut fbuf = [0u8; 64];
     let mut fw = cbor::Writer::new(&mut fbuf);
-    fw.map(1).uint(1).bytes(name);
+    fw.begin_tagged().uint(1).bytes(name).end();
     let fields = fw.finish().unwrap();
 
     let mut ebuf = [0u8; 128];
     let mut ew = cbor::Writer::new(&mut ebuf);
-    ew.map(4)
+    ew.begin_tagged()
         .uint(1)
         .uint(44)
         .uint(2)
@@ -157,7 +158,8 @@ fn encode_flash_read_header(name: &[u8], req_id: u64) -> Vec<u8> {
         .uint(3)
         .uint(req_id)
         .uint(5)
-        .raw(fields);
+        .raw(fields)
+        .end();
     ew.finish().unwrap().to_vec()
 }
 
@@ -217,7 +219,7 @@ impl<P: LinkPoolPacket> SingleStreamCallbacks<P> for QlinkClientCollector {
 }
 
 struct QlinkHostClient {
-    endpoint: SingleStreamEndpoint<&'static StaticPacketPool<32>>,
+    endpoint: SingleStreamEndpoint<&'static StaticPool<32>>,
     link_id: LinkId,
     link_name: &'static str,
     token: u64,
@@ -227,8 +229,8 @@ struct QlinkHostClient {
 
 impl QlinkHostClient {
     fn new(link_name: &'static str, token: u64, mtu: usize) -> Self {
-        let pool_ref: &'static StaticPacketPool<32> =
-            Box::leak(Box::new(StaticPacketPool::<32>::new()));
+        let pool_ref: &'static StaticPool<32> =
+            Box::leak(Box::new(StaticPool::<32>::new()));
         let cid = ConnectionId::new(1).unwrap();
         let cfg = SingleStreamConfig {
             stream_id: StreamId(0),
@@ -519,8 +521,8 @@ impl<P: LinkPoolPacket> MuxCallbacks<P> for Quic2ClientRx {
 }
 
 struct Quic2LinkHostClient {
-    pool_ref: &'static StaticPacketPool<32>,
-    mux: QuicMux<&'static StaticPacketPool<32>>,
+    pool_ref: &'static StaticPool<32>,
+    mux: QuicMux<&'static StaticPool<32>>,
     assoc: QuicLinkAssoc<StaticPacketLease<'static, 32>>,
     link_id: LinkId,
     link_name: &'static str,
@@ -530,8 +532,8 @@ struct Quic2LinkHostClient {
 
 impl Quic2LinkHostClient {
     fn new(link_name: &'static str, token: u64, mtu: usize) -> Self {
-        let pool_ref: &'static StaticPacketPool<32> =
-            Box::leak(Box::new(StaticPacketPool::<32>::new()));
+        let pool_ref: &'static StaticPool<32> =
+            Box::leak(Box::new(StaticPool::<32>::new()));
         let limits = MuxLimits {
             initial_max_data: 64 * 1024,
             initial_max_stream_data: 32 * 1024,
@@ -840,11 +842,11 @@ impl Quic2LinkHostClient {
     }
 }
 
-/// Persistent async TCP client for `mod_quic2` (`--stream 6`, self-delimiting ShortHeader + SACK + `QuicMux`).
+/// Persistent async TCP client for `mod_quic2` (`--stream 6`, TLS 1.3 record framing + ShortHeader + SACK + `QuicMux`).
 struct Quic2TcpHostClient {
     tcp: TcpStream,
-    pool_ref: &'static StaticPacketPool<32>,
-    mux: QuicMux<&'static StaticPacketPool<32>>,
+    pool_ref: &'static StaticPool<32>,
+    mux: QuicMux<&'static StaticPool<32>>,
     assoc: QuicLinkAssoc<StaticPacketLease<'static, 32>>,
     link_id: LinkId,
     rx_wire_buf: Vec<u8>,
@@ -856,8 +858,8 @@ impl Quic2TcpHostClient {
         let tcp = TcpStream::connect(tcp_addr).await.expect("connect mod_quic2 TCP");
         let _ = tcp.set_nodelay(true);
 
-        let pool_ref: &'static StaticPacketPool<32> =
-            Box::leak(Box::new(StaticPacketPool::<32>::new()));
+        let pool_ref: &'static StaticPool<32> =
+            Box::leak(Box::new(StaticPool::<32>::new()));
         let limits = MuxLimits {
             initial_max_data: 64 * 1024,
             initial_max_stream_data: 32 * 1024,
@@ -893,7 +895,7 @@ impl Quic2TcpHostClient {
                     max_inflight_packets: 64,
                     max_inflight_bytes: 64 * 1024,
                 },
-                framing: LinkFraming::SelfDelimitingStream { peer_cid: cid },
+                framing: LinkFraming::TlsRecord { peer_cid: cid },
                 initial_rtt_us: 2_000,
                 encrypt: false,
             },
@@ -1043,6 +1045,8 @@ impl Quic2TcpHostClient {
 
             let _ = self.mux.flush_control(OWNER_ASSOC, &mut self.assoc);
             while let Some(out) = self.assoc.pop_outbound_packet() {
+                let tls_hdr = encode_tls_record_header(out.packet.bytes().len()).unwrap();
+                self.tcp.write_all(&tls_hdr).await.unwrap();
                 self.tcp.write_all(out.packet.bytes()).await.unwrap();
                 self.assoc.on_driver_complete(
                     self.link_id,
@@ -1062,14 +1066,16 @@ impl Quic2TcpHostClient {
                 Ok(n) if n > 0 => {
                     self.rx_wire_buf.extend_from_slice(&read_tmp[..n]);
                     loop {
-                        match plan_short_header_stream_packet(&self.rx_wire_buf, 1500) {
-                            Ok(StreamPacketPlan::Ready { total_len }) => {
+                        match decode_tls_record_header(&self.rx_wire_buf, 1500) {
+                            Ok(Some(payload_len)) => {
+                                let total_len = TLS_RECORD_HEADER_LEN + payload_len;
                                 if self.rx_wire_buf.len() < total_len {
                                     break;
                                 }
                                 rx_packets += 1;
                                 let mut p = self.pool_ref.alloc().unwrap();
-                                p.append(&self.rx_wire_buf[..total_len]).unwrap();
+                                p.append(&self.rx_wire_buf[TLS_RECORD_HEADER_LEN..total_len])
+                                    .unwrap();
                                 self.rx_wire_buf.drain(..total_len);
                                 let demux =
                                     self.assoc.receive_packet(self.link_id, p, self.now_us).unwrap();
@@ -1087,9 +1093,9 @@ impl Quic2TcpHostClient {
                                         .unwrap();
                                 }
                             }
-                            Ok(StreamPacketPlan::NeedMoreHeader) => break,
+                            Ok(None) => break,
                             Err(e) => {
-                                panic!("invalid self-delimiting packet on mod_quic2 TCP: {e:?}")
+                                panic!("invalid TLS record header on mod_quic2 TCP: {e:?}")
                             }
                         }
                     }
@@ -1121,6 +1127,8 @@ impl Quic2TcpHostClient {
         let mut pr = self.pool_ref;
         let _ = self.assoc.poll_timers(&mut pr, self.now_us);
         while let Some(ack) = self.assoc.pop_outbound_packet() {
+            let tls_hdr = encode_tls_record_header(ack.packet.bytes().len()).unwrap();
+            let _ = self.tcp.write_all(&tls_hdr).await;
             let _ = self.tcp.write_all(ack.packet.bytes()).await;
             self.assoc.on_driver_complete(
                 self.link_id,
@@ -1426,7 +1434,7 @@ async fn transport_agnostic_rtest_and_flash_across_all_5_transports() {
         let (rresp, _) = cli.execute_stream(&rt, &encode_flash_read_header(fname, 312), None, &[], None);
         assert_eq!(split_flash_stream_response(&rresp).1, payload_1k.as_slice());
 
-        let status = qlink_mod.request(54, 1, &[0xa0]).unwrap();
+        let status = qlink_mod.request(54, 1, &[0xf4, 0xff]).unwrap();
         assert_eq!(cbor::get_int(&status, 5).unwrap(), Some(0)); // 0 errors
 
         qlink_mod.stop();
@@ -1489,7 +1497,7 @@ async fn transport_agnostic_rtest_and_flash_across_all_5_transports() {
         let (rresp, _) = cli.execute_stream(&rt, &encode_flash_read_header(fname, 412), None, &[], None);
         assert_eq!(split_flash_stream_response(&rresp).1, payload_1k.as_slice());
 
-        let status = quic2_mod.request(55, 1, &[0xa0]).unwrap();
+        let status = quic2_mod.request(55, 1, &[0xf4, 0xff]).unwrap();
         assert_eq!(cbor::get_int(&status, 7).unwrap(), Some(0)); // 0 errors
 
         quic2_mod.stop();

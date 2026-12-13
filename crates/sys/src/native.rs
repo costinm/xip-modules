@@ -3,7 +3,8 @@
 //! the result is encoded from the struct the native function filled. Variable-length Wi-Fi answers are encoded here as well.
 use alloc::{vec, vec::Vec};
 use core::ffi::{c_int, c_void, CStr};
-use xip_abi::cbor::{self, Item, Writer};
+use fval::compat as cbor;
+use fval::compat::{Item, Writer};
 use xip_abi::{Hw, ERR_SIZE, ERR_UNSUPPORTED};
 use crate::tables::*;
 use crate::RESP_MAX;
@@ -68,16 +69,16 @@ fn nat_fill(s: &NatStruct, buf: &mut [u8], map: Option<&[u8]>) -> bool {
             continue;
         }
         let Some(map) = map else { continue };
-        let Ok(Some(mut r)) = cbor::get(map, f.tag as u64) else { continue };
+        let Ok(Some(mut r)) = cbor::get(map, f.tag as u32) else { continue };
         let Some(it) = r.next() else { continue };
         if f.kind as u16 == NAT_K_TEXT || f.kind as u16 == NAT_K_BYTES {
-            let (Item::Text(d) | Item::Bytes(d)) = it else {
+            let Item::Bytes(d) = it else {
                 return false;
             };
             // DMesh clients (the lmesh catalog's `hex` kind) send a byte field as the text `hex:` and the digits.
             let mut hex = [0u8; 256];
-            let d: &[u8] = match (it, f.kind as u16 == NAT_K_BYTES, d.strip_prefix(b"hex:")) {
-                (Item::Text(_), true, Some(digits)) => match hex_decode(digits, &mut hex) {
+            let d: &[u8] = match (f.kind as u16 == NAT_K_BYTES, d.strip_prefix(b"hex:")) {
+                (true, Some(digits)) => match hex_decode(digits, &mut hex) {
                     Some(n) => &hex[..n],
                     None => return false,
                 },
@@ -99,7 +100,7 @@ fn nat_fill(s: &NatStruct, buf: &mut [u8], map: Option<&[u8]>) -> bool {
         }
         let (negative, arg) = match it {
             Item::Uint(a) => (false, a),
-            Item::Neg(a) => (true, a),
+            Item::Neg(n) => (true, (!n) as u64),
             _ => {
                 return false;
             }
@@ -252,7 +253,11 @@ pub(crate) fn native_binary(hw: &Hw, nm: &NatMethod, fields: &[u8]) -> Result<Ve
     };
     let mut result = vec![0u8; RESP_MAX + 16];
     let mut rw = Writer::new(&mut result);
-    rw.map(pairs).raw(body);
+    if pairs == 0 {
+        rw.begin_tagged().end();
+    } else {
+        rw.map().raw(body).end();
+    }
     let Some(res) = rw.finish() else {
         return Err(xip_abi::ERR_ARG);
     };
@@ -277,7 +282,7 @@ pub(crate) fn wifi_binary(hw: &Hw, method: u64) -> Result<Vec<u8>, i32> {
         let ip = joined && state.ip4 != [0; 4];
         let pairs = 6 + (state.sta_mac != [0; 6]) as usize + (state.ap_mac != [0; 6]) as usize
             + (joined && ssid.is_some()) as usize + joined as usize + ip as usize;
-        w.map(pairs).uint(1).uint(state.sta as u64).uint(5).boolean(state.ap != 0)
+        w.map().uint(1).uint(state.sta as u64).uint(5).boolean(state.ap != 0)
             .uint(6).uint(state.channel as u64).uint(10).boolean(radio)
             .uint(11).boolean(state.monitoring != 0).uint(12).boolean(state.now != 0);
         if state.sta_mac != [0; 6] { w.uint(8).bytes(&state.sta_mac); }
@@ -297,17 +302,20 @@ pub(crate) fn wifi_binary(hw: &Hw, method: u64) -> Result<Vec<u8>, i32> {
                 w.uint(3).text_raw(&text[..n]);
             }
         }
+        w.end();
+        let _ = pairs;
     } else {
         let mut aps = vec![unsafe { core::mem::zeroed::<xip_abi::WifiAp>() }; 16];
         let n = unsafe { wifi.scan.ok_or(ERR_UNSUPPORTED)?(hw.ctx(), aps.as_mut_ptr(), aps.len()) };
         if n < 0 { return Err(n); }
         if n as usize > aps.len() { return Err(ERR_SIZE); }
-        w.map(1).uint(1).array(n as usize);
+        w.begin_tagged().uint(1).array();
         for ap in &aps[..n as usize] {
             if ap.ssid_len as usize > ap.ssid.len() { return Err(xip_abi::ERR_ARG); }
-            w.map(5).uint(1).bytes(&ap.ssid[..ap.ssid_len as usize]).uint(2).bytes(&ap.bssid)
-                .uint(3).int(ap.rssi as i64).uint(4).uint(ap.channel as u64).uint(5).uint(ap.auth as u64);
+            w.begin_tagged().uint(1).bytes(&ap.ssid[..ap.ssid_len as usize]).uint(2).bytes(&ap.bssid)
+                .uint(3).int(ap.rssi as i64).uint(4).uint(ap.channel as u64).uint(5).uint(ap.auth as u64).end();
         }
+        w.end().end();
     }
     let n = w.finish().ok_or(ERR_SIZE)?.len();
     out.truncate(n);
@@ -321,7 +329,7 @@ mod decode_tests {
     #[test]
     fn tuning_power_decodes_to_its_offset() {
         // the wire fields map: {12: 2} (power)
-        let map = [0xa1, 0x0c, 0x02];
+        let map = [0xf4, 0x0c, 0x02, 0xff];
         let s = &NAT_STRUCTS[2]; // the wifi_tuning struct
         let mut b = [0u8; 24];
         assert!(nat_fill(s, &mut b, Some(&map)), "nat_fill accepts the power field");

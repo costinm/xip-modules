@@ -649,11 +649,12 @@ dependencies = [
  "anyhow",
  "dmesh-discovery",
  "dmesh-rawnan",
+ "frpc",
+ "fval",
  "glob",
  "hkdf",
  "libc",
  "mesh",
- "minicbor",
  "p256 0.14.0",
  "quic-base",
  "quic-link",
@@ -676,8 +677,9 @@ name = "dmesh-discovery"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "frpc",
+ "fval",
  "libc",
- "mesh-api",
  "p256 0.14.0",
  "quic-mux",
  "quic-tools",
@@ -695,7 +697,8 @@ name = "dmesh-rawnan"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "mesh-api",
+ "frpc",
+ "fval",
  "serde",
 ]
 
@@ -895,6 +898,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d9c4f5dac5e15c24eb999c26181a6ca40b39fe946cbe4c263c7209467bc83af2"
 
 [[package]]
+name = "frpc"
+version = "0.1.0"
+dependencies = [
+ "fval",
+ "serde",
+]
+
+[[package]]
 name = "fs_at"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -930,6 +941,27 @@ dependencies = [
  "futures-task",
  "pin-project-lite",
  "slab",
+]
+
+[[package]]
+name = "fval"
+version = "0.1.0"
+
+[[package]]
+name = "fval-convert"
+version = "0.1.0"
+dependencies = [
+ "fval",
+ "serde",
+]
+
+[[package]]
+name = "fval-schema"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "fval",
+ "serde_json",
 ]
 
 [[package]]
@@ -1095,6 +1127,7 @@ dependencies = [
 name = "hw"
 version = "0.1.0"
 dependencies = [
+ "fval",
  "xip-abi",
 ]
 
@@ -1308,9 +1341,11 @@ dependencies = [
  "async-trait",
  "chrono",
  "clap",
+ "frpc",
+ "fval",
+ "fval-convert",
+ "fval-schema",
  "libc",
- "mesh-api",
- "minicbor",
  "nix",
  "parking_lot",
  "quic-mux",
@@ -1325,19 +1360,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "mesh-api"
-version = "0.1.0"
-dependencies = [
- "serde",
-]
-
-[[package]]
 name = "mesh-uart"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
  "clap",
+ "fval",
  "mesh",
  "serde",
  "serde_json",
@@ -1345,26 +1374,6 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uart-codec",
-]
-
-[[package]]
-name = "minicbor"
-version = "2.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c12b4033ffaa92fbf9df03df38d19324f52bad130dd223f811734a8006dd2d69"
-dependencies = [
- "minicbor-derive",
-]
-
-[[package]]
-name = "minicbor-derive"
-version = "0.19.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "84f5ad8dfe10176465fe33f19ecfcf08783ba66630fdb40b2e4542547c1046f0"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
 ]
 
 [[package]]
@@ -1627,15 +1636,15 @@ dependencies = [
 name = "quic-base"
 version = "0.1.0"
 dependencies = [
- "mesh-api",
+ "frpc",
 ]
 
 [[package]]
 name = "quic-link"
 version = "0.1.0"
 dependencies = [
+ "frpc",
  "libc",
- "mesh-api",
  "quic-base",
  "quic-mux",
  "tokio",
@@ -1661,7 +1670,8 @@ dependencies = [
 name = "quic-tools"
 version = "0.1.0"
 dependencies = [
- "mesh-api",
+ "frpc",
+ "fval",
  "quic-mux",
  "tokio",
 ]
@@ -2135,6 +2145,7 @@ dependencies = [
 name = "sys"
 version = "0.1.0"
 dependencies = [
+ "fval",
  "xip-abi",
 ]
 
@@ -2395,8 +2406,9 @@ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 name = "uart-codec"
 version = "0.1.0"
 dependencies = [
+ "frpc",
+ "fval",
  "libc",
- "mesh-api",
  "tokio",
 ]
 
@@ -2804,13 +2816,15 @@ dependencies = [
 name = "xip-abi"
 version = "0.1.0"
 dependencies = [
- "mesh-api",
+ "frpc",
+ "fval",
 ]
 
 [[package]]
 name = "xip-portable-echo"
 version = "0.1.0"
 dependencies = [
+ "fval",
  "xip-abi",
 ]
 
@@ -2846,6 +2860,7 @@ version = "0.1.0"
 dependencies = [
  "berry-c",
  "dmesh-cli",
+ "fval",
  "quic-base",
  "quic-link",
  "quic-mux",
@@ -2905,7 +2920,3 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
-
-[[patch.unused]]
-name = "micro-cel"
-version = "0.1.0"

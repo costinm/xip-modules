@@ -6,12 +6,12 @@
 
 int main(void)
 {
-    const uint8_t directed[] = {0xa3,1,0x18,46,2,1,5,0xa0};
-    const uint8_t answer[] = {0xa3,1,0x18,46,2,1,6,0xa0};
-    const uint8_t truncated[] = {0xa3,1,0x18,46,2,1,5,0xa1,1};
-    const uint8_t trailing[] = {0xa3,1,0x18,46,2,1,5,0xa0,0};
-    const uint8_t invalid_fields[] = {0xa3,1,0x18,46,2,1,5,0x01};
-    const uint8_t invalid_answer[] = {0xa3,1,0x18,46,2,1,6,0xa1};
+    const uint8_t directed[] = {0xf4, 1, 46, 2, 1, 5, 0xf4, 0xff, 0xff};
+    const uint8_t answer[] = {0xf4, 1, 46, 2, 1, 6, 0xf4, 0xff, 0xff};
+    const uint8_t truncated[] = {0xf4, 1, 46, 2, 1, 5, 0xf4, 1};
+    const uint8_t trailing[] = {0xf4, 1, 46, 2, 1, 5, 0xf4, 0xff, 0xff, 0};
+    const uint8_t invalid_fields[] = {0xf4, 1, 46, 2, 1, 5, 0x01, 0xff};
+    const uint8_t invalid_answer[] = {0xf4, 1, 46, 2, 1, 6, 0xf4, 0xff};
     assert(xip_envelope_activity(directed,sizeof directed,true));
     assert(xip_envelope_activity(answer,sizeof answer,true));
     assert(!xip_envelope_activity(directed,sizeof directed,false));

@@ -13,7 +13,8 @@
 #[cfg(test)]
 extern crate std;
 
-use xip_abi::cbor::{self, Item, Writer};
+use fval::compat as cbor;
+use fval::compat::{Item, Writer};
 use xip_abi::{CallView, Hw, Module, ALARM_EXACT, GPIO_INPUT, GPIO_OUTPUT, GPIO_PULL_NONE, GPIO_PULL_UP, IRQ_BOTH};
 
 /// The component number of the module: its slot tag, as in DMesh.
@@ -136,16 +137,17 @@ fn parse_i32(value: &str) -> Option<i32> {
 }
 
 /// An optional integer field of a request: absent → `None`, present → value; a malformed field is `Err`.
-fn field(data: &[u8], key: u64) -> Result<Option<i64>, ()> {
+fn field(data: &[u8], key: u32) -> Result<Option<i64>, ()> {
     if data.is_empty() { return Ok(None); }
-    cbor::get_int(data, key)
+    cbor::get_int(data, key).map_err(|_| ())
 }
 
 fn emit_array(hw: &Hw, id: u16, values: &[u64]) -> i32 {
     let mut buf = [0u8; 96];
     let mut w = Writer::new(&mut buf);
-    w.array(values.len());
+    w.array();
     for v in values { w.uint(*v); }
+    w.end();
     match w.finish() {
         Some(encoded) => hw.event(COMPONENT, id, encoded),
         None => -3,
@@ -155,8 +157,9 @@ fn emit_array(hw: &Hw, id: u16, values: &[u64]) -> i32 {
 fn respond_map(hw: &Hw, call: &CallView, pairs: &[(u64, u64)]) {
     let mut buf = [0u8; 64];
     let mut w = Writer::new(&mut buf);
-    w.map(pairs.len());
+    w.begin_tagged();
     for (k, v) in pairs { w.uint(*k).uint(*v); }
+    w.end();
     if let Some(encoded) = w.finish() { let _ = hw.reply(call, encoded); }
 }
 
@@ -247,10 +250,14 @@ impl State {
         let mut pins = [34i32, 35, 36, 39];
         let mut count = 4usize;
         if let Ok(Some(mut r)) = cbor::get(data, 4) {
-            let Some(Item::Array(n)) = r.next() else { return ERR_REQUEST };
-            count = n.min(pins.len());
-            for pin in pins.iter_mut().take(count) {
-                *pin = r.next().and_then(|i| i.as_int()).unwrap_or(0) as i32;
+            let Some(Item::BeginList) = r.next() else { return ERR_REQUEST };
+            count = 0;
+            while !r.at_end() {
+                let Some(item) = r.next() else { return ERR_REQUEST };
+                if count < pins.len() {
+                    pins[count] = item.as_int().unwrap_or(0) as i32;
+                    count += 1;
+                }
             }
         }
         self.probe_stop(hw);
@@ -346,7 +353,7 @@ impl Module for State {
         if call.wants_response() && rc != 0 {
             let mut buf = [0u8; 16];
             let mut w = Writer::new(&mut buf);
-            w.map(1).uint(9).int(rc as i64);   // 9: error
+            w.begin_tagged().uint(9).int(rc as i64).end();   // 9: error
             if let Some(encoded) = w.finish() { let _ = hw.reply(call, encoded); }
         }
         // a failed request does not end the module; only the host does

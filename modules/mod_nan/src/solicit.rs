@@ -317,7 +317,7 @@ impl Context {
     }
     pub(super) fn solicit_status(&self, out: &mut [u8]) -> usize {
         let mut w = Writer::new(out);
-        w.map(8).uint(1).boolean(self.solicitor.is_some());
+        w.begin_tagged().uint(1).boolean(self.solicitor.is_some());
         let s = self.solicitor.map(|p| unsafe { &*(p as *const Solicitor) });
         w.uint(2)
             .uint(s.map_or(0, |s| s.pending.iter().flatten().count()) as u64)
@@ -332,7 +332,8 @@ impl Context {
             .uint(7)
             .uint(s.map_or(0, |s| s.refused) as u64)
             .uint(8)
-            .uint(s.map_or(0, |s| s.busy) as u64);
+            .uint(s.map_or(0, |s| s.busy) as u64)
+            .end();
         w.finish().map_or(0, |b| b.len())
     }
 }

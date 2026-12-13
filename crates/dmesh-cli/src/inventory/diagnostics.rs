@@ -43,9 +43,12 @@ pub struct Archive {
     pub count: Option<u64>,
 }
 fn fields(ns:u8,name:Option<&[u8]>)->Vec<u8>{
-    let mut e=minicbor::Encoder::new(Vec::new());
-    e.map(if name.is_some(){2}else{1}).unwrap().u8(16).unwrap().u8(ns).unwrap();
-    if let Some(name)=name{e.u8(1).unwrap().bytes(name).unwrap();}e.into_writer()
+    let mut e = fval::wire::Encoder::to_vec();
+    e.begin_tagged().unwrap();
+    if let Some(name)=name{e.u64(1).unwrap();e.bytes(name).unwrap();}
+    e.u64(16).unwrap();e.u64(u64::from(ns)).unwrap();
+    e.end().unwrap();
+    e.finish_vec()
 }
 fn read_virtual(endpoint:&str,ns:u8,name:&[u8])->Result<Vec<u8>,String>{
     let mut s=files::request(endpoint,3,&fields(ns,Some(name)))?;
@@ -65,10 +68,10 @@ pub(super) fn panic_file_body(bytes:&[u8])->Result<Option<&[u8]>,String>{
     Ok(if body.is_empty(){None}else{Some(body)})
 }
 pub(super) fn is_panic_record(body:&[u8])->bool {
-    let mut d=minicbor::Decoder::new(body);
-    d.map().ok().flatten().is_some_and(|n|(2..=32).contains(&n)) &&
-        d.u32().ok()==Some(0) && d.u32().ok()==Some(3) &&
-        d.u32().ok()==Some(1) && d.str().ok()==Some("panic")
+    let mut d = fval::wire::Decoder::new(body);
+    matches!(d.next().ok(), Some(fval::wire::Token::BeginMap)) &&
+        d.u64().ok()==Some(0) && d.u64().ok()==Some(3) &&
+        d.u64().ok()==Some(1) && d.bytes().ok()==Some(b"panic")
 }
 impl Inventory {
     fn archive_diagnostic(&self,status:&Status,source:&str,body:&[u8],seq:Option<u64>,count:Option<u64>)->Result<Archive,String>{
@@ -103,15 +106,24 @@ impl Inventory {
             if !status.images.iter().any(|i|i.name=="nan"&&i.quarantined!=Some(true)){return Err("legacy sleep snapshot needs the installed NAN provider".into());}
             let answer=crate::console::query_serial(path,"nan.powerinfo")?;
             let map=answer["result"].as_object().filter(|p|p.contains_key("12")&&p.contains_key("13")).ok_or("sleep response has no counters")?;
-            let mut e=minicbor::Encoder::new(Vec::new());e.map(map.len()as u64).unwrap();
-            for(k,v)in map{e.u32(k.parse().map_err(|_|"invalid sleep field")?).unwrap();if let Some(n)=v.as_u64(){e.u64(n).unwrap();}else if let Some(b)=v.as_bool(){e.bool(b).unwrap();}else{return Err("invalid sleep value".into());}}
-            let archive=self.append_telemetry(&sample,"power",&e.into_writer(),None,None)?;self.add_serial_archive(status,archive);status.diagnostics.sleep_collected=true;
+            let mut pairs: Vec<(u32, &serde_json::Value)> = map.iter().map(|(k, v)| Ok((k.parse::<u32>().map_err(|_| "invalid sleep field")?, v))).collect::<Result<Vec<_>, String>>()?;
+            pairs.sort_by_key(|(k, _)| *k);
+            let mut e = fval::wire::Encoder::to_vec();
+            e.begin_tagged().unwrap();
+            for (k, v) in pairs {
+                e.u64(u64::from(k)).unwrap();
+                if let Some(n) = v.as_u64() { e.u64(n).unwrap(); }
+                else if let Some(b) = v.as_bool() { e.bool(b).unwrap(); }
+                else { return Err("invalid sleep value".into()); }
+            }
+            e.end().unwrap();
+            let archive=self.append_telemetry(&sample,"power",&e.finish_vec(),None,None)?;self.add_serial_archive(status,archive);status.diagnostics.sleep_collected=true;
         }
         status.conditions.retain(|c|c!="SleepInfoUnavailable");
         if !status.conditions.iter().any(|c|c=="SerialStatusObserved"){status.conditions.push("SerialStatusObserved".into());}Ok(())
     }
     fn add_serial_archive(&self,status:&mut Status,archive:Archive){
-        if let Some((segment,base))=&archive.rotated{for old in status.diagnostics.stats.iter_mut().chain(&mut status.diagnostics.panics).chain(&mut status.diagnostics.logs){if old.segment==Some(*segment)&&old.path=="diagnostics/telemetry.cbor"{old.path=format!("diagnostics/{base}.cbor");old.text_path=Some(format!("diagnostics/{base}.txt"));}}}
+        if let Some((segment,base))=&archive.rotated{for old in status.diagnostics.stats.iter_mut().chain(&mut status.diagnostics.panics).chain(&mut status.diagnostics.logs){if old.segment==Some(*segment)&&old.path=="diagnostics/telemetry.fval"{old.path=format!("diagnostics/{base}.fval");old.text_path=Some(format!("diagnostics/{base}.txt"));}}}
         status.diagnostics.stats.push(archive);
     }
     pub(super) fn collect_diagnostics(&self,status:&mut Status)->Result<(),String>{
@@ -176,14 +188,23 @@ impl Inventory {
         }
         // Archive receipts above are durable before either remote diagnostic is drained.
         if let Some(file)=flash_panic {
-            let mut e=minicbor::Encoder::new(Vec::new());e.map(2).unwrap().u8(1).unwrap().bytes(b"panic\0\0\0").unwrap().u8(5).unwrap().u32(file.version).unwrap();
-            match files::request(&status.endpoint,5,&e.into_writer()).and_then(|mut s|files::metadata(&mut s)).and_then(|m|files::check(&m)){
+            let mut e = fval::wire::Encoder::to_vec();
+            e.begin_tagged().unwrap();
+            e.u64(1).unwrap(); e.bytes(b"panic\0\0\0").unwrap();
+            e.u64(5).unwrap(); e.u64(u64::from(file.version)).unwrap();
+            e.end().unwrap();
+            match files::request(&status.endpoint,5,&e.finish_vec()).and_then(|mut s|files::metadata(&mut s)).and_then(|m|files::check(&m)){
                 Ok(())=>{d.flash_panic_removed=true;status.files.retain(|f|f.name!="panic"||f.name_hex.is_some());},Err(e)=>d.errors.push(format!("panic file drain: {e}")),
             }
         }
         if let Some(body)=rtc_panic {
-            let mut e=minicbor::Encoder::new(Vec::new());e.map(3).unwrap().u8(16).unwrap().u8(5).unwrap().u8(1).unwrap().bytes(b"panic").unwrap().u8(2).unwrap().u32(body.len()as u32).unwrap();
-            let drained=(||->Result<(),String>{let mut s=files::request(&status.endpoint,4,&e.into_writer())?;s.write_all(&body).map_err(|e|e.to_string())?;s.shutdown_write()?;files::check(&files::metadata(&mut s)?)})();
+            let mut e = fval::wire::Encoder::to_vec();
+            e.begin_tagged().unwrap();
+            e.u64(1).unwrap(); e.bytes(b"panic").unwrap();
+            e.u64(2).unwrap(); e.u64(body.len() as u64).unwrap();
+            e.u64(16).unwrap(); e.u64(5).unwrap();
+            e.end().unwrap();
+            let drained=(||->Result<(),String>{let mut s=files::request(&status.endpoint,4,&e.finish_vec())?;s.write_all(&body).map_err(|e|e.to_string())?;s.shutdown_write()?;files::check(&files::metadata(&mut s)?)})();
             match drained{Ok(())=>d.rtc_panic_cleared=true,Err(e)=>d.errors.push(format!("RTC panic drain: {e}"))}
         }
         if virtual_supported {
@@ -198,8 +219,9 @@ impl Inventory {
         }
         let mut acknowledged=None;
         let logs=(||->Result<(),String>{
-            let mut e=minicbor::Encoder::new(Vec::new());e.map(1).unwrap().u8(10).unwrap().u64(0).unwrap();
-            let mut s=files::request(&status.endpoint,11,&e.into_writer())?;
+            let mut e = fval::wire::Encoder::to_vec();
+            e.begin_tagged().unwrap(); e.u64(10).unwrap(); e.u64(0).unwrap(); e.end().unwrap();
+            let mut s=files::request(&status.endpoint,11,&e.finish_vec())?;
             let(mut last,mut total)=(None,0usize);
             for _ in 0..8192 {
                 let m=files::metadata(&mut s)?;files::check(&m)?;
@@ -221,14 +243,15 @@ impl Inventory {
         if let Err(e)=logs{d.errors.push(format!("logs: {e}"));}
         // Never acknowledge an incomplete stream or bytes that failed durable archival.
         if let Some(end)=acknowledged {
-            let mut e=minicbor::Encoder::new(Vec::new());e.map(1).unwrap().u8(10).unwrap().u64(end).unwrap();
-            match files::request(&status.endpoint,12,&e.into_writer()).and_then(|mut s|files::metadata(&mut s)).and_then(|m|files::check(&m)) {
+            let mut e = fval::wire::Encoder::to_vec();
+            e.begin_tagged().unwrap(); e.u64(10).unwrap(); e.u64(end).unwrap(); e.end().unwrap();
+            match files::request(&status.endpoint,12,&e.finish_vec()).and_then(|mut s|files::metadata(&mut s)).and_then(|m|files::check(&m)) {
                 Ok(())=>d.logs_acknowledged_through=Some(end),Err(e)=>d.errors.push(format!("log acknowledgement: {e}")),
             }
         }
         let rotations=d.stats.iter().chain(&d.panics).chain(&d.logs).filter_map(|a|a.rotated.clone()).collect::<Vec<_>>();
         for(segment,base)in rotations{for a in d.stats.iter_mut().chain(&mut d.panics).chain(&mut d.logs){
-            if a.segment==Some(segment) && a.path=="diagnostics/telemetry.cbor" {a.path=format!("diagnostics/{base}.cbor");a.text_path=Some(format!("diagnostics/{base}.txt"));}
+            if a.segment==Some(segment) && a.path=="diagnostics/telemetry.fval" {a.path=format!("diagnostics/{base}.fval");a.text_path=Some(format!("diagnostics/{base}.txt"));}
         }}
         for archive in d.stats.iter().chain(&d.panics).chain(&d.logs) {
             d.schema_gaps.extend(archive.schema_gaps.iter().cloned());
@@ -246,13 +269,13 @@ impl Inventory {
 #[cfg(test)]
 mod tests{
  use super::*;
- #[test]fn legacy_panic_in_log_is_recognized(){assert!(is_panic_record(b"\xa4\x00\x03\x01\x65panic\x02\x63nan\x03\x40"));assert!(!is_panic_record(b"\xa0"));}
+ #[test]fn legacy_panic_in_log_is_recognized(){assert!(is_panic_record(b"\xf3\x00\x03\x01\x85panic\x02\x83nan\x03\x80\xff"));assert!(!is_panic_record(b"\xf4\xff"));}
  #[test]fn panic_file_validation(){
   assert!(panic_file_body(&[255;1024]).unwrap().is_none());
   assert!(panic_file_body(b"partial").is_err());
-  let body=b"\xa0";let mut bytes=vec![255;1024];bytes[..4].copy_from_slice(b"PFL1");
-  bytes[4..8].copy_from_slice(&1u32.to_le_bytes());let hash=(2166136261u32^0xa0).wrapping_mul(16777619);
-  bytes[8..12].copy_from_slice(&hash.to_le_bytes());bytes[12..16].copy_from_slice(&0x50414e49u32.to_le_bytes());bytes[16]=body[0];
+  let body=b"\xf4\xff";let mut bytes=vec![255;1024];bytes[..4].copy_from_slice(b"PFL1");
+  bytes[4..8].copy_from_slice(&2u32.to_le_bytes());let mut hash=2166136261u32;for b in body{hash=(hash^*b as u32).wrapping_mul(16777619);}
+  bytes[8..12].copy_from_slice(&hash.to_le_bytes());bytes[12..16].copy_from_slice(&0x50414e49u32.to_le_bytes());bytes[16..18].copy_from_slice(body);
   assert_eq!(panic_file_body(&bytes).unwrap(),Some(body.as_slice()));bytes[16]=0;
   assert!(panic_file_body(&bytes).is_err());
  }
@@ -261,12 +284,12 @@ mod tests{
   let root=std::env::temp_dir().join(format!("dmesh-diagnostic-test-{}-{}",std::process::id(),now()));
   let inv=inventory(&root);let config=config();
   for event in [1u8,2,3] {
-   let mut body=b"\xa4\x00\x03\x01\x65panic\x02\x63nan\x03\x41".to_vec();body.push(event);
+   let mut body=b"\xf3\x00\x03\x01\x85panic\x02\x83nan\x03\x81".to_vec();body.push(event);body.push(0xff);
    let mut record=vec![255;1024];record[..4].copy_from_slice(b"PFL1");record[4..8].copy_from_slice(&(body.len() as u32).to_le_bytes());
    let mut hash=2166136261u32;for b in &body{hash=(hash^*b as u32).wrapping_mul(16777619);}
    record[8..12].copy_from_slice(&hash.to_le_bytes());record[12..16].copy_from_slice(&0x50414e49u32.to_le_bytes());record[16..16+body.len()].copy_from_slice(&body);
    let log_body=if event==3 {vec![0xff]}else{body.clone()};
-   let mut log=log_body.clone();log.push(0xa0);
+   let mut log=log_body.clone();log.extend_from_slice(&[0xf4, 0xff]);
    let key=format!("hex:{}",config.identity.public_key);
    let mut replies=vec![
     serde_json::json!({"1":[{"1":"module","2":"nan","3":42,"4":2000,"5":65536,"6":0,"7":false,"8":true}],"2":65536,"3":key,"4":65536,"5":4128768}),
@@ -274,12 +297,12 @@ mod tests{
     serde_json::json!({"1":20,"2":0,"3":65504,"5":1310720}),
     serde_json::json!({"1":[{"1":"hex:70616e6963000000","2":1,"3":1024,"4":1,"5":false}],"2":false}),
     serde_json::json!({"4":1024,"16":4}),
-    serde_json::json!({"1":0,"2":5,"3":1,"4":true,"5":5,"6":0,"_body":"81636e616e"}),
+    serde_json::json!({"1":0,"2":6,"3":1,"4":true,"5":6,"6":0,"_body":"f1836e616eff"}),
     serde_json::json!({"1":0,"2":body.len(),"3":1,"4":true,"5":body.len(),"6":0,"_body":hex(&body)}),
     serde_json::json!({"1":1,"2":1024,"3":1,"4":false,"5":1024,"6":0,"_body":hex(&record)}),
     serde_json::json!({"_expect_method":5,"_expect_fields":{"1":"hex:70616e6963000000","5":1}}),
     serde_json::json!({"_expect_method":4,"_expect_body":hex(&body)}),
-    serde_json::json!({"1":0,"2":1,"3":1,"4":true,"5":1,"6":0,"_body":"a0"}),
+    serde_json::json!({"1":0,"2":2,"3":1,"4":true,"5":2,"6":0,"_body":"f4ff"}),
     serde_json::json!({"1":7,"2":1,"3":log_body.len(),"_body":hex(&log)}),
    ];
    if event!=3 {replies.push(serde_json::json!({"_expect_method":12,"_expect_fields":{"10":7}}));}
@@ -305,6 +328,42 @@ mod tests{
   let dir=inv.paths.status.join(config.identity.id().unwrap()).join("diagnostics");
   assert_eq!(fs::read_dir(&dir).unwrap().filter(|p|p.as_ref().unwrap().path().extension().is_some_and(|e|e=="json")).count(),0);
   let files=fs::read_dir(&dir).unwrap().filter(|p|p.as_ref().unwrap().file_name().to_string_lossy().starts_with("telemetry.")).count();assert_eq!(files,2);
+  fs::remove_dir_all(root).unwrap();
+ }
+ #[test]fn legacy_cbor_log_batch_is_archived_and_acknowledged_without_breaking_fval_log(){
+  use crate::inventory::tests::{inventory,config,server};
+  let root=std::env::temp_dir().join(format!("dmesh-diagnostic-cbor-log-{}-{}",std::process::id(),now()));
+  let inv=inventory(&root);let config=config();
+  let mut legacy_cbor=vec![0xbf,0x00,0x03,0x01,0x65];legacy_cbor.extend_from_slice(b"panic");
+  legacy_cbor.extend_from_slice(&[0x02,0x63]);legacy_cbor.extend_from_slice(b"nan");legacy_cbor.push(0xff);
+  let mut stream=legacy_cbor.clone();stream.extend_from_slice(&[0xf4,0xff]);
+  let key=format!("hex:{}",config.identity.public_key);
+  let replies=vec![
+   serde_json::json!({"1":[{"1":"module","2":"nan","3":42,"4":2000,"5":65536,"6":0,"7":false,"8":true}],"2":65536,"3":key,"4":65536,"5":4128768}),
+   serde_json::json!({"1":[],"2":0,"3":key,"4":65536,"5":4128768}),
+   serde_json::json!({"1":20,"2":0,"3":65504,"5":1310720}),
+   serde_json::json!({"1":[],"2":false}),
+   serde_json::json!({"4":1024,"16":4}),
+   serde_json::json!({"1":0,"2":2,"3":1,"4":true,"5":2,"6":0,"_body":"f1ff"}),
+   serde_json::json!({"1":0,"2":0,"3":1,"4":true,"5":0,"6":0,"_body":""}),
+   serde_json::json!({"1":0,"2":2,"3":1,"4":true,"5":2,"6":0,"_body":"f4ff"}),
+   serde_json::json!({"1":9,"2":1,"3":legacy_cbor.len(),"_body":hex(&stream)}),
+   serde_json::json!({"_expect_method":12,"_expect_fields":{"10":9}}),
+  ];
+  let(endpoint,worker)=server(replies);let status=inv.refresh(&config,&endpoint).unwrap();worker.join().unwrap();
+  assert!(status.diagnostics.errors.is_empty(),"{:?}",status.diagnostics.errors);
+  assert_eq!(status.diagnostics.logs_acknowledged_through,Some(9));
+  assert_eq!(status.diagnostics.logs.len(),1);
+  let log_arc=&status.diagnostics.logs[0];
+  assert_eq!(log_arc.path,"diagnostics/telemetry.fval");
+  let all=fs::read(inv.paths.status.join(status.identity.id().unwrap()).join(&log_arc.path)).unwrap();
+  let off=log_arc.offset.unwrap()as usize;let len=log_arc.length.unwrap()as usize;
+  let decoded=crate::console::decode(&all[off..off+len]).unwrap();
+  assert_eq!(decoded["priority"],"high");
+  assert_eq!(decoded["schema"],"diagnostic.legacy_cbor");
+  assert_eq!(decoded["schema_gaps"],serde_json::json!(["legacy cbor record"]));
+  assert_eq!(decoded["body"],format!("hex:{}",hex(&legacy_cbor)));
+  let mut d=fval::wire::Decoder::new(&all);while d.position()<all.len(){d.skip().unwrap();}
   fs::remove_dir_all(root).unwrap();
  }
 

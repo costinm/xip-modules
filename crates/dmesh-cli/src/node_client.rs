@@ -10,7 +10,7 @@ use std::{
 
 use quic_base::DEFAULT_HEADROOM;
 use quic_link::{
-    AssocConfig, ConnectionId, LinkId, LinkName, LinkProfile, PeerL2Address, TokioAssocDriver,
+    AssocConfig, ConnectionId, LinkId, LinkName, LinkProfile, PeerAddr, TokioAssocDriver,
     TokioUdpLink, wildcard_bind,
 };
 use quic_mux::{MuxStream, TokioMux, TokioMuxConfig};
@@ -94,7 +94,7 @@ fn attach_uart(
     driver
         .add_link_with(
             id,
-            PeerL2Address::new(1).unwrap(),
+            PeerAddr::new(1).unwrap(),
             profile,
             |pool, ingress| {
                 bearer.attach(pool, DEFAULT_HEADROOM, ingress)?;
@@ -268,27 +268,21 @@ pub(crate) async fn upload(
                 .map_err(|e| format!("upload stream: {e}"))?;
             let (mut rx, mut tx) = tokio::io::split(stream);
             // One self-delimiting envelope followed by the unchanged WLU1 body.
-            let mut e = minicbor::Encoder::new(Vec::new());
-            e.map(4)
-                .unwrap()
-                .u8(1)
-                .unwrap()
-                .u8(44)
-                .unwrap()
-                .u8(2)
-                .unwrap()
-                .u8(1)
-                .unwrap()
-                .u8(3)
-                .unwrap()
-                .u64(crate::client::fresh_request_id() & i64::MAX as u64)
-                .unwrap()
-                .u8(5)
-                .unwrap()
-                .map(0)
-                .unwrap();
+            let mut e = fval::wire::Encoder::to_vec();
+            e.begin_tagged().unwrap();
+            e.u64(1).unwrap();
+            e.u64(44).unwrap();
+            e.u64(2).unwrap();
+            e.u64(1).unwrap();
+            e.u64(3).unwrap();
+            e.u64(crate::client::fresh_request_id() & i64::MAX as u64).unwrap();
+            e.u64(5).unwrap();
+            e.begin_tagged().unwrap();
+            e.end().unwrap();
+            e.end().unwrap();
+            let header = e.finish_vec();
             let sending = async {
-                tx.write_all(e.writer()).await?;
+                tx.write_all(&header).await?;
                 tx.write_all(package).await?;
                 tx.shutdown().await
             };
@@ -645,8 +639,8 @@ mod tests {
                 let (env, mut framed) = mesh::read_envelope_prefix(stream).await.unwrap();
                 assert_eq!(env.id, Some(0x1234));
                 let err_resp = [
-                    0xa4, 0x01, 0x08, 0x02, 0x01, 0x03, 0x19, 0x12, 0x34, 0x07, 0x6b,
-                    b'u', b'n', b's', b'u', b'p', b'p', b'o', b'r', b't', b'e', b'd',
+                    0xf4, 0x01, 0x08, 0x02, 0x01, 0x03, 0xe1, 0x34, 0x12, 0x07, 0x8b,
+                    b'u', b'n', b's', b'u', b'p', b'p', b'o', b'r', b't', b'e', b'd', 0xff,
                 ];
                 tokio::io::AsyncWriteExt::write_all(&mut framed, &err_resp)
                     .await
@@ -675,9 +669,9 @@ mod tests {
             .expect("UDP QUIC probe request did not complete");
         server.join().unwrap();
 
-        let record = mesh::mesh_api::envelope::decode(&response.bytes).unwrap();
-        assert_eq!(record.component, Some(mesh::mesh_api::envelope::Name::Tag(8)));
-        assert_eq!(record.method, Some(mesh::mesh_api::envelope::Name::Tag(1)));
+        let record = frpc::envelope::decode(&response.bytes).unwrap();
+        assert_eq!(record.component, Some(frpc::envelope::Name::Tag(8)));
+        assert_eq!(record.method, Some(frpc::envelope::Name::Tag(1)));
         assert_eq!(record.id, Some(0x1234));
         assert!(record.error.is_some());
     }

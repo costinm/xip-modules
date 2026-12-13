@@ -175,14 +175,10 @@ impl Loaded {
     /// A handler linked into this process whose manifest says version `version` (key 8, as an image's): the version rules of
     /// retained state (`Host::state_resize`) are checked with it. No state block.
     pub fn linked_with_version(handler: HandlerFn, version: u32) -> Loaded {
-        // a one-entry CBOR map {8: version}
-        let mut manifest = vec![0xa1, 0x08];
-        match version {
-            0..=23 => manifest.push(version as u8),
-            24..=0xff => manifest.extend([0x18, version as u8]),
-            0x100..=0xffff => manifest.extend([0x19, (version >> 8) as u8, version as u8]),
-            _ => manifest.extend([0x1a, (version >> 24) as u8, (version >> 16) as u8, (version >> 8) as u8, version as u8]),
-        }
+        let mut buf = [0u8; 16];
+        let mut w = fval::compat::Writer::new(&mut buf);
+        w.begin_tagged().uint(8).uint(version as u64).end();
+        let manifest = w.finish().unwrap().to_vec();
         Loaded { kind: Kind::Native(handler), metadata: Some(ModuleMetadata { state_bytes: 0, manifest }) }
     }
 }

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Tests that need no board. Source env.sh; device tests use tests/e2e/run.py.
-#   scripts/test-host.sh [all|abi|generated|c|rust|runtime|ci-runtime|cli|python]     (default: all)
+#   scripts/test-host.sh [all|abi|generated|c|rust|runtime|ci-runtime|cli|rv32|qemu|gpu-lavapipe|python] (default: all)
 # C/native regressions need gcc; Python checks need Python 3.11+. Runtime tests build native modules.
 # The abi/all group compares generated files before/after regeneration in the current tree (not Git HEAD).
 # Most failures stop immediately; CLI test failures are collected so all can still run Python checks.
@@ -10,8 +10,8 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 what="${1:-all}"
 case "$what" in
-    all|abi|generated|c|rust|runtime|ci-runtime|cli|python) ;;
-    *) echo "usage: scripts/test-host.sh [all|abi|generated|c|rust|runtime|ci-runtime|cli|python]" >&2; exit 2 ;;
+    all|abi|generated|c|rust|runtime|ci-runtime|cli|rv32|qemu|gpu-lavapipe|python) ;;
+    *) echo "usage: scripts/test-host.sh [all|abi|generated|c|rust|runtime|ci-runtime|cli|rv32|qemu|gpu-lavapipe|python]" >&2; exit 2 ;;
 esac
 FAILURES=0
 mkdir -p target
@@ -24,17 +24,17 @@ if [[ $what == abi || $what == all ]]; then
 fi
 if [[ $what == generated || $what == abi || $what == all ]]; then
     python3 scripts/check-module-memory.py
-    # regenerate and compare: a stale generated file is reported (and left regenerated). gen.sh needs cbindgen and mesh-api-gen
+    # regenerate and compare: a stale generated file is reported (and left regenerated). gen.sh needs cbindgen and fval-gen
     # (on PATH, both come from the flake); without them the check is skipped, the generated files are committed.
-    if command -v cbindgen >/dev/null && command -v mesh-api-gen >/dev/null; then
+    if command -v cbindgen >/dev/null && (command -v fval-gen >/dev/null || command -v mesh-api-gen >/dev/null); then
         sums() { find api/generated -type f | LC_ALL=C sort | xargs sha256sum; sha256sum include/xip.h modules/*/API.manifest crates/sys/src/tables.rs crates/xip-abi/src/schema_data.rs crates/xip-abi/src/vt_shims.rs crates/xip-abi/src/ble_vtable.rs modules/mod_ble/src/api_gen.rs crates/xip-abi/src/nan_vtable.rs modules/mod_nan/src/api_gen.rs modules/mod_nan/src/power_gen.rs crates/xip-abi/src/sys_vtable.rs crates/sys/src/api_gen.rs crates/xip-abi/src/lora_vtable.rs modules/mod_lora/src/api_gen.rs; }
         before=$(sums); scripts/gen.sh
         [[ "$before" == "$(sums)" ]] || { echo "scripts/gen.sh changed generated files: commit them (a new runtime) or revert" >&2; exit 1; }
     elif [[ $what == generated ]]; then
-        echo "ERROR: generated checks require cbindgen and mesh-api-gen" >&2
+        echo "ERROR: generated checks require cbindgen and fval-gen" >&2
         exit 1
     else
-        echo "SKIPPED: generated files not checked (no cbindgen or mesh-api-gen)"
+        echo "SKIPPED: generated files not checked (no cbindgen or fval-gen)"
     fi
 fi
 if [[ $what == c || $what == all ]]; then
@@ -118,16 +118,52 @@ fi
 if [[ $what == rust || $what == cli || $what == all ]]; then
     # the catalogs the CLI resolves at runtime (the same search path as mesh-cli): regenerate with a fixed version so
     # the tests read target/schemas deterministically; without the generators the catalogs must already be there.
-    if command -v cbindgen >/dev/null && command -v mesh-api-gen >/dev/null; then
+    if command -v cbindgen >/dev/null && (command -v fval-gen >/dev/null || command -v mesh-api-gen >/dev/null); then
         XIP_RUNTIME_VERSION=1 scripts/gen.sh
     else
-        echo "SKIPPED: catalogs not regenerated (no cbindgen or mesh-api-gen); dmesh-cli tests need target/schemas" >&2
+        echo "SKIPPED: catalogs not regenerated (no cbindgen or fval-gen); dmesh-cli tests need target/schemas" >&2
     fi
     # Collect failures without hiding them behind a presumed dependency diagnosis.
     # Integration targets compile here; hardware cases remain #[ignore].
     if ! cargo test --quiet "${locked[@]}" --manifest-path crates/Cargo.toml -p dmesh-cli; then
         echo "FAILED: dmesh-cli checks (see failure above)" >&2
         FAILURES=1
+    fi
+fi
+if [[ $what == rv32 || $what == all ]]; then
+    WASM_DEV="${WASM_DEV:-$HOME/opt/wasm-dev}"
+    if [[ -x "$WASM_DEV/bin/rustc" && -d "$WASM_DEV/lib/rustlib/src/rust/library/vendor" ]]; then
+        scripts/check-rv32-static.sh
+    elif [[ $what == rv32 ]]; then
+        echo "ERROR: rv32 checks require $WASM_DEV nightly toolchain and rust-src" >&2
+        exit 1
+    else
+        echo "SKIPPED: rv32 static checks (no $WASM_DEV nightly toolchain/rust-src)"
+    fi
+fi
+if [[ $what == qemu || $what == all ]]; then
+    WASM_DEV="${WASM_DEV:-$HOME/opt/wasm-dev}"
+    if [[ -x "$WASM_DEV/bin/rustc" && -d "$WASM_DEV/lib/rustlib/src/rust/library/vendor" ]] \
+        && (command -v qemu-system-riscv32 >/dev/null || [[ -x "${SIM_DEV:-$HOME/opt/sim-dev}/bin/qemu-system-riscv32" ]]); then
+        scripts/run-rv32-qemu.sh
+    elif [[ $what == qemu ]]; then
+        echo "ERROR: qemu checks require $WASM_DEV and qemu-system-riscv32" >&2
+        exit 1
+    else
+        echo "SKIPPED: rv32 QEMU checks (no $WASM_DEV or qemu-system-riscv32)"
+    fi
+fi
+if [[ $what == gpu-lavapipe || $what == all ]]; then
+    WASM_DEV="${WASM_DEV:-$HOME/opt/wasm-dev}"
+    GPU_DEV="${GPU_DEV:-$HOME/opt/gpu-dev}"
+    CLSPV_ROOT="${CLSPV_ROOT:-$HOME/opt/clspv}"
+    if [[ -x "$WASM_DEV/bin/rustc" && -x "$CLSPV_ROOT/bin/clspv" && -f "$GPU_DEV/share/vulkan/icd.d/lvp_icd.x86_64.json" && -f "$GPU_DEV/share/vulkan/explicit_layer.d/VkLayer_khronos_validation.json" ]]; then
+        scripts/run-gpu-lavapipe.sh
+    elif [[ $what == gpu-lavapipe ]]; then
+        echo "ERROR: gpu-lavapipe checks require wasm-dev, clspv, and gpu-dev Lavapipe+validation" >&2
+        exit 1
+    else
+        echo "SKIPPED: gpu-lavapipe checks (missing wasm-dev, clspv, or gpu-dev Lavapipe/validation)"
     fi
 fi
 if [[ $what == python || $what == all ]]; then

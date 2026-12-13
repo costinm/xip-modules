@@ -18,12 +18,8 @@ use quic_mux::{
     RxMeta, RxOutcome, RxStreamChunk, StreamCloseReason, StreamError, StreamId,
 };
 use streams::StreamSession;
-use xip_abi::{
-    cbor::Writer, CallView, Hw, Module, Packet, Stream, ALARM_EXACT, CALL_LINK, CALL_LINK_EVENT,
-    CALL_STREAM, ERR_ARG, ERR_BUSY, ERR_IO, ERR_NOMEM, ERR_UNSUPPORTED, HOST_START, HOST_STOP,
-    RET_CONTINUE, SOCKET_EVENT_CLOSED, SOCKET_EVENT_EOF, SOCKET_EVENT_OPEN, SOCKET_EVENT_READABLE,
-    SOCKET_EVENT_WRITABLE, SOCKET_EVENT_WRITE_DONE,
-};
+use fval::compat::Writer;
+use xip_abi::{CallView, Hw, Module, Packet, Stream, ALARM_EXACT, CALL_LINK, CALL_LINK_EVENT, CALL_STREAM, ERR_ARG, ERR_BUSY, ERR_IO, ERR_NOMEM, ERR_UNSUPPORTED, HOST_START, HOST_STOP, RET_CONTINUE, SOCKET_EVENT_CLOSED, SOCKET_EVENT_EOF, SOCKET_EVENT_OPEN, SOCKET_EVENT_READABLE, SOCKET_EVENT_WRITABLE, SOCKET_EVENT_WRITE_DONE};
 
 pub const COMPONENT: i32 = 52;
 const TICK: i32 = 101;
@@ -627,7 +623,7 @@ impl Module for State {
         match call.method {
             1 => {
                 let active_streams = cx.sessions.iter().filter(|s| !s.closed).count() as u64;
-                w.map(8)
+                w.begin_tagged()
                     .uint(1)
                     .uint(cx.associations.len() as u64)
                     .uint(2)
@@ -643,11 +639,12 @@ impl Module for State {
                     .uint(7)
                     .uint(cx.errors)
                     .uint(8)
-                    .int(cx.last_error as i64);
+                    .int(cx.last_error as i64)
+                    .end();
             }
             2 => {
                 cx.reset();
-                w.map(0);
+                w.begin_tagged().end();
             }
             _ => {
                 w.int(ERR_UNSUPPORTED as i64);

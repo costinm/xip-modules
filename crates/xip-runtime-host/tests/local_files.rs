@@ -3,6 +3,7 @@ use std::{
     path::PathBuf,
     sync::atomic::{AtomicU64, Ordering},
 };
+use fval::compat as cbor;
 use xip_abi::*;
 use xip_runtime_host::{flash::FlashFile, Config, Instance, Runtime};
 static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -89,7 +90,7 @@ impl Device {
         self.files(
             18,
             &encoded(|w| {
-                w.map(2).uint(1).bytes(name).uint(13).bytes(data);
+                w.begin_tagged().uint(1).bytes(name).uint(13).bytes(data).end();
             }),
         )
     }
@@ -101,17 +102,19 @@ impl Device {
         let hw = unsafe { Hw::new(p.host()) }.unwrap();
         let t = hw.stream().unwrap();
         let e = encoded(|w| {
-            w.map(3)
+            w.begin_tagged()
                 .uint(1)
                 .uint(44)
                 .uint(2)
                 .uint(4)
                 .uint(5)
-                .map(2)
+                .begin_tagged()
                 .uint(1)
                 .bytes(name)
                 .uint(2)
-                .uint(data.len() as u64);
+                .uint(data.len() as u64)
+                .end()
+                .end();
         });
         let id = unsafe { t.open.unwrap()(hw.ctx(), e.as_ptr(), e.len()) };
         assert!(id > 0);
@@ -161,7 +164,7 @@ impl Drop for Device {
         std::fs::remove_file(&self.path).unwrap();
     }
 }
-fn payload(data: &[u8], key: u64) -> Vec<u8> {
+fn payload(data: &[u8], key: u32) -> Vec<u8> {
     let mut r = cbor::get(data, key).unwrap().unwrap();
     match r.next() {
         Some(cbor::Item::Bytes(b)) => b.to_vec(),
@@ -177,25 +180,27 @@ fn direct_files_replace_ranges_expect_and_limits() {
     let a = d.put(b"cfg", b"first");
     assert_eq!(cbor::get_int(&a, 1).unwrap(), Some(1));
     let get = encoded(|w| {
-        w.map(3)
+        w.begin_tagged()
             .uint(1)
             .bytes(b"cfg")
             .uint(6)
             .uint(1)
             .uint(7)
-            .uint(3);
+            .uint(3)
+            .end();
     });
     let a = d.files(17, &get);
     assert_eq!(payload(&a, 13), b"irs");
     assert_eq!(cbor::get_int(&a, 2).unwrap(), Some(5));
     let stale = encoded(|w| {
-        w.map(3)
+        w.begin_tagged()
             .uint(1)
             .bytes(b"cfg")
             .uint(5)
             .uint(0)
             .uint(13)
-            .bytes(b"no");
+            .bytes(b"no")
+            .end();
     });
     assert_eq!(negative(&d.files(18, &stale)), -21);
     assert_eq!(
@@ -206,16 +211,16 @@ fn direct_files_replace_ranges_expect_and_limits() {
     let a = d.files(
         17,
         &encoded(|w| {
-            w.map(1).uint(1).bytes(b"cfg");
+            w.begin_tagged().uint(1).bytes(b"cfg").end();
         }),
     );
     assert_eq!(payload(&a, 13), vec![7; 1024]);
-    assert_eq!(cbor::get_int(&d.files(8, &[0xa0]), 4).unwrap(), Some(1024));
+    assert_eq!(cbor::get_int(&d.files(8, &[0xf4, 0xff]), 4).unwrap(), Some(1024));
     assert_eq!(
         negative(&d.files(
             17,
             &encoded(|w| {
-                w.map(1).uint(1).bytes(b"missing");
+                w.begin_tagged().uint(1).bytes(b"missing").end();
             })
         )),
         ERR_NOTFOUND as i64
@@ -228,13 +233,14 @@ fn telemetry_direct_batches_and_ack() {
         let a = d.files(
             19,
             &encoded(|w| {
-                w.map(3)
+                w.begin_tagged()
                     .uint(10)
                     .uint(seq)
                     .uint(11)
                     .uint(3)
                     .uint(13)
-                    .bytes(data);
+                    .bytes(data)
+                    .end();
             }),
         );
         assert_eq!(cbor::get_int(&a, 1).unwrap(), Some(seq as i64 + 2));
@@ -242,20 +248,26 @@ fn telemetry_direct_batches_and_ack() {
     let a = d.files(
         20,
         &encoded(|w| {
-            w.map(1).uint(13).uint(3);
+            w.begin_tagged().uint(13).uint(3).end();
         }),
     );
     assert_eq!(cbor::get_int(&a, 1).unwrap(), Some(6));
     assert_eq!(cbor::get_int(&a, 2).unwrap(), Some(1));
     let mut batches = cbor::get(&a, 14).unwrap().unwrap();
-    assert_eq!(batches.next(), Some(cbor::Item::Array(1)));
+    assert_eq!(batches.next(), Some(cbor::Item::BeginList));
+    let mut n = 0;
+    while !batches.at_end() {
+        assert!(batches.skip());
+        n += 1;
+    }
+    assert_eq!(n, 1);
     d.files(
         12,
         &encoded(|w| {
-            w.map(1).uint(10).uint(3);
+            w.begin_tagged().uint(10).uint(3).end();
         }),
     );
-    let a = d.files(20, &[0xa0]);
+    let a = d.files(20, &[0xf4, 0xff]);
     assert_eq!(cbor::get_int(&a, 2).unwrap(), Some(4));
 }
 #[test]
@@ -283,7 +295,7 @@ fn both_interpreters_load_programs_larger_than_a_packet() {
         50,
         2,
         &encoded(|w| {
-            w.map(1).uint(1).bytes(b"berry");
+            w.begin_tagged().uint(1).bytes(b"berry").end();
         }),
     );
     assert_eq!(cbor::get_int(&a, 3).unwrap(), Some(0));
@@ -293,15 +305,17 @@ fn both_interpreters_load_programs_larger_than_a_packet() {
         51,
         2,
         &encoded(|w| {
-            w.map(3)
+            w.begin_tagged()
                 .uint(1)
                 .bytes(b"wasm")
                 .uint(2)
                 .text("sum")
                 .uint(3)
-                .array(2)
+                .array()
                 .int(12)
-                .int(31);
+                .int(31)
+                .end()
+                .end();
         }),
     );
     assert_eq!(cbor::get_int(&a, 3).unwrap(), Some(0));
@@ -311,7 +325,7 @@ fn both_interpreters_load_programs_larger_than_a_packet() {
         50,
         2,
         &encoded(|w| {
-            w.map(1).uint(1).bytes(b"absent");
+            w.begin_tagged().uint(1).bytes(b"absent").end();
         }),
     );
     assert_eq!(negative(&a), ERR_NOTFOUND as i64);
@@ -329,14 +343,14 @@ fn direct_empty_files_eof_and_bounded_wait_queue() {
     let d = Device::new();
     d.put(b"empty", b"");
     let get = encoded(|w| {
-        w.map(2).uint(1).bytes(b"empty").uint(6).uint(200);
+        w.begin_tagged().uint(1).bytes(b"empty").uint(6).uint(200).end();
     });
     let a = d.files(17, &get);
     assert_eq!(payload(&a, 13), b"");
     assert_eq!(cbor::get_int(&a, 6).unwrap(), Some(0));
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     let write = encoded(|w| {
-        w.map(2).uint(1).bytes(b"empty").uint(13).bytes(b"new");
+        w.begin_tagged().uint(1).bytes(b"empty").uint(13).bytes(b"new").end();
     });
     assert_eq!(d.flash.send(15, 18, id, &write), 0);
     d.rt.run(0);
@@ -363,7 +377,7 @@ fn provider_absence_and_stopping_an_inflight_program_release_storage() {
     b.start(&[]);
     rt.run(0);
     let request = encoded(|w| {
-        w.map(1).uint(1).bytes(b"absent");
+        w.begin_tagged().uint(1).bytes(b"absent").end();
     });
     let a = b.request(50, 2, &request).unwrap();
     assert_eq!(negative(&a), ERR_NOTFOUND as i64);
@@ -383,7 +397,7 @@ fn provider_absence_and_stopping_an_inflight_program_release_storage() {
             2,
             991,
             &encoded(|w| {
-                w.map(1).uint(1).bytes(b"ok");
+                w.begin_tagged().uint(1).bytes(b"ok").end();
             })
         ),
         0

@@ -376,18 +376,20 @@ async fn cli_defaults_bind_declared_ports_and_serve_async_echo() {
 
 #[test]
 fn binary_sys_reports_registered_modules_and_controls_real_instance() {
-    use xip_abi::{cbor::{self, Item, Reader, Writer}, ERR_UNSUPPORTED};
+    use fval::compat as cbor;
+    use fval::compat::{Item, Reader, Writer};
+    use xip_abi::ERR_UNSUPPORTED;
     let rt = Runtime::default();
     let sys_module = rt.load_module(module("mod_system")).unwrap();
     let test = rt.load_module(module("mod_rtest")).unwrap();
     sys_module.start(b"");
     test.start(b"async");
     rt.run(0);
-    let status = sys_module.request(49, 5, &[0xa0]).unwrap();
+    let status = sys_module.request(49, 5, &[0xf4, 0xff]).unwrap();
     let mut slots = cbor::get(&status, 4).unwrap().expect("module list");
-    let Some(Item::Array(count)) = slots.next() else { panic!("module list must be an array") };
+    assert_eq!(slots.next(), Some(Item::BeginList));
     let mut names = Vec::new();
-    for _ in 0..count {
+    while !slots.at_end() {
         let slot = slots.rest();
         names.push(cbor::get_text(slot, 1).unwrap().unwrap().to_vec());
         if names.last().unwrap() == b"test" {
@@ -399,7 +401,7 @@ fn binary_sys_reports_registered_modules_and_controls_real_instance() {
     assert!(names.iter().any(|n| n == b"test"));
 
     // Assert the exact structured result rather than a rendered line.
-    let echo = b"\xa1\x01\x68registry";
+    let echo = b"\xf4\x01\x88registry\xff";
     assert_eq!(test.send(2, 1, 1234, echo), 0);
     rt.run(6);
     {
@@ -409,15 +411,15 @@ fn binary_sys_reports_registered_modules_and_controls_real_instance() {
         assert_eq!(cbor::get_text(&reply.data, 1).unwrap(), Some(b"registry".as_slice()));
     }
 
-    let name = b"\xa1\x01\x64test";
-    assert_eq!(sys_module.request(49, 7, name).unwrap(), [0xa0]);
+    let name = b"\xf4\x01\x84test\xff";
+    assert_eq!(sys_module.request(49, 7, name).unwrap(), [0xf4, 0xff]);
     rt.run(0);
     assert!(test.ended());
     assert_eq!(test.mem_leaked(), 0);
     // Host native instances cannot currently restart in place; retain this regression.
     let mut buf = [0; 64];
     let mut w = Writer::new(&mut buf);
-    w.map(2).uint(1).text("test").uint(2).bytes(b"async");
+    w.begin_tagged().uint(1).text("test").uint(2).bytes(b"async").end();
     let restart = sys_module.request(49, 6, w.finish().unwrap()).unwrap();
     assert_eq!(Reader::new(&restart).next().and_then(|item| item.as_int()), Some(ERR_UNSUPPORTED as i64));
     sys_module.stop();
@@ -431,7 +433,7 @@ fn paused_device_bench_rejects_overflow_then_answers_admitted_requests() {
     let m = rt.load_module(module("mod_rtest")).unwrap();
     m.start(b"async-pause");
     rt.run(0);
-    let payload = [0xa1, 1, 0x61, b'x'];
+    let payload = [0xf4, 1, 0x81, b'x', 0xff];
     for id in 1..=6 {
         assert_eq!(m.send(2, 1, id, &payload), 0);
         rt.run(0);
@@ -441,7 +443,7 @@ fn paused_device_bench_rejects_overflow_then_answers_admitted_requests() {
         rt.state()
             .main
             .iter()
-            .filter(|m| m.id != 0 && m.data == [0x24])
+            .filter(|m| m.id != 0 && m.data == [0xd4])
             .count(),
         2
     );
@@ -490,13 +492,13 @@ async fn cli_answers_a_quic_lite_envelope_on_the_udp_link() {
         };
         // long header (version 0x444d0002, DCID 01, SCID 02) and the envelope {1: 49 sys, 2: 5 status, 3: 1}
         let mut request = vec![0xc0, 0x44, 0x4d, 0x00, 0x02, 1, 0x01, 1, 0x02];
-        request.extend([0xa3, 0x01, 0x18, 0x31, 0x02, 0x05, 0x03, 0x01]);
+        request.extend([0xf4, 0x01, 49, 0x02, 0x05, 0x03, 0x01, 0xff]);
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         socket.send_to(&request, &addr).await.unwrap();
         let mut reply = [0u8; 1500];
         let n = socket.recv(&mut reply).await.unwrap();
         assert_eq!(&reply[..9], &[0xc0, 0x44, 0x4d, 0x00, 0x02, 1, 0x02, 1, 0x01], "CIDs swapped");
-        assert_eq!(xip_runtime_host::xip_abi::cbor::get_int(&reply[9..n], 1).unwrap(), Some(49));
+        assert_eq!(fval::compat::get_int(&reply[9..n], 1).unwrap(), Some(49));
     })
     .await;
     child.kill().await.unwrap();

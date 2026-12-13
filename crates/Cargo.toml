@@ -12,7 +12,8 @@ dmesh-rawnan = { git = "https://github.com/costinm/dmesh" }
 uart-codec = { git = "https://github.com/costinm/dmesh" }
 mesh-uart = { git = "https://github.com/costinm/dmesh" }
 mesh = { git = "https://github.com/costinm/ssh-mesh" }
-mesh-api = { git = "https://github.com/costinm/ssh-mesh", default-features = false }
+fval = { git = "https://github.com/costinm/fval", default-features = false }
+frpc = { git = "https://github.com/costinm/fval", default-features = false }
 quic-base = { git = "https://github.com/costinm/ssh-mesh", default-features = false }
 quic-link = { git = "https://github.com/costinm/ssh-mesh", default-features = false }
 quic-mux = { git = "https://github.com/costinm/ssh-mesh", default-features = false }

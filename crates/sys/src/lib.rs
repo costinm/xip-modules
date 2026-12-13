@@ -16,7 +16,8 @@ mod tables;
 
 use alloc::{vec, vec::Vec};
 use api_gen::Api;
-use xip_abi::{*, cbor};
+use fval::compat as cbor;
+use xip_abi::{*};
 
 /// The state block of this component (the module's `--state` is the sum of the blocks of its components): the table handed to the host.
 pub const STATE_BYTES: usize = 64;

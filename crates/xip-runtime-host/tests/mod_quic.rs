@@ -1,7 +1,7 @@
 //! `mod_quic2` (and `mod_disc`) as wasm modules of the host runtime: the same modules as the devices.
 mod common;
 use common::module;
-use xip_abi::cbor;
+use fval::compat as cbor;
 use xip_runtime_host::Runtime;
 
 #[test]
@@ -13,7 +13,7 @@ fn quic_module_attaches_and_reports_status() {
     m.set_component(55);
     m.start(b"");
     rt.run(0);
-    let status = m.request(55, 1, &[0xa0]).expect("status");
+    let status = m.request(55, 1, &[0xf4, 0xff]).expect("status");
     assert_eq!(cbor::get_int(&status, 1).unwrap(), Some(0), "{status:02x?}");
 }
 
@@ -24,7 +24,7 @@ fn disc_module_announces_its_record() {
     m.set_component(47);
     m.start(b"");
     rt.run(0);
-    let r = m.request(47, 1, &[0xa0]);
+    let r = m.request(47, 1, &[0xf4, 0xff]);
     assert!(r.is_ok(), "{r:?}");
 }
 

@@ -1,6 +1,6 @@
 //! Canonical DMesh probe service over either native TCP or module streams.
 use super::*;
-use mesh_api::envelope::{self as tagged, Name, Record};
+use frpc::envelope::{self as tagged, Name, Record};
 use quic_tools::{self as service, DEFAULT_PROBE_MAX_STREAM_PAYLOAD, ProbePayload};
 const TICK: i32 = 90;
 const MAX_HEADER: usize = service::PROBE_REQUEST_MAX;
@@ -87,7 +87,7 @@ impl Connection {
         self.next_read = now.saturating_add(request.initial_consume_delay_ms.unwrap_or(0) as u64);
         let mut value = [0; 48];
         let mut w = Writer::new(&mut value);
-        w.map(if request.upload_bytes() == 0 { 2 } else { 3 })
+        w.begin_tagged()
             .uint(1)
             .uint(request.download_bytes())
             .uint(2)
@@ -95,6 +95,7 @@ impl Connection {
         if request.upload_bytes() != 0 {
             w.uint(3).uint(request.upload_bytes());
         }
+        w.end();
         self.response_len = tagged::encode_numeric_response(
             service::PROBE_COMPONENT,
             service::PROBE_HANDLER,
@@ -115,8 +116,8 @@ impl Connection {
         let mut at = 0;
         while self.request.is_none() && at < bytes.len() {
             if self.header.is_empty() {
-                match cbor::decode_envelope_prefix(&bytes[at..], MAX_HEADER) {
-                    cbor::DevicePrefix::Complete {
+                match tagged::decode_device_request_prefix(&bytes[at..], MAX_HEADER) {
+                    tagged::DevicePrefix::Complete {
                         envelope,
                         body_offset,
                     } => {
@@ -131,8 +132,8 @@ impl Connection {
                         self.open(record, now)?;
                         break;
                     }
-                    cbor::DevicePrefix::Incomplete => {}
-                    cbor::DevicePrefix::Invalid => {
+                    tagged::DevicePrefix::Incomplete => {}
+                    tagged::DevicePrefix::Invalid => {
                         return Err(if bytes[at..].len() > MAX_HEADER {
                             ERR_SIZE
                         } else {
@@ -148,8 +149,8 @@ impl Connection {
             self.header.push(bytes[at]);
             at += 1;
             let header = core::mem::take(&mut self.header);
-            match cbor::decode_envelope_prefix(&header, MAX_HEADER) {
-                cbor::DevicePrefix::Complete { envelope, .. } => {
+            match tagged::decode_device_request_prefix(&header, MAX_HEADER) {
+                tagged::DevicePrefix::Complete { envelope, .. } => {
                     let record = Record {
                         component: Some(Name::Tag(envelope.component as u64)),
                         method: Some(Name::Tag(envelope.method as u64)),
@@ -159,10 +160,10 @@ impl Connection {
                     };
                     self.open(record, now)?;
                 }
-                cbor::DevicePrefix::Incomplete => {
+                tagged::DevicePrefix::Incomplete => {
                     self.header = header;
                 }
-                cbor::DevicePrefix::Invalid => return Err(ERR_ARG),
+                tagged::DevicePrefix::Invalid => return Err(ERR_ARG),
             }
         }
         if self.request.is_some() && at < bytes.len() {
@@ -314,9 +315,9 @@ impl Driver {
         if call.component == C_TEST && call.method == 2 && call.wants_response() {
             let mut out = [0; 256];
             let mut w = Writer::new(&mut out);
-            w.map(1).uint(1).array(self.connections.len());
+            w.begin_tagged().uint(1).array();
             for c in &self.connections {
-                w.map(8)
+                w.begin_tagged()
                     .uint(1)
                     .uint(c.handle as u64)
                     .uint(2)
@@ -332,8 +333,10 @@ impl Driver {
                     .uint(7)
                     .uint(c.packet_len as u64)
                     .uint(8)
-                    .boolean(c.done);
+                    .boolean(c.done)
+                    .end();
             }
+            w.end().end();
             if let Some(bytes) = w.finish() {
                 hw.reply(call, bytes);
             }
@@ -522,7 +525,7 @@ mod tests {
                         client.read_to_end(&mut ref_wire).await.unwrap();
                         responder.await.unwrap();
 
-                        let mut dec = mesh_api::cbor::Decoder::new(&ref_wire);
+                        let mut dec = fval::wire::Decoder::new(&ref_wire);
                         dec.skip().unwrap();
                         let ref_hdr_len = dec.position();
                         let ref_header = &ref_wire[..ref_hdr_len];

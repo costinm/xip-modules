@@ -1,10 +1,9 @@
 //! Opaque publication transport. No signing, certificate or identity policy.
 use dmesh_discovery::announce;
-use mesh_api::envelope as tagged;
-use xip_abi::{
-    cbor::{self, Item, Reader, Writer},
-    ERR_ARG,
-};
+use frpc::envelope as tagged;
+use fval::compat as cbor;
+use fval::compat::{Item, Reader, Writer};
+use xip_abi::ERR_ARG;
 
 /// HOST_START uses this to validate the optional opaque publication.
 
@@ -19,6 +18,11 @@ pub fn start_record(data: &[u8]) -> Result<&[u8], i32> {
             _ => Err(ERR_ARG),
         },
     }
+}
+
+fn non_empty_map(fields: &[u8]) -> bool {
+    let mut r = Reader::new(fields);
+    matches!(r.next(), Some(Item::BeginMap | Item::BeginTagged)) && !r.at_end()
 }
 
 /// Announcements are observations, never another application handler request.
@@ -37,9 +41,7 @@ pub fn is_announcement(packet: &[u8]) -> bool {
                         | announce::ANNOUNCE_WAKE
                 ))
             )
-            && r.fields.is_some_and(
-                |fields| matches!(Reader::new(fields).next(), Some(Item::Map(n)) if n > 0),
-            )
+            && r.fields.is_some_and(non_empty_map)
     })
 }
 
@@ -57,11 +59,11 @@ pub fn response(packet: &[u8], id: u64, out: &mut [u8]) -> Option<usize> {
         return None;
     }
     let fields = r.fields?;
-    if !matches!(Reader::new(fields).next(), Some(Item::Map(n)) if n > 0) {
+    if !non_empty_map(fields) {
         return None;
     }
     let mut w = Writer::new(out);
-    w.map(4)
+    w.begin_tagged()
         .uint(1)
         .uint(announce::ANNOUNCE_COMPONENT)
         .uint(2)
@@ -69,7 +71,8 @@ pub fn response(packet: &[u8], id: u64, out: &mut [u8]) -> Option<usize> {
         .uint(3)
         .uint(id)
         .uint(5)
-        .raw(fields);
+        .raw(fields)
+        .end();
     w.finish().map(|b| b.len())
 }
 
@@ -115,7 +118,7 @@ mod tests {
         }
         // A future supplier schema is transported without Announce decoding.
         let unknown = [
-            0xa3, 1, 6, 2, 2, 5, 0xa1, 0x18, 99, 0xa1, 1, 0x42, 0x7e, 0x7d,
+            0xf4, 1, 6, 2, 2, 5, 0xf4, 0x63, 0xf4, 1, 0x82, 0x7e, 0x7d, 0xff, 0xff, 0xff,
         ];
         let mut out = [0; 80];
         let n = response(&unknown, 7, &mut out).unwrap();
@@ -128,15 +131,15 @@ mod tests {
     #[test]
     fn empty_and_non_announcement_publications_do_not_invent_identity_responses() {
         assert_eq!(start_record(&[]), Ok(&[][..]));
-        assert_eq!(start_record(&[0xa0]), Ok(&[][..]));
-        assert_eq!(start_record(&[0xa1, 2, 0x42, 1, 2]), Ok(&[1, 2][..]));
-        assert_eq!(start_record(&[0xa1, 2, 0x61, b'x']), Err(ERR_ARG));
+        assert_eq!(start_record(&[0xf4, 0xff]), Ok(&[][..]));
+        assert_eq!(start_record(&[0xf4, 2, 0x82, 1, 2, 0xff]), Ok(&[1, 2][..]));
+        assert_eq!(start_record(&[0xf4, 2, 0x01, 0xff]), Err(ERR_ARG));
         let mut out = [0; 255];
-        for record in [&[][..], b"opaque", &[0xa4, 1, 6, 2, 2, 3, 1, 5, 0xa0]] {
+        for record in [&[][..], b"opaque", &[0xf4, 1, 6, 2, 2, 3, 1, 5, 0xf4, 0xff, 0xff]] {
             assert_eq!(response(record, 42, &mut out), None);
             assert!(!is_announcement(record));
         }
-        let announcement = [0xa3, 1, 6, 2, 2, 5, 0xa1, 1, 1];
+        let announcement = [0xf4, 1, 6, 2, 2, 5, 0xf4, 1, 1, 0xff, 0xff];
         assert!(is_announcement(&announcement));
         assert_eq!(response(&announcement, 1, &mut [0; 2]), None);
     }

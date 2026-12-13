@@ -7,11 +7,10 @@
 #define XIP_MAX_INSTANCES 4
 #define XIP_WIRE_MAX 8
 #define NATIVE_FALLBACK_COMPONENT 49
-#define QUIC_CONSOLE_COMPONENT 20
 #define portMAX_DELAY -1
 #define portENTER_CRITICAL(p) ((void)(p))
 #define portEXIT_CRITICAL(p) ((void)(p))
-struct xip_instance {uint32_t id;int component;uint32_t port,stream;bool start_done;int envelope_components[XIP_COMPONENTS_MAX];struct{int id;}wire[XIP_WIRE_MAX];struct{char name[16];}comps[XIP_COMPONENTS_MAX];const uint8_t *start_request;size_t start_len;};
+struct xip_instance {uint32_t id;int component;uint32_t port,stream;bool start_done;struct{int id;}wire[XIP_WIRE_MAX];struct{char name[16];}comps[XIP_COMPONENTS_MAX];const uint8_t *start_request;size_t start_len;};
 static struct xip_instance *registry[XIP_MAX_INSTANCES],owner,console;
 static int registry_lock,exec_lock,starts,published,loads,initialization_error,load_error;
 static struct {int (*request_start)(int32_t,uint32_t);} hooks;
@@ -23,11 +22,11 @@ static void components_publish(struct xip_instance *in){assert(in->start_done);p
 /* ACTUAL_RESOLVER */
 /* ACTUAL_INITIALIZER */
 static int load(int32_t c,uint32_t port){loads++;if(load_error)return load_error;
-    if(c==47 || c==52 || (!c && port==250)){owner=(struct xip_instance){.id=2,.component=47,.port=250,.envelope_components={52}};registry[1]=&owner;return 0;}
+    if(c==47 || c==52 || (!c && port==250)){owner=(struct xip_instance){.id=2,.component=47,.port=250,.wire={{52}}};registry[1]=&owner;return 0;}
     return XIP_ERR_NOTFOUND;
 }
 int main(void){
-    console=(struct xip_instance){.id=1,.component=20,.start_done=true};registry[0]=&console;hooks.request_start=load;int error=0;
+    console=(struct xip_instance){.id=1,.component=NATIVE_FALLBACK_COMPONENT,.start_done=true};registry[0]=&console;hooks.request_start=load;int error=0;
     assert(request_target(47,0,&error)==&owner && !error && starts==1 && loads==1 && published==1);
     assert(request_target(52,0,&error)==&owner && starts==1 && loads==1);
     assert(request_target(0,250,&error)==&owner && starts==1);

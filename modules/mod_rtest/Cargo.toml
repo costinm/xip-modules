@@ -11,7 +11,8 @@ publish = false
 
 [dependencies]
 xip-abi = { path = "../../crates/xip-abi", features = ["allocator-api"] }
-mesh-api = { git = "https://github.com/costinm/ssh-mesh", default-features = false }
+fval = { git = "https://github.com/costinm/fval", default-features = false }
+frpc = { git = "https://github.com/costinm/fval", default-features = false }
 quic-tools = { git = "https://github.com/costinm/ssh-mesh", default-features = false }
 
 [dev-dependencies]

@@ -25,14 +25,14 @@ fn serve_request_stop(name: &str) {
     let (rt, m) = started(name, "serve");
     rt.run(10);
     assert!(!m.ended());
-    let one = [0xa1, 0x01, 0x63, b'o', b'n', b'e'];
-    let two = [0xa1, 0x01, 0x63, b't', b'w', b'o'];
+    let one = [0xf4, 0x01, 0x83, b'o', b'n', b'e', 0xff];
+    let two = [0xf4, 0x01, 0x83, b't', b'w', b'o', 0xff];
     assert_eq!(m.post(2, 1, &one), 0);
     rt.run(1);
     assert!(m.find_event(0x7e10, "one").is_some());
     assert_eq!(m.request(2, 1, &two).unwrap(), two);
     let info = m.request(2, 2, &[]).unwrap(); // {1: calls, 2: mode}
-    assert!(info.len() > 3 && info[0] == 0xa2);
+    assert!(info.len() > 3 && info[0] == 0xf4);
     let calls = m.calls();
     rt.run(3600 * 1000); // an hour of idle: the module is not called
     assert_eq!(m.calls(), calls);
@@ -263,7 +263,7 @@ fn _keep(_: *mut c_void) {}
 
 #[test]
 fn now_bench_rejects_truncated_or_corrupt_payloads_and_generates_full_response() {
-    use xip_abi::cbor;
+    use fval::compat as cbor;
     let rt = Runtime::default();
     rt.add_native_link("espnow", PKT_MAX, xip_runtime_host::NativeTx::Done);
     rt.set_quic_classifier(true);
@@ -274,9 +274,18 @@ fn now_bench_rejects_truncated_or_corrupt_payloads_and_generates_full_response()
     // The bench speaks CBOR datagrams: long header (0xc0, 0x444d0002, DCID 01, SCID 02), envelope {1: 2, 2: 40 ping, 3: seq, 4: size, 5: pattern}.
     let byte = |seq: u32, i: usize| (seq.rotate_left((i % 32) as u32) ^ (i as u32).wrapping_mul(73) ^ ((i as u32) >> 8)) as u8;
     let mut payload = vec![0xc0, 0x44, 0x4d, 0x00, 0x02, 1, 0x01, 1, 0x02];
-    payload.extend([0xa5, 0x01, 0x02, 0x02, 0x18, 40, 0x03, 0x1a, 0, 0, 0, 37, 0x04, 0x1a, 0, 0, 0x05, 0xa8, 0x05, 0x59]);
-    payload.extend((1448u16 - 31).to_be_bytes());
-    payload.extend((0..1448 - 31).map(|i| byte(37, i)));
+    let pad_len = 1448usize - 9 - 12 - 3 - 1;
+    let pattern: Vec<u8> = (0..pad_len).map(|i| byte(37, i)).collect();
+    let mut env = [0u8; 1448];
+    let mut w = cbor::Writer::new(&mut env);
+    w.begin_tagged()
+        .uint(1).uint(2)
+        .uint(2).uint(40)
+        .uint(3).uint(37)
+        .uint(4).uint(1448)
+        .uint(5).bytes(&pattern)
+        .end();
+    payload.extend_from_slice(w.finish().unwrap());
     assert_eq!(payload.len(), 1448);
     assert_eq!(rt.inject_frame("espnow", 0x060504030201, 0, &payload), 0);
     rt.run(0);
@@ -286,15 +295,15 @@ fn now_bench_rejects_truncated_or_corrupt_payloads_and_generates_full_response()
     assert_eq!(sent[0].1.len(), 1448);
     assert_eq!(&sent[0].1[..9], &[0xc0, 0x44, 0x4d, 0x00, 0x02, 1, 0x02, 1, 0x01]);
     assert_eq!(cbor::get_int(&sent[0].1[9..], 2).unwrap(), Some(41));
-    assert_eq!(&sent[0].1[9 + 22..], &payload[9 + 22..]);
+    assert_eq!(&sent[0].1[9 + 15..], &payload[9 + 15..]);
     // Header still declares 1448: truncation cannot be accepted as a shorter packet.
     assert_eq!(rt.inject_frame("espnow", 0x060504030201, 0, &payload[..1447]), 0);
     rt.run(0);
-    payload[1447] ^= 1;
+    payload[1446] ^= 1;
     assert_eq!(rt.inject_frame("espnow", 0x060504030201, 0, &payload), 0);
     rt.run(0);
     assert!(rt.take_link_tx("espnow").is_empty());
-    let info = m.request(2, 2, &[0xa0]).unwrap();
+    let info = m.request(2, 2, &[0xf4, 0xff]).unwrap();
     assert_eq!(rt.quic_stats().long_cbor_bad, 1, "the truncated envelope never reaches the module");
     assert_eq!(cbor::get_int(&info, 7).unwrap(), Some(1));
     assert_eq!(cbor::get_int(&info, 10).unwrap(), Some(1));
@@ -306,10 +315,10 @@ fn now_bench_rejects_truncated_or_corrupt_payloads_and_generates_full_response()
     let m = rt.add_module(module("mod_rtest"), 512).unwrap(); m.set_component(2);
     rt.set_quic_classifier(true);
     m.start(b"now listen rxonly size=1448 secs=60"); rt.run(0);
-    payload[1447] ^= 1;
+    payload[1446] ^= 1;
     assert_eq!(rt.inject_frame("espnow", 0x060504030201, 0, &payload), 0); rt.run(0);
     assert!(rt.take_link_tx("espnow").is_empty(), "RX-only must not generate an echo");
-    let info = m.request(2, 2, &[0xa0]).unwrap();
+    let info = m.request(2, 2, &[0xf4, 0xff]).unwrap();
     assert_eq!(cbor::get_int(&info, 7).unwrap(), Some(1));
     assert_eq!(cbor::get_int(&info, 9).unwrap(), Some(0));
     m.stop(); rt.run(0);

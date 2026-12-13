@@ -29,7 +29,7 @@ jobs:
         run: |
           . ./env.sh
           command -v cbindgen
-          command -v mesh-api-gen
+          command -v fval-gen || command -v mesh-api-gen
           scripts/test-host.sh generated
       - name: C and Python host regressions
         run: |

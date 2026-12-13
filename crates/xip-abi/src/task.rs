@@ -270,7 +270,7 @@ fn reply_busy(hw: &Hw, call: &CallView) -> i32 {
         if let Ok((p, cap)) = hw.pkt_buf(call.pkt) {
             if cap >= 1 {
                 unsafe {
-                    p.write(0x24);
+                    p.write(0xd4);
                 }
                 if hw.pkt_keep(call.pkt)<0 {return ERR_NOMEM;}
                 let rc=hw.send(call.pkt,1,call.from,call.component,call.method,call.id);
@@ -279,7 +279,7 @@ fn reply_busy(hw: &Hw, call: &CallView) -> i32 {
             }
         }
     }
-    hw.reply(call, &[0x24])
+    hw.reply(call, &[0xd4])
 }
 
 struct Alarm {
@@ -893,7 +893,7 @@ mod tests {
         c.id = 123;
         assert_eq!(task.handle(&hw, &c), RET_CONTINUE as i32);
         assert_eq!(task.rejected_calls(), 1);
-        assert_eq!(f.sends.borrow().as_slice(), &[(7, alloc::vec![0x24])]);
+        assert_eq!(f.sends.borrow().as_slice(), &[(7, alloc::vec![0xd4])]);
         assert!(f.timers.borrow()[0].is_some());
         assert_eq!(
             task.handle(&hw, &call(HOST_COMPONENT as i32, HOST_STOP as i32)),

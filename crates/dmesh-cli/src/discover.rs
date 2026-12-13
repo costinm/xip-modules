@@ -50,12 +50,12 @@ pub(super) fn association_error(identity: &str, endpoint: SocketAddr, error: Str
     }
 }
 
-pub(super) fn multicast_line(a: &announce::Announce, endpoint: SocketAddr) -> String {
+pub(super) fn multicast_line(a: &announce::Announce, record: &[u8], endpoint: SocketAddr) -> String {
     let id = vip(a);
     format!(
         "{} via=multicast endpoint={endpoint} authenticated={} {}",
         prefix(&id, &id, mac(a, endpoint)),
-        a.has_identity() && announce::verify_identity(*a),
+        a.has_identity() && announce::verify_identity(record),
         announce_log_fields(a).join(" ")
     )
 }
@@ -110,7 +110,10 @@ pub(super) fn run() -> Result<(), String> {
     Ok(())
 }
 
-fn take_item<'a>(data: &'a [u8], d: &mut minicbor::Decoder<'a>) -> Result<&'a [u8], String> {
+fn take_item<'a>(
+    data: &'a [u8],
+    d: &mut fval::wire::Decoder<'a>,
+) -> Result<&'a [u8], String> {
     let at = d.position();
     d.skip().map_err(|e| e.to_string())?;
     Ok(&data[at..d.position()])
@@ -118,9 +121,9 @@ fn take_item<'a>(data: &'a [u8], d: &mut minicbor::Decoder<'a>) -> Result<&'a [u
 
 pub(super) fn decode_nodes(reporter: &str, data: &[u8]) -> Result<Vec<ObservedNode>, String> {
     use dmesh_discovery::discovery_nodes as wire;
-    let mut d = minicbor::Decoder::new(data);
+    let mut d = fval::wire::Decoder::new(data);
     let header = take_item(data, &mut d)?;
-    let header = mesh::mesh_api::envelope::decode(header).ok_or("missing discovery response header")?;
+    let header = frpc::envelope::decode(header).ok_or("missing discovery response header")?;
     if !wire::is_header(header) {
         return Err("unsupported discovery.nodes format".into());
     }
@@ -141,7 +144,7 @@ pub(super) fn decode_nodes(reporter: &str, data: &[u8]) -> Result<Vec<ObservedNo
         if a.device_id().is_empty() {
             continue;
         }
-        let verified = a.has_identity() && announce::verify_identity(a);
+        let verified = a.has_identity() && announce::verify_identity(row.record);
         let identity = if verified || !a.has_identity() {
             vip(&a)
         } else {
@@ -229,7 +232,7 @@ mod tests {
         assert!(line.contains("uptime_secs=0"));
         assert!(!line.contains("fc00:"));
         let a = announce::decode_announce(&payload).unwrap();
-        let direct = multicast_line(&a, "[fe80::12bd:a3ff:feac:5a20]:3339".parse().unwrap());
+        let direct = multicast_line(&a, &payload, "[fe80::12bd:a3ff:feac:5a20]:3339".parse().unwrap());
         assert!(direct.contains("mac=10:bd:a3:ac:5a:20 via=multicast"));
     }
     #[test]
@@ -306,14 +309,14 @@ fn persist_nodes(reporter: &str, data: &[u8]) -> Result<(), String> {
     use dmesh_discovery::discovery_nodes as wire;
     decode_nodes(reporter, data)?;
     let inventory = crate::inventory::Inventory::from_env()?;
-    let mut d = minicbor::Decoder::new(data);
+    let mut d = fval::wire::Decoder::new(data);
     take_item(data, &mut d)?;
     while d.position() < data.len() {
         let item = take_item(data, &mut d)?;
         if item == wire::END { break; }
         let row = wire::Observation::decode(item).ok_or("invalid discovery observation")?;
         if let Some(a) = announce::decode_announce(row.record) {
-            inventory.observe_signed(&a, row.peer, &format!("discovery.nodes:{reporter}:{}",row.bearer), "")?;
+            inventory.observe_signed(&a, row.record, row.peer, &format!("discovery.nodes:{reporter}:{}",row.bearer), "")?;
         }
     }
     Ok(())

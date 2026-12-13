@@ -137,5 +137,5 @@ packed = "__attribute__((packed))"
 
 [parse]
 parse_deps = true
-include = ["mesh-api"]
-extra_bindings = ["mesh-api"]
+include = ["frpc"]
+extra_bindings = ["frpc"]

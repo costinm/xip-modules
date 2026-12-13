@@ -9,7 +9,7 @@
 #![no_std]
 
 use core::ffi::c_void;
-use xip_abi::cbor::Writer;
+use fval::compat::Writer;
 use xip_abi::*;
 
 pub use api_gen::COMPONENT;
@@ -207,7 +207,7 @@ impl Module for State {
             Err(rc) => {
                 let mut e = [0u8; 12];
                 let mut w = Writer::new(&mut e);
-                w.map(1).uint(99).int(rc as i64);
+                w.begin_tagged().uint(99).int(rc as i64).end();
                 if let Some(r) = w.finish() {
                     hw.reply(c, r);
                 }

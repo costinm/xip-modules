@@ -3,16 +3,14 @@
 #include "xip_cbor.h"
 #include "xip_envelope.h"
 
-static const uint8_t empty_map[1] = {0xa0};
+static const uint8_t empty_map[XIP_CBOR_EMPTY_MAP_LEN] = XIP_CBOR_EMPTY_MAP_BYTES;
 
 xip_envelope_kind xip_envelope_parse(const uint8_t *cbor, size_t len, xip_envelope *e)
 {
     memset(e, 0, sizeof(*e));
-    e->fields = empty_map; e->fields_len = 1;
-    if (!cbor || !len || (cbor[0] >> 5) != 5) return XIP_ENV_NOT_MAP;
-    xip_cbor_r whole;
-    xip_cbor_reader(&whole,cbor,len);
-    if (xip_cbor_skip(&whole) || whole.len) return XIP_ENV_INVALID;
+    e->fields = empty_map; e->fields_len = sizeof(empty_map);
+    if (!xip_cbor_is_map_head(cbor, len)) return XIP_ENV_NOT_MAP;
+    if (!xip_cbor_valid_map(cbor, len)) return XIP_ENV_INVALID;
     xip_cbor_r v;
     xip_cbor_item it;
     const bool answer = xip_cbor_get(cbor, len, 6, &v) == 0 || xip_cbor_get(cbor, len, 7, &v) == 0;
@@ -29,9 +27,7 @@ xip_envelope_kind xip_envelope_parse(const uint8_t *cbor, size_t len, xip_envelo
     if (f == 0) {
         xip_cbor_r probe = v;
         if (xip_cbor_next(&probe, &it) || it.type != XIP_CBOR_MAP) return XIP_ENV_INVALID;
-        xip_cbor_r span = v;
-        if (xip_cbor_skip(&span)) return XIP_ENV_INVALID;
-        e->fields = v.p; e->fields_len = v.len - span.len;
+        e->fields = v.p; e->fields_len = v.len - probe.len;
     }
     return XIP_ENV_REQUEST;
 }
@@ -49,23 +45,30 @@ size_t xip_envelope_head(uint8_t *out, size_t cap, int32_t component, int32_t me
 {
     xip_cbor_w w;
     xip_cbor_init(&w, out, cap);
-    xip_cbor_map(&w, 4);
+    xip_cbor_open_tagged_raw(&w);
     xip_cbor_uint(&w, 1); xip_cbor_int(&w, component);
     xip_cbor_uint(&w, 2); xip_cbor_int(&w, method);
     xip_cbor_uint(&w, 3); xip_cbor_uint(&w, id);
-    if (error < 0) { xip_cbor_uint(&w, 7); xip_cbor_int(&w, error); } else xip_cbor_uint(&w, 6);
-    const int n = xip_cbor_done(&w);
+    if (error < 0) {
+        xip_cbor_uint(&w, 7); xip_cbor_int(&w, error);
+        xip_cbor_close_raw(&w);
+    } else {
+        xip_cbor_uint(&w, 6);
+    }
+    const int n = xip_cbor_done_open(&w);
     return n < 0 ? 0 : (size_t)n;
 }
 
 bool xip_envelope_is_error(const uint8_t *p, size_t len, int32_t *error)
 {
-    if (!p || !len || (p[0] >> 5) != 1) return false;
+    if (!p || !len) return false;
     xip_cbor_r r;
     xip_cbor_item it;
     int64_t v;
     xip_cbor_reader(&r, p, len);
-    if (xip_cbor_next(&r, &it) || r.len != 0 || xip_cbor_as_int(&it, &v) || v >= 0 || v < INT32_MIN) return false;
+    if (xip_cbor_next(&r, &it) || it.type != XIP_CBOR_NEGINT) return false;
+    if (r.len != 0) return false;
+    if (xip_cbor_as_int(&it, &v) || v >= 0 || v < INT32_MIN) return false;
     *error = (int32_t)v;
     return true;
 }

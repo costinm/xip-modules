@@ -2,10 +2,8 @@
 use crate::store::{self, File, Layout, MAX_FILE, NOSPACE, PAGE, VERSION};
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
-use xip_abi::{
-    cbor, CallView, Hw, ERR_ARG, ERR_BUSY, ERR_IO, ERR_NOMEM, ERR_NOTFOUND, ERR_SIZE,
-    ERR_UNSUPPORTED, PKT_MAX, STREAM_CLOSED, STREAM_DATA, STREAM_FIN, STREAM_OPEN,
-};
+use fval::compat as cbor;
+use xip_abi::{CallView, Hw, ERR_ARG, ERR_BUSY, ERR_IO, ERR_NOMEM, ERR_NOTFOUND, ERR_SIZE, ERR_UNSUPPORTED, PKT_MAX, STREAM_CLOSED, STREAM_DATA, STREAM_FIN, STREAM_OPEN};
 const EVENT: i32 = 103;
 pub const LOCAL_MAX: u32 = xip_abi::FILES_LOCAL_MAX;
 pub const FILES_COMPONENT: i32 = xip_abi::FILES_COMPONENT as i32;
@@ -24,7 +22,7 @@ struct Local {
     body_at: usize,
     body_len: usize,
 }
-fn bytes(data: &[u8], tag: u64) -> Result<&[u8], i32> {
+fn bytes(data: &[u8], tag: u32) -> Result<&[u8], i32> {
     match cbor::get(data, tag)
         .map_err(|_| ERR_ARG)?
         .and_then(|mut r| r.next())
@@ -160,7 +158,7 @@ impl Upload {
         }
     }
 }
-fn integer(fields: &[u8], key: u64, default: u32) -> Result<u32, i32> {
+fn integer(fields: &[u8], key: u32, default: u32) -> Result<u32, i32> {
     match cbor::get_int(fields, key).map_err(|_| ERR_ARG)? {
         None => Ok(default),
         Some(v) => u32::try_from(v).map_err(|_| ERR_ARG),
@@ -180,7 +178,7 @@ fn name(fields: &[u8]) -> Result<[u8; 8], i32> {
     out[..b.len()].copy_from_slice(b);
     Ok(out)
 }
-fn flag(fields: &[u8], key: u64) -> Result<bool, i32> {
+fn flag(fields: &[u8], key: u32) -> Result<bool, i32> {
     match cbor::get(fields, key).map_err(|_| ERR_ARG)? {
         None => Ok(false),
         Some(mut r) => match r.next() {
@@ -263,10 +261,10 @@ impl Transfer {
             after=[0;8];after[..entry.name_len as usize].copy_from_slice(&entry.name[..entry.name_len as usize]);
             entries.push(entry);
         }
-        w.map(2).uint(1).array(entries.len());
-        for e in entries {w.map(6).uint(1).bytes(&e.name[..e.name_len as usize]).uint(2).uint(e.version as u64)
-            .uint(3).uint(e.len as u64).uint(4).uint(1).uint(5).boolean(true).uint(16).uint(self.ns as u64);}
-        w.uint(2).boolean(more);Ok(())
+        w.begin_tagged().uint(1).array();
+        for e in entries {w.begin_tagged().uint(1).bytes(&e.name[..e.name_len as usize]).uint(2).uint(e.version as u64)
+            .uint(3).uint(e.len as u64).uint(4).uint(1).uint(5).boolean(true).uint(16).uint(self.ns as u64).end();}
+        w.end().uint(2).boolean(more).end();Ok(())
     }
     fn memory_pump(&mut self,hw:Hw)->Result<(),i32>{
         if self.error<0{return self.output(hw);}
@@ -779,37 +777,24 @@ impl Transfer {
         }
         let mut fields = [0; 256];
         let mut reader = cbor::Reader::new(data);
-        let Some(cbor::Item::Map(count)) = reader.next() else {
+        if !matches!(reader.next(), Some(cbor::Item::BeginMap | cbor::Item::BeginTagged)) {
             return Err(ERR_ARG);
-        };
-        let mut kept = 0;
+        }
         let replaced = |key| {
             key == 13
                 || (matches!(request.method, 18 | 19) && key == 2)
                 || (request.method == 17 && key == 7)
         };
-        for _ in 0..count {
-            let Some(cbor::Item::Uint(key)) = reader.next() else {
-                return Err(ERR_ARG);
-            };
-            if !replaced(key) {
-                kept += 1;
-            }
-            if !reader.skip() {
-                return Err(ERR_ARG);
-            };
-        }
-        let extra = matches!(request.method, 17 | 18 | 19) as usize;
         let mut w = cbor::Writer::new(&mut fields);
-        w.map(kept + extra);
-        reader = cbor::Reader::new(data);
-        reader.next();
-        for _ in 0..count {
+        w.map();
+        while !reader.at_end() {
             let Some(cbor::Item::Uint(key)) = reader.next() else {
                 return Err(ERR_ARG);
             };
             let start = reader.rest();
-            reader.skip();
+            if !reader.skip() {
+                return Err(ERR_ARG);
+            }
             if !replaced(key) {
                 w.uint(key).raw(&start[..start.len() - reader.rest().len()]);
             }
@@ -824,6 +809,7 @@ impl Transfer {
             };
             w.uint(7).uint(len as u64);
         }
+        w.end();
         let call = CallView {
             component: 44,
             method,
@@ -882,27 +868,29 @@ impl Transfer {
             since = b.last();
             batches.push(b);
         }
-        w.map(3)
+        w.begin_tagged()
             .uint(1)
             .uint(newest)
             .uint(2)
             .uint(if oldest == u64::MAX { 0 } else { oldest })
             .uint(14)
-            .array(batches.len());
+            .array();
         let mut data = [0; LOCAL_MAX as usize];
         for b in batches {
             if b.size != 0 {
                 self.layout
                     .read(hw, b.at + 14, &mut data[..b.size as usize])?;
             }
-            w.map(3)
+            w.begin_tagged()
                 .uint(1)
                 .uint(b.first)
                 .uint(2)
                 .uint(b.count as u64)
                 .uint(13)
-                .bytes(&data[..b.size as usize]);
+                .bytes(&data[..b.size as usize])
+                .end();
         }
+        w.end().end();
         Ok(())
     }
     fn next_batch(&mut self, hw: Hw) -> Result<(), i32> {
@@ -1603,7 +1591,7 @@ impl Transfer {
                     if self.local.is_some() {
                         w.int(self.error as i64);
                     } else {
-                        w.map(1).uint(7).int(self.error as i64);
+                        w.begin_tagged().uint(7).int(self.error as i64).end();
                     }
                 } else if self.local.is_some_and(|l| l.request.method == 17) {
                     let mut data = [0; LOCAL_MAX as usize];
@@ -1611,7 +1599,7 @@ impl Transfer {
                         self.read_content(hw, self.read_at, &mut data[..self.read_len as usize])?;
                     }
                     let offset = self.read_at - self.old.unwrap().at - 16;
-                    w.map(6)
+                    w.begin_tagged()
                         .uint(1)
                         .uint(self.version as u64)
                         .uint(2)
@@ -1623,25 +1611,27 @@ impl Transfer {
                         .uint(6)
                         .uint(offset as u64)
                         .uint(13)
-                        .bytes(&data[..self.read_len as usize]);
+                        .bytes(&data[..self.read_len as usize])
+                        .end();
                 } else if self.local.is_some_and(|l| l.request.method == 20) {
                     self.local_logs(hw, &mut w)?;
                 } else if self.method == 9 {
                     let (free, dirty, largest) = self.collection_space(hw)?;
                     let plan = self.collection.as_ref().ok_or(ERR_ARG)?;
-                    w.map(5).uint(1).uint(free as u64).uint(2).uint(dirty as u64)
+                    w.begin_tagged().uint(1).uint(free as u64).uint(2).uint(dirty as u64)
                         .uint(3).uint(largest as u64).uint(4).uint(plan.processed as u64)
-                        .uint(5).uint(plan.erased as u64);
+                        .uint(5).uint(plan.erased as u64).end();
                 } else if matches!(self.method, 13 | 14) {
-                    w.map(3)
+                    w.begin_tagged()
                         .uint(1)
                         .uint(self.version as u64)
                         .uint(2)
                         .uint(self.size as u64)
                         .uint(6)
-                        .uint(self.record as u64);
+                        .uint(self.record as u64)
+                        .end();
                 } else if matches!(self.method, 2 | 3 | 4) {
-                    w.map(if self.method == 3 { 6 } else { 4 })
+                    w.begin_tagged()
                         .uint(1)
                         .uint(self.version as u64)
                         .uint(2)
@@ -1656,10 +1646,11 @@ impl Transfer {
                             .uint(6)
                             .uint((self.read_at - self.old.unwrap().at - 16) as u64);
                     }
+                    w.end();
                 } else if self.method == 6 && self.ns != 0 {
                     self.memory_list(hw, &mut w)?;
                 } else if self.method == 8 && self.ns != 0 {
-                    w.map(2).uint(4).uint(LOCAL_MAX as u64).uint(16).uint(self.ns as u64);
+                    w.begin_tagged().uint(4).uint(LOCAL_MAX as u64).uint(16).uint(self.ns as u64).end();
                 } else if self.method == 6 {
                     let mut after = self.list_after;
                     let mut count = 0;
@@ -1672,11 +1663,11 @@ impl Transfer {
                         }
                     }
                     let more = self.layout.next(hw, after)?.is_some();
-                    w.map(2).uint(1).array(count);
+                    w.begin_tagged().uint(1).array();
                     after = self.list_after;
                     for _ in 0..count {
                         let f = self.layout.next(hw, after)?.ok_or(ERR_IO)?;
-                        w.map(5)
+                        w.begin_tagged()
                             .uint(1)
                             .bytes(&f.name)
                             .uint(2)
@@ -1686,10 +1677,11 @@ impl Transfer {
                             .uint(4)
                             .uint(f.kind as u64)
                             .uint(5)
-                            .boolean(f.cache);
+                            .boolean(f.cache)
+                            .end();
                         after = Some(f.name);
                     }
-                    w.uint(2).boolean(more);
+                    w.end().uint(2).boolean(more).end();
                 } else if self.method == 23 {
                     crate::inventory::write(hw, self.layout, self.at, &mut w)?;
                 } else if self.method == 8 {
@@ -1705,34 +1697,37 @@ impl Transfer {
                             }
                         } else { run = 0; }
                     }
-                    w.map(if self.local.is_some() { 5 } else { 4 });
-                    if self.local.is_some() {
-                        w.uint(4).uint(LOCAL_MAX as u64);
-                    }
-                    w.uint(1)
+                    w.begin_tagged()
+                        .uint(1)
                         .uint(free)
                         .uint(2)
                         .uint(dirty)
                         .uint(3)
-                        .uint(MAX_FILE as u64).uint(5).uint((largest * PAGE) as u64);
+                        .uint(MAX_FILE as u64);
+                    if self.local.is_some() {
+                        w.uint(4).uint(LOCAL_MAX as u64);
+                    }
+                    w.uint(5).uint((largest * PAGE) as u64).end();
                 } else if self.method == 10 {
-                    w.map(1)
+                    w.begin_tagged()
                         .uint(1)
-                        .uint(self.first_seq + self.count as u64 - 1);
+                        .uint(self.first_seq + self.count as u64 - 1)
+                        .end();
                 } else if self.method == 11 {
                     if let Some(b) = self.batch {
-                        w.map(3)
+                        w.begin_tagged()
                             .uint(1)
                             .uint(b.first)
                             .uint(2)
                             .uint(b.count as u64)
                             .uint(3)
-                            .uint(b.size as u64);
+                            .uint(b.size as u64)
+                            .end();
                     } else {
-                        w.map(0);
+                        w.begin_tagged().end();
                     }
                 } else {
-                    w.map(0);
+                    w.begin_tagged().end();
                 }
                 w.finish().ok_or(ERR_SIZE)?.len()
             } else {
@@ -1916,7 +1911,7 @@ impl Files {
             method: 7,
             value: STREAM_OPEN,
             flags: xip_abi::CALL_STREAM,
-            data: &[0xa0],
+            data: &[0xf4, 0xff],
             time_us: 0,
             pkt: 0,
             from: 0,
@@ -2210,7 +2205,7 @@ mod memory_size_tests {
         fake.flash[at+20..at+28].copy_from_slice(&crate::panic_log::PANIC_NAME);
         fake.flash[at+28..at+32].copy_from_slice(&1u32.to_le_bytes());
         let host=fake.host();let hw=unsafe{Hw::new(&host)}.unwrap();
-        let call=CallView{component:44,method:5,id:1,from:0,value:0,flags:0,data:b"\xa1\x01\x48panic\0\0\0",time_us:0,pkt:0,request_id:None,src:None};
+        let call=CallView{component:44,method:5,id:1,from:0,value:0,flags:0,data:b"\xf4\x01\x88panic\0\0\0\xff",time_us:0,pkt:0,request_id:None,src:None};
         let mut t=Transfer::open(hw,&call,None,false,None).ok().unwrap();
         t.remove_step(hw).unwrap();assert!(!t.panic_removed);
         // Completion of the queued retire write clears the live bit.
@@ -2225,9 +2220,9 @@ mod memory_size_tests {
         let host=fake.host();let hw=unsafe{Hw::new(&host)}.unwrap();
         // Valid RAM name/namespace, but size is absent, maximal, or zero.
         for (data,expected) in [
-            (&b"\xa2\x01\x45probe\x10\x01"[..],ERR_ARG),
-            (&b"\xa3\x01\x45probe\x10\x01\x02\x1a\xff\xff\xff\xff"[..],ERR_ARG),
-            (&b"\xa3\x01\x45probe\x10\x01\x02\x00"[..],ERR_UNSUPPORTED),
+            (&b"\xf4\x01\x85probe\x10\x01\xff"[..],ERR_ARG),
+            (&b"\xf4\x01\x85probe\x02\xe2\xff\xff\xff\xff\x10\x01\xff"[..],ERR_ARG),
+            (&b"\xf4\x01\x85probe\x02\x00\x10\x01\xff"[..],ERR_UNSUPPORTED),
         ] {
             let call=CallView{component:15,method:4,id:1,from:44,value:0,flags:0,data,time_us:0,pkt:0,request_id:None,src:None};
             // No memory service: a valid zero size reaches the backend, while

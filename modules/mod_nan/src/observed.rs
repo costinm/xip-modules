@@ -177,7 +177,7 @@ mod tests {
         assert_eq!((f.allocations, f.next), (0, 0));
         for _ in 0..3 {
             observed.open(&hw, 77, 10, 42, Options::default()).unwrap();
-            let header=mesh_api::envelope::decode(&f.accepted.last().unwrap().1).unwrap();
+            let header=frpc::envelope::decode(&f.accepted.last().unwrap().1).unwrap();
             assert!(wire::is_header(header));assert_eq!(header.id,Some(42),"wire request ID is distinct from stream handle");
             assert_eq!(f.live_bytes, core::mem::size_of::<Session>());
             assert_eq!(observed.open(&hw, 78, 11, 42, Options::default()), Err(ERR_BUSY));
@@ -185,7 +185,7 @@ mod tests {
             observed.note(&hw, [2;6], -43, 6, b"signed payload", 11, false);
             let data = &f.accepted.last().unwrap().1;
             assert_eq!(crate::runtime::bytes(data, 6), Some(&b"signed payload"[..]));
-            assert_eq!(cbor::get_int(data, 2).unwrap(), Some(-43));
+            assert_eq!(fval::compat::get_int(data, 2).unwrap(), Some(-43));
             assert!(f.packets.is_empty());
             observed.expire(&hw, WINDOW_US + 10);
             assert_eq!(f.live_bytes, 0);

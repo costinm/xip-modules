@@ -169,6 +169,24 @@ fn telemetry(
     }
     None
 }
+pub(super) fn render_legacy_cbor(
+    source: &str,
+    chunks: &[&[u8]],
+    observed_at: u64,
+) -> Result<(String, Vec<String>), String> {
+    let mut text = String::new();
+    for chunk in chunks {
+        text.push_str(&named_record(
+            "diagnostic.legacy_cbor",
+            serde_json::json!({
+                "source": source,
+                "observed_at": observed_at,
+                "bytes": format!("hex:{}", hex(chunk)),
+            }),
+        )?);
+    }
+    Ok((text, vec!["legacy cbor record".into()]))
+}
 pub(super) fn render(
     source: &str,
     body: &[u8],
@@ -187,8 +205,8 @@ pub(super) fn render(
     let api = host_api();
     let mut gaps = Vec::new();
     let mut text = String::new();
-    // A telemetry batch is a sequence of complete CBOR values.
-    let mut decoder = minicbor::Decoder::new(body);
+    // A telemetry batch is a sequence of complete FVal2 values.
+    let mut decoder = fval::wire::Decoder::new(body);
     while decoder.position() < body.len() {
         let start = decoder.position();
         decoder.skip().map_err(|e| e.to_string())?;
@@ -261,10 +279,22 @@ mod tests {
     use super::*;
     #[test]
     fn stats_project_nested_fields_and_preserve_unknown_tags() {
-        let bytes = [
-            0xa2, 0x03, 0xa2, 0x01, 0x18, 0x20, 0x18, 0x63, 0x07, 0x04, 0x81, 0xa2, 0x01, 0x63,
-            b'n', b'a', b'n', 0x0f, 0x18, 0x50,
-        ];
+        let mut e = fval::wire::Encoder::to_vec();
+        e.begin_tagged().unwrap();
+        e.u64(3).unwrap();
+        e.begin_tagged().unwrap();
+        e.u64(1).unwrap(); e.u64(0x20).unwrap();
+        e.u64(99).unwrap(); e.u64(7).unwrap();
+        e.end().unwrap();
+        e.u64(4).unwrap();
+        e.begin_list().unwrap();
+        e.begin_tagged().unwrap();
+        e.u64(1).unwrap(); e.bytes(b"nan").unwrap();
+        e.u64(15).unwrap(); e.u64(0x50).unwrap();
+        e.end().unwrap();
+        e.end().unwrap();
+        e.end().unwrap();
+        let bytes = e.finish_vec();
         let (text, gaps) = render("stats", &bytes, 123, &[]).unwrap();
         assert!(text.contains("host.device_info"));
         assert!(text.contains("heap="));
@@ -282,29 +312,17 @@ mod pressure_tests {
     use super::*;
     #[test]
     fn pressure_panic_uses_schema_names() {
-        let mut e = minicbor::Encoder::new(Vec::new());
-        e.map(19)
-            .unwrap()
-            .u8(0)
-            .unwrap()
-            .u8(3)
-            .unwrap()
-            .u8(1)
-            .unwrap()
-            .str("panic")
-            .unwrap()
-            .u8(2)
-            .unwrap()
-            .str("nan")
-            .unwrap()
-            .u8(3)
-            .unwrap()
-            .bytes(b"allocation failed\nat \"test\"")
-            .unwrap();
-        for tag in 4..=18 {
-            e.u8(tag).unwrap().u32(42).unwrap();
+        let mut e = fval::wire::Encoder::to_vec();
+        e.begin_map().unwrap();
+        e.u64(0).unwrap(); e.u64(3).unwrap();
+        e.u64(1).unwrap(); e.bytes(b"panic").unwrap();
+        e.u64(2).unwrap(); e.bytes(b"nan").unwrap();
+        e.u64(3).unwrap(); e.bytes(b"allocation failed\nat \"test\"").unwrap();
+        for tag in 4..=18u64 {
+            e.u64(tag).unwrap(); e.u64(42).unwrap();
         }
-        let (text, gaps) = render("rtc-panic", &e.into_writer(), 123, &[]).unwrap();
+        e.end().unwrap();
+        let (text, gaps) = render("rtc-panic", &e.finish_vec(), 123, &[]).unwrap();
         assert!(gaps.is_empty(), "{gaps:?}");
         assert!(text.contains("pool_cached=42"));
         assert!(text.contains("reclaimed_bytes=42"));

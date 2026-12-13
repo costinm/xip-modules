@@ -36,7 +36,7 @@ pub fn request<'a>(
     record: &'a [u8],
     local: [u8; 6],
 ) -> Result<Option<(TransportKind, TransportConfig<'a>)>, i32> {
-    if mesh_api::envelope::decode(record).is_some_and(|r| r.result.is_some() || r.error.is_some())
+    if frpc::envelope::decode(record).is_some_and(|r| r.result.is_some() || r.error.is_some())
     {
         return Ok(None);
     }
@@ -82,11 +82,11 @@ pub fn selection(kind: TransportKind, config: TransportConfig<'_>) -> Result<Nan
 /// Kept allocation-free; tests compare byte-for-byte with the shared codec.
 /// Outbound wake transactions encode the shared control request without allocation.
 pub fn encode_activation(out: &mut [u8], target: [u8;6], nan: bool, id: u64) -> Option<usize> {
-    let mut w=xip_abi::cbor::Writer::new(out);
-    w.map(4).uint(1).uint(control::CONTROL_COMPONENT).uint(2).uint(control::TRANSPORT_SET)
-        .uint(3).uint(id).uint(5).map(if nan {3}else{2}).uint(1).uint(if nan {6}else{1});
+    let mut w=fval::compat::Writer::new(out);
+    w.begin_tagged().uint(1).uint(control::CONTROL_COMPONENT).uint(2).uint(control::TRANSPORT_SET)
+        .uint(3).uint(id).uint(5).begin_tagged().uint(1).uint(if nan {6}else{1});
     if nan {w.uint(16).uint(1);}
-    w.uint(25).bytes(&target);
+    w.uint(25).bytes(&target).end().end();
     w.finish().map(|b|b.len())
 }
 #[cfg(test)]
@@ -106,7 +106,7 @@ mod tests {
     use super::*;
     #[test]
     fn wfa_prefix_and_exact_wrapper_length_are_checked() {
-        let body = [0xa0];
+        let body = [0xf4, 0xff];
         let frame =
             dmesh_rawnan::build_dmesh_followup_payload(2, 1, [9; 6], [1; 6], &body).unwrap();
         let mut prefixed = alloc::vec![0x50, 0x6f, 0x9a, 2];

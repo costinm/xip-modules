@@ -464,7 +464,7 @@ fn run_serial_stream_command(arguments: &[String]) -> Result<(), String> {
     let body = encode_stream_argv_with_id(&service_arguments, fresh_request_id())
         .map_err(|error| error.to_string())?;
     let path = arguments.first().ok_or("missing serial path")?;
-    let probe_request = mesh::mesh_api::envelope::decode(&body)
+    let probe_request = frpc::envelope::decode(&body)
         .and_then(quic_tools::decode_probe_start_record)
         .filter(|(_, request)| request.peer.is_none());
     let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
@@ -613,12 +613,12 @@ fn run_serial_direct_discovery(path: &str, baud: Option<u32>) -> Result<(), Stri
             Duration::from_secs(3),
         ))?
         .bytes;
-    let record = mesh::mesh_api::envelope::decode(&response).ok_or("invalid check response")?;
+    let record = frpc::envelope::decode(&response).ok_or("invalid check response")?;
     if record.id != Some(id) {
         return Err("check response ID mismatch".into());
     }
     let announce = announce::decode_record(record).ok_or("invalid discovery response")?;
-    crate::inventory::Inventory::from_env()?.observe_signed(&announce, None, "serial", path)?;
+    crate::inventory::Inventory::from_env()?.observe_signed(&announce, &response, None, "serial", path)?;
     println!(
         "dmesh_direct_check target={} device={} elapsed_us={}",
         path,
@@ -810,7 +810,7 @@ fn run_tcp_service_client(arguments: &[String]) -> Result<(), String> {
     let request = encode_stream_argv_with_id(&arguments[1..], fresh_request_id())
         .map_err(|e| e.to_string())?;
     let timeout = timeout_override.unwrap_or(stream_request_timeout(&request)?);
-    let probe = mesh::mesh_api::envelope::decode(&request)
+    let probe = frpc::envelope::decode(&request)
         .and_then(quic_tools::decode_probe_start_record);
     let runtime = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
     runtime.block_on(async {
@@ -910,7 +910,7 @@ fn run_udp_service_client_inner(arguments: &[String]) -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     let timeout = timeout_override.unwrap_or(stream_request_timeout(&request)?);
     let probe_request = quic_tools::decode_probe_start_record(
-        mesh::mesh_api::envelope::decode(&request).ok_or("invalid tagged request")?,
+        frpc::envelope::decode(&request).ok_or("invalid tagged request")?,
     );
     let started = Instant::now();
     let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
@@ -1023,9 +1023,9 @@ fn split_uart_bearer_arguments(
 }
 
 pub(crate) fn render_stream_response(request: &[u8], response: &[u8]) -> String {
-    let discovery = mesh::mesh_api::envelope::decode(request).is_some_and(|r|
-        r.component == Some(mesh::mesh_api::envelope::Name::Tag(6))
-            && r.method == Some(mesh::mesh_api::envelope::Name::Tag(9)));
+    let discovery = frpc::envelope::decode(request).is_some_and(|r|
+        r.component == Some(frpc::envelope::Name::Tag(6))
+            && r.method == Some(frpc::envelope::Name::Tag(9)));
     if discovery {
         return match observed_nodes(response) {
             Some(nodes) if nodes.is_empty() => "observations=0".into(),
@@ -1037,9 +1037,9 @@ pub(crate) fn render_stream_response(request: &[u8], response: &[u8]) -> String 
 }
 
 fn stream_request_timeout(request: &[u8]) -> Result<Duration, String> {
-    let record = mesh::mesh_api::envelope::decode(request).ok_or("invalid tagged request")?;
-    if record.component == Some(mesh::mesh_api::envelope::Name::Tag(6))
-        && record.method == Some(mesh::mesh_api::envelope::Name::Tag(9)) {
+    let record = frpc::envelope::decode(request).ok_or("invalid tagged request")?;
+    if record.component == Some(frpc::envelope::Name::Tag(6))
+        && record.method == Some(frpc::envelope::Name::Tag(9)) {
         let options=dmesh_discovery::discovery_nodes::Options::decode(record.fields).ok_or("invalid discovery.nodes options")?;
         return Ok(Duration::from_millis(options.duration_ms as u64+3000));
     }
@@ -1106,7 +1106,10 @@ pub(crate) fn direct_discovery_announce(
     peer: SocketAddr,
 ) -> Result<(u64, announce::Announce), String> {
     let id = fresh_request_id();
-    let announce = dmesh_discovery::discovery::discover_udp(peer, id, Duration::from_secs(3))?;
+    let mut discovery_peer = peer;
+    discovery_peer.set_port(dmesh_discovery::udp::MULTICAST_PORT);
+    let announce =
+        dmesh_discovery::discovery::discover_udp(discovery_peer, id, Duration::from_secs(3))?;
     Ok((id, announce))
 }
 
@@ -1517,6 +1520,7 @@ fn run_devices_sync(dry_run: bool) -> Result<(), String> {
     for peer in &reachable {
         let Some(record) = dmesh_discovery::device_record::DeviceRecord::from_announce(
             &peer.announce,
+            &peer.record,
             mac_of_direct_peer(peer),
         ) else {
             continue;
@@ -1590,7 +1594,7 @@ fn link_local_matches_mac(address: Ipv6Addr, mac: [u8; 6]) -> bool {
 }
 
 pub(crate) fn ensure_stream_success(response: Vec<u8>, action: &str) -> Result<(), String> {
-    let record = mesh::mesh_api::envelope::decode(&response)
+    let record = frpc::envelope::decode(&response)
         .ok_or_else(|| format!("{action} response is not tagged CBOR"))?;
     if record.error.is_some() || record.result.is_none() {
         return Err(format!("{action} rejected by peer"));
@@ -1616,6 +1620,8 @@ pub(crate) struct DiscoveredPeer {
     /// uses its immutable device identity/class rather than inferring either
     /// from an address or a configured board nickname.
     pub(crate) announce: announce::Announce,
+    /// Raw received announce packet bytes preserved for signature verification.
+    pub(crate) record: Vec<u8>,
     /// A target relay must have receiver-side NAN evidence. A UDP multicast
     /// reply alone says nothing about whether it can see a sleepy device.
     pub(crate) passive_ready: bool,
@@ -1678,7 +1684,7 @@ fn multicast_discover_peers_save(save: bool) -> Result<Vec<DiscoveredPeer>, Stri
     if save {
         let inventory = crate::inventory::Inventory::from_env()?;
         for entry in &discovered {
-            inventory.observe_signed(&entry.announce, discover::mac(&entry.announce, entry.peer), "multicast", &entry.peer.to_string())?;
+            inventory.observe_signed(&entry.announce, &entry.record, discover::mac(&entry.announce, entry.peer), "multicast", &entry.peer.to_string())?;
         }
     }
     Ok({
@@ -1694,11 +1700,12 @@ fn multicast_discover_peers_save(save: bool) -> Result<Vec<DiscoveredPeer>, Stri
                 } else {
                     node_id.clone()
                 };
-                println!("{}", discover::multicast_line(&entry.announce, entry.peer));
+                println!("{}", discover::multicast_line(&entry.announce, &entry.record, entry.peer));
                 DiscoveredPeer {
                     peer: entry.peer,
                     node,
                     announce: entry.announce,
+                    record: entry.record,
                     passive_ready,
                 }
             })
@@ -1724,14 +1731,17 @@ struct ObservedNode {
 /// global mesh truth; receiver-side facts differ per observer and must not
 /// be averaged together.
 fn observed_nodes(response: &[u8]) -> Option<Vec<ObservedNode>> {
-    let mut first=minicbor::Decoder::new(response);
-    if first.skip().is_ok() && mesh::mesh_api::envelope::decode(&response[..first.position()]).is_some_and(dmesh_discovery::discovery_nodes::is_header) {
-        return discover::decode_nodes("?",response).ok();
-    }
-    if minicbor::Decoder::new(response).map().ok() == Some(Some(7))
-        || response == [0xa1, 0, 0]
+    let mut first = fval::wire::Decoder::new(response);
+    if first.skip().is_ok()
+        && frpc::envelope::decode(&response[..first.position()])
+            .is_some_and(dmesh_discovery::discovery_nodes::is_header)
     {
-        return live_observed_nodes(response);
+        return discover::decode_nodes("?", response).ok();
+    }
+    if response.first() == Some(&fval::wire::op::MAP) {
+        if let Some(nodes) = live_observed_nodes(response) {
+            return Some(nodes);
+        }
     }
     // Older observers still return a bounded inventory response.
     dmesh_discovery::announce::decode_devices_observed_response(response).map(|devices| {
@@ -1781,31 +1791,56 @@ fn observed_nodes(response: &[u8]) -> Option<Vec<ObservedNode>> {
 /// observer supplies radio facts; identity is promoted only after verification
 /// of the original signed announcement, never from the observer's assertion.
 fn live_observed_nodes(response: &[u8]) -> Option<Vec<ObservedNode>> {
-    let mut d = minicbor::Decoder::new(response);
+    use fval::wire::{Decoder, Token};
+    let mut d = Decoder::new(response);
     let mut nodes = Vec::new();
     loop {
-        let count = d.map().ok()??;
-        if d.u8().ok()? != 0 { return None; }
-        match d.u8().ok()? {
-            0 if count == 1 => return (d.position() == response.len()).then_some(nodes),
-            1 if count == 7 => {}
+        if !matches!(d.next().ok()?, Token::BeginMap) {
+            return None;
+        }
+        if d.u64().ok()? != 0 {
+            return None;
+        }
+        match d.u64().ok()? {
+            0 => {
+                if !d.consume_break() {
+                    return None;
+                }
+                return d.is_finished().then_some(nodes);
+            }
+            1 => {}
             _ => return None,
         }
-        if d.u8().ok()? != 1 { return None; }
+        if d.u64().ok()? != 1 {
+            return None;
+        }
         let peer: [u8; 6] = d.bytes().ok()?.try_into().ok()?;
-        if d.u8().ok()? != 2 { return None; }
-        let rssi = d.i16().ok()?;
-        if d.u8().ok()? != 3 { return None; }
-        let channel = d.u8().ok()?;
-        if d.u8().ok()? != 4 { return None; }
+        if d.u64().ok()? != 2 {
+            return None;
+        }
+        let rssi: i16 = d.i64().ok()?.try_into().ok()?;
+        if d.u64().ok()? != 3 {
+            return None;
+        }
+        let channel: u8 = d.u64().ok()?.try_into().ok()?;
+        if d.u64().ok()? != 4 {
+            return None;
+        }
         let received_us = d.u64().ok()?;
-        if d.u8().ok()? != 5 { return None; }
+        if d.u64().ok()? != 5 {
+            return None;
+        }
         let via_now = d.bool().ok()?;
-        if d.u8().ok()? != 6 { return None; }
+        if d.u64().ok()? != 6 {
+            return None;
+        }
         let payload = d.bytes().ok()?;
-        let verified = mesh::mesh_api::envelope::decode(payload)
+        if !d.consume_break() {
+            return None;
+        }
+        let verified = frpc::envelope::decode(payload)
             .and_then(announce::decode_record)
-            .filter(|a| a.has_identity() && announce::verify_identity(*a));
+            .filter(|a| a.has_identity() && announce::verify_identity(payload));
         let mut fields = vec![format!("peer={} channel={channel} rssi_dbm={rssi} received_us={received_us} bearer={} authenticated={}",
             mac_encode(&peer), if via_now { "now" } else { "nan" }, verified.is_some())];
         if let Some(a) = verified.as_ref() {
@@ -2066,14 +2101,20 @@ mod live_observation_tests {
         (bytes[..n].to_vec(), a.device_id().to_vec())
     }
     fn sequence(payload: &[u8]) -> Vec<u8> {
-        let mut e = minicbor::Encoder::new(Vec::new());
-        e.map(7).unwrap().u8(0).unwrap().u8(1).unwrap()
-            .u8(1).unwrap().bytes(&[2;6]).unwrap()
-            .u8(2).unwrap().i8(-43).unwrap().u8(3).unwrap().u8(6).unwrap()
-            .u8(4).unwrap().u64(100).unwrap().u8(5).unwrap().bool(false).unwrap()
-            .u8(6).unwrap().bytes(payload).unwrap();
-        e.map(1).unwrap().u8(0).unwrap().u8(0).unwrap();
-        e.into_writer()
+        let mut e = fval::wire::Encoder::to_vec();
+        e.begin_map().unwrap();
+        e.u64(0).unwrap(); e.u64(1).unwrap();
+        e.u64(1).unwrap(); e.bytes(&[2; 6]).unwrap();
+        e.u64(2).unwrap(); e.i64(-43).unwrap();
+        e.u64(3).unwrap(); e.u64(6).unwrap();
+        e.u64(4).unwrap(); e.u64(100).unwrap();
+        e.u64(5).unwrap(); e.bool(false).unwrap();
+        e.u64(6).unwrap(); e.bytes(payload).unwrap();
+        e.end().unwrap();
+        e.begin_map().unwrap();
+        e.u64(0).unwrap(); e.u64(0).unwrap();
+        e.end().unwrap();
+        e.finish_vec()
     }
     #[test]
     fn live_sequence_verifies_original_signature_and_rejects_truncation() {
@@ -2099,11 +2140,11 @@ mod live_observation_tests {
     }
     #[test]
     fn empty_window_and_unidentified_radio_observations_are_explicit() {
-        assert!(observed_nodes(&[0xa1,0,0]).unwrap().is_empty());
+        assert!(observed_nodes(&[0xf3,0,0,0xff]).unwrap().is_empty());
         let nodes = observed_nodes(&sequence(b"opaque subscription")).unwrap();
         assert!(nodes[0].node.is_empty());
         assert_eq!(nodes[0].peer_mac, Some([2;6]));
-        let request = [0xa4,1,6,2,9,3,1,5,0xa0];
+        let request = [0xf4,1,6,2,9,3,1,5,0xf4,0xff,0xff];
         assert_eq!(stream_request_timeout(&request).unwrap(), Duration::from_secs(8));
     }
 

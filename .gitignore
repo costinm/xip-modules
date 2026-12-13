@@ -7,3 +7,5 @@ target/
 /.cargo/config.toml
 /notes
 fw
+tests/embedded/*/Cargo.lock
+tests/gpu/*/Cargo.lock

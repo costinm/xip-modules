@@ -1,4 +1,4 @@
-//! Append-only per-device collector. The CBOR checkpoint commits both log offsets.
+//! Append-only per-device collector. The FVal checkpoint commits both log offsets.
 use super::*;
 use mesh::message::TextRecord;
 use std::{
@@ -10,36 +10,26 @@ const MAX_BYTES: u64 = 16 * 1024 * 1024;
 #[derive(Default)]
 struct State {
     base: String,
-    cbor: u64,
+    fval: u64,
     text: u64,
     started: u64,
     generation: u64,
 }
 fn checkpoint(state: &State) -> Vec<u8> {
-    let mut e = minicbor::Encoder::new(Vec::new());
-    e.map(5)
-        .unwrap()
-        .u8(1)
-        .unwrap()
-        .str(&state.base)
-        .unwrap()
-        .u8(2)
-        .unwrap()
-        .u64(state.cbor)
-        .unwrap()
-        .u8(3)
-        .unwrap()
-        .u64(state.text)
-        .unwrap()
-        .u8(4)
-        .unwrap()
-        .u64(state.started)
-        .unwrap()
-        .u8(5)
-        .unwrap()
-        .u64(state.generation)
-        .unwrap();
-    e.into_writer()
+    let mut e = fval::wire::Encoder::to_vec();
+    e.begin_tagged().unwrap();
+    e.u64(1).unwrap();
+    e.bytes(state.base.as_bytes()).unwrap();
+    e.u64(2).unwrap();
+    e.u64(state.fval).unwrap();
+    e.u64(3).unwrap();
+    e.u64(state.text).unwrap();
+    e.u64(4).unwrap();
+    e.u64(state.started).unwrap();
+    e.u64(5).unwrap();
+    e.u64(state.generation).unwrap();
+    e.end().unwrap();
+    e.finish_vec()
 }
 fn state(path: &Path) -> Result<State, String> {
     match fs::read(path) {
@@ -54,7 +44,7 @@ fn state(path: &Path) -> Result<State, String> {
             }
             Ok(State {
                 base: base.into(),
-                cbor: v["2"].as_u64().ok_or("invalid CBOR offset")?,
+                fval: v["2"].as_u64().ok_or("invalid FVal offset")?,
                 text: v["3"].as_u64().ok_or("invalid text offset")?,
                 started: v["4"].as_u64().ok_or("invalid start time")?,
                 generation: v["5"].as_u64().unwrap_or(0),
@@ -97,11 +87,96 @@ pub(super) fn dated(at: u64) -> Result<String, String> {
         tm.tm_sec
     ))
 }
+pub(super) fn unique_archive_base(dir: &Path, date: &str) -> String {
+    let mut suffix = 0;
+    loop {
+        let base = if suffix == 0 {
+            format!("telemetry-{date}")
+        } else {
+            format!("telemetry-{date}-{suffix}")
+        };
+        if !dir.join(format!("{base}.fval")).exists()
+            && !dir.join(format!("{base}.cbor")).exists()
+            && !dir.join(format!("{base}.txt")).exists()
+        {
+            return base;
+        }
+        suffix += 1;
+    }
+}
+fn archive_legacy_cbor_pair(dir: &Path, now_secs: u64) -> Result<(), String> {
+    let cbor_active = dir.join("telemetry.cbor");
+    let cbor_ckpt = dir.join(".telemetry.cbor");
+    let txt_active = dir.join("telemetry.txt");
+    let fval_active = dir.join("telemetry.fval");
+    let has_cbor = cbor_active.exists();
+    let has_legacy_pair = has_cbor || (!fval_active.exists() && txt_active.exists());
+    if has_legacy_pair {
+        let ts = fs::metadata(&cbor_active)
+            .or_else(|_| fs::metadata(&txt_active))
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(now_secs);
+        let date = &dated(ts)?[..10];
+        let base = unique_archive_base(dir, date);
+        if has_cbor {
+            fs::rename(&cbor_active, dir.join(format!("{base}.cbor")))
+                .map_err(|e| e.to_string())?;
+        }
+        if txt_active.exists() {
+            fs::rename(&txt_active, dir.join(format!("{base}.txt")))
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    let had_ckpt = cbor_ckpt.is_file();
+    if had_ckpt {
+        fs::remove_file(&cbor_ckpt).map_err(|e| e.to_string())?;
+    }
+    if has_legacy_pair || had_ckpt {
+        fs::File::open(dir)
+            .and_then(|f| f.sync_all())
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+fn split_legacy_cbor(body: &[u8]) -> Option<Vec<&[u8]>> {
+    if body.is_empty() {
+        return None;
+    }
+    let mut d = fval::cbor::Decoder::new(body);
+    let mut chunks = Vec::new();
+    while d.position() < body.len() {
+        let start = d.position();
+        if (body[start] >> 5) != 5 {
+            return None;
+        }
+        d.skip()?;
+        chunks.push(&body[start..d.position()]);
+    }
+    (!chunks.is_empty()).then_some(chunks)
+}
+fn is_legacy_cbor_panic(body: &[u8]) -> bool {
+    let mut d = fval::cbor::Decoder::new(body);
+    let Some(&first) = body.first() else {
+        return false;
+    };
+    if first == 0xbf {
+        d.set_position(1);
+    } else if !matches!(d.head(), Some((5, _))) {
+        return false;
+    }
+    d.u64() == Some(0)
+        && d.u64() == Some(3)
+        && d.u64() == Some(1)
+        && d.bytes_or_text_ref() == Some(b"panic")
+}
 fn week(at: u64) -> u64 {
     (at / 86400 + 3) / 7
 }
 fn envelope(
-    e: &mut minicbor::Encoder<Vec<u8>>,
+    e: &mut fval::wire::Encoder<Vec<u8>>,
     status: &Status,
     source: &str,
     priority: &str,
@@ -115,61 +190,52 @@ fn envelope(
     schema: &str,
     gaps: &[String],
 ) {
-    e.map(12)
-        .unwrap()
-        .str("observed_unix_nano")
-        .unwrap()
-        .u64(time)
-        .unwrap()
-        .str("device_id")
-        .unwrap()
-        .str(&status.identity.id().unwrap())
-        .unwrap()
-        .str("source")
-        .unwrap()
-        .str(source)
-        .unwrap()
-        .str("priority")
-        .unwrap()
-        .str(priority)
-        .unwrap()
-        .str("record_id")
-        .unwrap()
-        .str(record_id)
-        .unwrap()
-        .str("images")
-        .unwrap();
+    e.begin_map().unwrap();
+    e.bytes(b"observed_unix_nano").unwrap();
+    e.u64(time).unwrap();
+    e.bytes(b"device_id").unwrap();
+    e.bytes(status.identity.id().unwrap().as_bytes()).unwrap();
+    e.bytes(b"source").unwrap();
+    e.bytes(source.as_bytes()).unwrap();
+    e.bytes(b"priority").unwrap();
+    e.bytes(priority.as_bytes()).unwrap();
+    e.bytes(b"record_id").unwrap();
+    e.bytes(record_id.as_bytes()).unwrap();
+    e.bytes(b"images").unwrap();
     let images = serde_json::to_value(&status.images).unwrap();
     encode_json(e, &images);
-    e.str("capture").unwrap().str(capture).unwrap();
-    e.str("producer_sequence").unwrap();
+    e.bytes(b"capture").unwrap();
+    e.bytes(capture.as_bytes()).unwrap();
+    e.bytes(b"producer_sequence").unwrap();
     if let Some(n) = sequence {
         e.u64(n).unwrap();
     } else {
-        e.null().unwrap();
+        e.none().unwrap();
     }
-    e.str("fingerprint").unwrap().str(fingerprint).unwrap();
-    e.str("body").unwrap();
+    e.bytes(b"fingerprint").unwrap();
+    e.bytes(fingerprint.as_bytes()).unwrap();
+    e.bytes(b"body").unwrap();
     if partial {
         e.bytes(raw).unwrap();
     } else {
-        e.writer_mut().extend_from_slice(raw);
+        e.raw(raw).unwrap();
     }
-    e.str("schema").unwrap().str(schema).unwrap();
-    e.str("schema_gaps")
-        .unwrap()
-        .array(gaps.len() as u64)
-        .unwrap();
+    e.bytes(b"schema").unwrap();
+    e.bytes(schema.as_bytes()).unwrap();
+    e.bytes(b"schema_gaps").unwrap();
+    e.begin_list().unwrap();
     for gap in gaps {
-        e.str(gap).unwrap();
+        e.bytes(gap.as_bytes()).unwrap();
     }
+    e.end().unwrap();
+    e.end().unwrap();
 }
 // JSON is used in memory only to encode the common metadata; no JSON log/sidecar is written.
-fn encode_json(e: &mut minicbor::Encoder<Vec<u8>>, v: &serde_json::Value) {
+fn encode_json(e: &mut fval::wire::Encoder<Vec<u8>>, v: &serde_json::Value) {
     use serde_json::Value;
     match v {
         Value::Null => {
-            e.null().unwrap();
+            e.none().unwrap();
         }
         Value::Bool(b) => {
             e.bool(*b).unwrap();
@@ -184,20 +250,22 @@ fn encode_json(e: &mut minicbor::Encoder<Vec<u8>>, v: &serde_json::Value) {
             }
         }
         Value::String(s) => {
-            e.str(s).unwrap();
+            e.bytes(s.as_bytes()).unwrap();
         }
         Value::Array(a) => {
-            e.array(a.len() as u64).unwrap();
+            e.begin_list().unwrap();
             for v in a {
                 encode_json(e, v);
             }
+            e.end().unwrap();
         }
         Value::Object(o) => {
-            e.map(o.len() as u64).unwrap();
+            e.begin_map().unwrap();
             for (k, v) in o {
-                e.str(k).unwrap();
+                e.bytes(k.as_bytes()).unwrap();
                 encode_json(e, v);
             }
+            e.end().unwrap();
         }
     }
 }
@@ -233,33 +301,64 @@ impl Inventory {
         let time = u64::try_from(now.as_nanos()).map_err(|_| "telemetry timestamp overflow")?;
         let hash = hex(&Sha256::digest(body));
         let partial = source == "partial-panic";
-        let (rendered, gaps) =
-            super::diagnostic_text::render(source, body, status.observed_at, &status.images)?;
-        let mut chunks = Vec::new();
-        if partial {
-            chunks.push(body);
+        let mut legacy_cbor = false;
+        let (chunks, rendered, gaps) = if partial {
+            let (rendered, gaps) =
+                super::diagnostic_text::render(source, body, status.observed_at, &status.images)?;
+            (vec![body], rendered, gaps)
         } else {
-            let mut d = minicbor::Decoder::new(body);
+            let mut d = fval::wire::Decoder::new(body);
+            let mut fval_chunks = Vec::new();
+            let mut fval_err = None;
             while d.position() < body.len() {
                 let start = d.position();
-                d.skip().map_err(|e| e.to_string())?;
-                chunks.push(&body[start..d.position()]);
+                if let Err(e) = d.skip() {
+                    fval_err = Some(e.to_string());
+                    break;
+                }
+                fval_chunks.push(&body[start..d.position()]);
             }
-        }
+            if let Some(err) = fval_err {
+                if let Some(cb_chunks) = split_legacy_cbor(body) {
+                    if count.is_some_and(|n| n != cb_chunks.len() as u64) {
+                        return Err("telemetry batch count mismatch".into());
+                    }
+                    legacy_cbor = true;
+                    let (rendered, gaps) = super::diagnostic_text::render_legacy_cbor(
+                        source,
+                        &cb_chunks,
+                        status.observed_at,
+                    )?;
+                    (cb_chunks, rendered, gaps)
+                } else {
+                    return Err(err);
+                }
+            } else {
+                if fval_chunks.is_empty() {
+                    return Err("empty telemetry record".into());
+                }
+                if count.is_some_and(|n| n != fval_chunks.len() as u64) {
+                    return Err("telemetry batch count mismatch".into());
+                }
+                let (rendered, gaps) =
+                    super::diagnostic_text::render(source, body, status.observed_at, &status.images)?;
+                (fval_chunks, rendered, gaps)
+            }
+        };
         if chunks.is_empty() {
             return Err("empty telemetry record".into());
         }
-        if count.is_some_and(|n| n != chunks.len() as u64) {
-            return Err("telemetry batch count mismatch".into());
-        }
         let lines = rendered.lines().collect::<Vec<_>>();
         if lines.len() != chunks.len() {
-            return Err("telemetry text/CBOR record mismatch".into());
+            return Err("telemetry text/FVal record mismatch".into());
         }
-        let mut cbor = minicbor::Encoder::new(Vec::new());
+        let mut fval_buf = fval::wire::Encoder::to_vec();
         let mut text = String::new();
         for (index, (raw, line)) in chunks.iter().zip(lines).enumerate() {
-            let priority = if source.contains("panic") || super::diagnostics::is_panic_record(raw) {
+            let priority = if source.contains("panic")
+                || (!legacy_cbor && super::diagnostics::is_panic_record(raw))
+                || (legacy_cbor && is_legacy_cbor_panic(raw))
+            {
                 "high"
             } else {
                 "normal"
@@ -268,14 +367,14 @@ impl Inventory {
             let record_id = format!("{time}-{index}-{}", &hash[..16]);
             let record = TextRecord::parse(line).map_err(|e| e.to_string())?;
             envelope(
-                &mut cbor,
+                &mut fval_buf,
                 status,
                 kind,
                 priority,
                 &record_id,
                 time,
                 raw,
-                partial,
+                partial || legacy_cbor,
                 source,
                 seq.map(|n| n + index as u64),
                 &hash,
@@ -284,7 +383,7 @@ impl Inventory {
             );
             text.push_str(&super::telemetry_text::render(&record,time,&status.identity.id()?,priority,&status.images,&gaps)?);
         }
-        let cbor = cbor.into_writer();
+        let fval_bytes = fval_buf.finish_vec();
         let dir = self
             .paths
             .status
@@ -303,18 +402,18 @@ impl Inventory {
         if unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&lock), libc::LOCK_EX) } != 0 {
             return Err("cannot lock telemetry log".into());
         }
-        let checkpoint_path = dir.join(".telemetry.cbor");
+        let checkpoint_path = dir.join(".telemetry.fval");
         let mut st = state(&checkpoint_path)?;
         let mut rotated = None;
         // A checkpoint naming an archive is an interrupted pair rotation. Finish both renames.
         if !st.base.is_empty() && st.base != "telemetry" {
-            for ext in ["cbor", "txt"] {
+            for ext in ["fval", "txt"] {
                 let target = dir.join(format!("{}.{}", st.base, ext));
                 let active = dir.join(format!("telemetry.{ext}"));
                 if !target.exists() {
                     fs::rename(&active, &target).map_err(|e| e.to_string())?;
                 }
-                recover(&target, if ext == "cbor" { st.cbor } else { st.text })?
+                recover(&target, if ext == "fval" { st.fval } else { st.text })?
                     .sync_all()
                     .map_err(|e| e.to_string())?;
             }
@@ -328,41 +427,28 @@ impl Inventory {
             atomic(&checkpoint_path, &checkpoint(&st))?;
         }
         if st.base.is_empty() {
+            archive_legacy_cbor_pair(&dir, now.as_secs())?;
             st.base = "telemetry".into();
             st.started = now.as_secs();
             atomic(&checkpoint_path, &checkpoint(&st))?;
         }
-        recover(&dir.join("telemetry.cbor"), st.cbor)?
+        recover(&dir.join("telemetry.fval"), st.fval)?
             .sync_all()
             .map_err(|e| e.to_string())?;
         recover(&dir.join("telemetry.txt"), st.text)?
             .sync_all()
             .map_err(|e| e.to_string())?;
-        if st.cbor > 0
+        if st.fval > 0
             && (week(st.started) != week(now.as_secs())
-                || st.cbor + cbor.len() as u64 > limit
+                || st.fval + fval_bytes.len() as u64 > limit
                 || st.text + text.len() as u64 > limit)
         {
             let date = dated(st.started)?;
-            let date = &date[..10];
-            let mut suffix = 0;
-            let base = loop {
-                let base = if suffix == 0 {
-                    format!("telemetry-{date}")
-                } else {
-                    format!("telemetry-{date}-{suffix}")
-                };
-                if !dir.join(format!("{base}.cbor")).exists()
-                    && !dir.join(format!("{base}.txt")).exists()
-                {
-                    break base;
-                }
-                suffix += 1;
-            };
+            let base = unique_archive_base(&dir, &date[..10]);
             let old_generation = st.generation;
             st.base = base.clone();
             atomic(&checkpoint_path, &checkpoint(&st))?;
-            for ext in ["cbor", "txt"] {
+            for ext in ["fval", "txt"] {
                 fs::rename(
                     dir.join(format!("telemetry.{ext}")),
                     dir.join(format!("{base}.{ext}")),
@@ -381,24 +467,24 @@ impl Inventory {
             };
             atomic(&checkpoint_path, &checkpoint(&st))?;
         }
-        let mut cb = recover(&dir.join(format!("{}.cbor", st.base)), st.cbor)?;
+        let mut fb = recover(&dir.join(format!("{}.fval", st.base)), st.fval)?;
         let mut tx = recover(&dir.join(format!("{}.txt", st.base)), st.text)?;
-        let offset = st.cbor;
+        let offset = st.fval;
         let text_offset = st.text;
-        cb.write_all(&cbor)
-            .and_then(|_| cb.sync_all())
+        fb.write_all(&fval_bytes)
+            .and_then(|_| fb.sync_all())
             .map_err(|e| e.to_string())?;
         tx.write_all(text.as_bytes())
             .and_then(|_| tx.sync_all())
             .map_err(|e| e.to_string())?;
-        st.cbor += cbor.len() as u64;
+        st.fval += fval_bytes.len() as u64;
         st.text += text.len() as u64;
         atomic(&checkpoint_path, &checkpoint(&st))?;
         Ok(super::diagnostics::Archive {
             segment: Some(st.generation),
             rotated,
             source: source.into(),
-            path: format!("diagnostics/{}.cbor", st.base),
+            path: format!("diagnostics/{}.fval", st.base),
             text_path: Some(format!("diagnostics/{}.txt", st.base)),
             schema_gaps: gaps,
             sha256: hash,
@@ -406,7 +492,7 @@ impl Inventory {
             first_seq: seq,
             count,
             offset: Some(offset),
-            length: Some(cbor.len() as u64),
+            length: Some(fval_bytes.len() as u64),
             text_offset: Some(text_offset),
             text_length: Some(text.len() as u64),
         })
@@ -438,7 +524,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let inv = super::super::tests::inventory(root.path());
         let s = sample();
-        let body = b"\xa1\x07\xa3\x0c\x01\x0d\x01\x18\x19\x01";
+        let body = b"\xf4\x07\xf4\x0c\x01\x0d\x01\x19\x01\xff\xff";
         let first = inv
             .append_at(
                 &s,
@@ -479,7 +565,7 @@ mod tests {
         assert_eq!(first.path, second.path);
         assert_eq!(second.offset, first.length);
         let all = fs::read(&cb).unwrap();
-        let mut d = minicbor::Decoder::new(&all);
+        let mut d = fval::wire::Decoder::new(&all);
         let mut n = 0;
         while d.position() < all.len() {
             d.skip().unwrap();
@@ -502,11 +588,11 @@ mod tests {
                 1,
             )
             .unwrap();
-        assert_eq!(size_rotated.path, "diagnostics/telemetry.cbor");
+        assert_eq!(size_rotated.path, "diagnostics/telemetry.fval");
         assert_ne!(size_rotated.segment, second.segment);
         assert!(
             dir.join(format!(
-                "diagnostics/{}.cbor",
+                "diagnostics/{}.fval",
                 size_rotated.rotated.as_ref().unwrap().1
             ))
             .exists()
@@ -538,7 +624,7 @@ mod tests {
             .append_at(
                 &sample,
                 "stats",
-                b"\xa0",
+                b"\xf4\xff",
                 None,
                 None,
                 Duration::from_secs(1000000),
@@ -550,19 +636,19 @@ mod tests {
             .status
             .join(sample.identity.id().unwrap())
             .join("diagnostics");
-        let mut pending = state(&dir.join(".telemetry.cbor")).unwrap();
+        let mut pending = state(&dir.join(".telemetry.fval")).unwrap();
         pending.base = "telemetry-1970-01-12".into();
-        atomic(&dir.join(".telemetry.cbor"), &checkpoint(&pending)).unwrap();
+        atomic(&dir.join(".telemetry.fval"), &checkpoint(&pending)).unwrap();
         fs::rename(
-            dir.join("telemetry.cbor"),
-            dir.join("telemetry-1970-01-12.cbor"),
+            dir.join("telemetry.fval"),
+            dir.join("telemetry-1970-01-12.fval"),
         )
         .unwrap();
         let next = inv
             .append_at(
                 &sample,
                 "stats",
-                b"\xa0",
+                b"\xf4\xff",
                 None,
                 None,
                 Duration::from_secs(1000001),
@@ -574,7 +660,7 @@ mod tests {
             Some((first.segment.unwrap(), "telemetry-1970-01-12".into()))
         );
         assert_eq!(
-            fs::metadata(dir.join("telemetry-1970-01-12.cbor"))
+            fs::metadata(dir.join("telemetry-1970-01-12.fval"))
                 .unwrap()
                 .len(),
             first.length.unwrap()
@@ -585,10 +671,10 @@ mod tests {
                 .len(),
             first.text_length.unwrap()
         );
-        assert_eq!(next.path, "diagnostics/telemetry.cbor");
+        assert_eq!(next.path, "diagnostics/telemetry.fval");
         assert_eq!(next.offset, Some(0));
         assert_eq!(
-            state(&dir.join(".telemetry.cbor")).unwrap().base,
+            state(&dir.join(".telemetry.fval")).unwrap().base,
             "telemetry"
         );
     }
@@ -603,12 +689,12 @@ mod tests {
             .join(s.identity.id().unwrap())
             .join("diagnostics");
         fs::create_dir_all(&path).unwrap();
-        fs::create_dir(path.join(".telemetry.cbor")).unwrap();
+        fs::create_dir(path.join(".telemetry.fval")).unwrap();
         assert!(
             inv.append_at(
                 &s,
                 "stats",
-                b"\xa0",
+                b"\xf4\xff",
                 None,
                 None,
                 Duration::from_secs(1000000),
@@ -616,5 +702,48 @@ mod tests {
             )
             .is_err()
         );
+    }
+    #[test]
+    fn legacy_cbor_telemetry_files_rotate_cleanly_at_fval_switch() {
+        let root = tempfile::tempdir().unwrap();
+        let inv = super::super::tests::inventory(root.path());
+        let s = sample();
+        let dir = inv
+            .paths
+            .status
+            .join(s.identity.id().unwrap())
+            .join("diagnostics");
+        fs::create_dir_all(&dir).unwrap();
+        let legacy_cbor = b"\xa1a\x01";
+        let legacy_txt = "1970-01-01T00:00:00.000Z legacy dev=x\n";
+        fs::write(dir.join(".telemetry.cbor"), b"\xa1\x01\x69telemetry").unwrap();
+        fs::write(dir.join("telemetry.cbor"), legacy_cbor).unwrap();
+        fs::write(dir.join("telemetry.txt"), legacy_txt).unwrap();
+        let archive = inv
+            .append_at(
+                &s,
+                "stats",
+                b"\xf4\xff",
+                None,
+                None,
+                Duration::from_secs(1000000),
+                MAX_BYTES,
+            )
+            .unwrap();
+        assert_eq!(archive.path, "diagnostics/telemetry.fval");
+        assert_eq!(archive.offset, Some(0));
+        assert!(!dir.join(".telemetry.cbor").exists());
+        assert!(!dir.join("telemetry.cbor").exists());
+        let archived_cbor: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
+            .filter(|n| n.starts_with("telemetry-") && n.ends_with(".cbor"))
+            .collect();
+        assert_eq!(archived_cbor.len(), 1);
+        let stem = archived_cbor[0].strip_suffix(".cbor").unwrap();
+        assert_eq!(fs::read(dir.join(&archived_cbor[0])).unwrap(), legacy_cbor);
+        assert_eq!(fs::read_to_string(dir.join(format!("{stem}.txt"))).unwrap(), legacy_txt);
+        let active_txt = fs::read_to_string(dir.join("telemetry.txt")).unwrap();
+        assert!(!active_txt.contains("legacy dev=x"));
     }
 }

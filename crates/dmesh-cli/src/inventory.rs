@@ -254,6 +254,7 @@ impl Inventory {
     pub fn observe_signed(
         &self,
         a: &announce::Announce,
+        packet: &[u8],
         mac: Option<[u8; 6]>,
         source: &str,
         endpoint: &str,
@@ -273,7 +274,7 @@ impl Inventory {
                     ])
                 })
         });
-        let Some(mut record) = DeviceRecord::from_announce(a, mac) else {
+        let Some(mut record) = DeviceRecord::from_announce(a, packet, mac) else {
             return Ok(());
         };
         private_dir(
@@ -310,7 +311,7 @@ impl Inventory {
             .ok_or("disc.announce response is missing record bytes")?;
         let bytes = unhex(text.strip_prefix("hex:").ok_or("invalid announce bytes")?)?;
         let a = announce::decode_announce(&bytes).ok_or("invalid signed announcement")?;
-        self.observe_signed(&a, None, "disc.announce", endpoint)
+        self.observe_signed(&a, &bytes, None, "disc.announce", endpoint)
     }
     pub fn observe_recovery(
         &self,
@@ -781,30 +782,24 @@ impl ControlKey {
 fn query(endpoint: &str, method: u32, offset: Option<u32>) -> Result<serde_json::Value, String> {
     use std::{io::Read, time::Duration};
     let mut stream = crate::tcp::FlashStream::connect(endpoint, Duration::from_secs(5))?;
-    let mut e = minicbor::Encoder::new(Vec::new());
-    e.map(4)
-        .unwrap()
-        .u32(1)
-        .unwrap()
-        .u32(44)
-        .unwrap()
-        .u32(2)
-        .unwrap()
-        .u32(method)
-        .unwrap()
-        .u32(3)
-        .unwrap()
-        .u32(1)
-        .unwrap()
-        .u32(5)
-        .unwrap()
-        .map(if offset.is_some() { 1 } else { 0 })
-        .unwrap();
+    let mut e = fval::wire::Encoder::to_vec();
+    e.begin_tagged().unwrap();
+    e.u64(1).unwrap();
+    e.u64(44).unwrap();
+    e.u64(2).unwrap();
+    e.u64(u64::from(method)).unwrap();
+    e.u64(3).unwrap();
+    e.u64(1).unwrap();
+    e.u64(5).unwrap();
+    e.begin_tagged().unwrap();
     if let Some(offset) = offset {
-        e.u32(6).unwrap().u32(offset).unwrap();
+        e.u64(6).unwrap();
+        e.u64(u64::from(offset)).unwrap();
     }
+    e.end().unwrap();
+    e.end().unwrap();
     stream
-        .write_all(&e.into_writer())
+        .write_all(&e.finish_vec())
         .map_err(|e| e.to_string())?;
     stream.flush().map_err(|e| e.to_string())?;
     let mut response = vec![];
@@ -815,9 +810,9 @@ fn query(endpoint: &str, method: u32, offset: Option<u32>) -> Result<serde_json:
     if response.len() > 4096 {
         return Err("oversized mod_flash metadata".into());
     }
-    let mut d = minicbor::Decoder::new(&response);
+    let mut d = fval::wire::Decoder::new(&response);
     d.skip().map_err(|_| "incomplete mod_flash response")?;
-    if d.position() != response.len() {
+    if !d.is_finished() {
         return Err("unexpected mod_flash response body".into());
     }
     let result = crate::console::decode(&response)?;
@@ -1421,16 +1416,26 @@ fn artifact_identity(bytes: &[u8], kind: &str) -> Result<(String, u32), String> 
     let data = bytes
         .get(at..at.checked_add(len).ok_or("invalid manifest")?)
         .ok_or("invalid manifest")?;
-    let mut d = minicbor::Decoder::new(data);
-    let count = d
-        .map()
-        .map_err(|e| e.to_string())?
-        .ok_or("indefinite manifest")?;
+    let mut d = fval::wire::Decoder::new(data);
+    match d.next().map_err(|e| e.to_string())? {
+        fval::wire::Token::BeginMap
+        | fval::wire::Token::BeginTagged => {}
+        _ => return Err("manifest is not a map".into()),
+    }
     let (mut name, mut version) = (None, None);
-    for _ in 0..count {
-        match d.u32().map_err(|e| e.to_string())? {
-            1 => name = Some(d.str().map_err(|e| e.to_string())?.to_owned()),
-            8 => version = Some(d.u32().map_err(|e| e.to_string())?),
+    while !d.consume_break() {
+        match d.u64().map_err(|e| e.to_string())? {
+            1 => {
+                let s = std::str::from_utf8(d.bytes().map_err(|e| e.to_string())?)
+                    .map_err(|_| "non-UTF-8 manifest name")?;
+                name = Some(s.to_owned());
+            }
+            8 => {
+                version = Some(
+                    u32::try_from(d.u64().map_err(|e| e.to_string())?)
+                        .map_err(|_| "manifest version overflow")?,
+                );
+            }
             _ => {
                 d.skip().map_err(|e| e.to_string())?;
             }
@@ -1522,7 +1527,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
 }
 fn provision_usb(inventory: &Inventory, c: &Intended, serial: &str) -> Result<(), String> {
     use dmesh_discovery::provision;
-    use mesh::mesh_api::envelope as tagged;
+    use frpc::envelope as tagged;
     use std::time::Duration;
     let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
     let mut request = [0; 256];
@@ -1542,7 +1547,7 @@ fn provision_usb(inventory: &Inventory, c: &Intended, serial: &str) -> Result<()
         return Err("USB discovery response ID mismatch".into());
     }
     let a = announce::decode_record(record).ok_or("invalid USB discovery response")?;
-    let observed = DeviceRecord::from_announce(&a, None).ok_or("USB identity is not signed")?;
+    let observed = DeviceRecord::from_announce(&a, &response, None).ok_or("USB identity is not signed")?;
     if Identity::from_record(&observed)?.id()? != c.identity.id()? {
         return Err("USB device identity differs from intended device".into());
     }
@@ -1733,37 +1738,56 @@ mod tests {
         c.modules.insert("berry".into(), ImageSpec::default());
         assert!(i.plan(&c, &s).is_err());
     }
-    pub(super) fn encode_json(e: &mut minicbor::Encoder<Vec<u8>>, v: &serde_json::Value) {
+    pub(super) fn encode_json(
+        e: &mut fval::wire::Encoder<Vec<u8>>,
+        v: &serde_json::Value,
+    ) {
         use serde_json::Value::*;
         match v {
             Null => {
-                e.null().unwrap();
+                e.none().unwrap();
             }
             Bool(v) => {
                 e.bool(*v).unwrap();
             }
             Number(v) => {
-                e.i64(v.as_i64().unwrap()).unwrap();
+                if let Some(u) = v.as_u64() {
+                    e.u64(u).unwrap();
+                } else {
+                    e.i64(v.as_i64().unwrap()).unwrap();
+                }
             }
             String(v) => {
                 if let Some(s) = v.strip_prefix("hex:") {
                     e.bytes(&unhex(s).unwrap()).unwrap();
                 } else {
-                    e.str(v).unwrap();
+                    e.bytes(v.as_bytes()).unwrap();
                 }
             }
             Array(v) => {
-                e.array(v.len() as u64).unwrap();
+                e.begin_list().unwrap();
                 for v in v {
                     encode_json(e, v);
                 }
+                e.end().unwrap();
             }
             Object(v) => {
-                e.map(v.len() as u64).unwrap();
-                for (k, v) in v {
-                    e.u32(k.parse().unwrap()).unwrap();
+                let mut pairs: Vec<(u32, &serde_json::Value)> = v
+                    .iter()
+                    .map(|(k, v)| (k.parse::<u32>().unwrap(), v))
+                    .collect();
+                pairs.sort_by_key(|(k, _)| *k);
+                let all_tagged = pairs.iter().all(|(k, _)| *k >= 1);
+                if all_tagged {
+                    e.begin_tagged().unwrap();
+                } else {
+                    e.begin_map().unwrap();
+                }
+                for (k, v) in pairs {
+                    e.u64(u64::from(k)).unwrap();
                     encode_json(e, v);
                 }
+                e.end().unwrap();
             }
         }
     }
@@ -1794,8 +1818,8 @@ mod tests {
                         let mut b = [0];
                         socket.read_exact(&mut b).unwrap();
                         request.push(b[0]);
-                        let mut d = minicbor::Decoder::new(&request);
-                        if d.skip().is_ok() {
+                        let mut d = fval::wire::Decoder::new(&request);
+                        if d.skip().is_ok() && d.is_finished() {
                             break;
                         }
                     }
@@ -1808,9 +1832,9 @@ mod tests {
                         if let Some(fields)=expected_fields {assert_eq!(decoded["5"],fields);}
                     }
                     // Deliberately reply before FIN: metadata-only requests are length delimited.
-                    let mut e = minicbor::Encoder::new(Vec::new());
+                    let mut e = fval::wire::Encoder::to_vec();
                     encode_json(&mut e, &reply);
-                    socket.write_all(&e.into_writer()).unwrap();
+                    socket.write_all(&e.finish_vec()).unwrap();
                     socket.write_all(&body).unwrap();
                 }
             }),
@@ -1940,7 +1964,9 @@ mod tests {
         assert!(!i.paths.intended.exists());
         fs::remove_dir_all(&i.paths.discovery).unwrap();
         assert!(a.set_signature(&[0; 64]));
-        i.observe_signed(&a, None, "invalid", "/dev/test").unwrap();
+        let mut bad_wire = [0u8; 512];
+        let n = announce::encode(a, &mut bad_wire).unwrap();
+        i.observe_signed(&a, &bad_wire[..n], None, "invalid", "/dev/test").unwrap();
         assert!(i.discovery_store().list().unwrap().is_empty());
     }
     include!("inventory/sync_tests.rs");

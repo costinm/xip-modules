@@ -142,68 +142,95 @@ fn validate_relay_args(
     Ok(())
 }
 
-/// Keep unknown/nested response fields structured, without guessing names from request fields.
-fn value(d: &mut minicbor::Decoder<'_>, depth: usize) -> Result<Value, String> {
-    use minicbor::data::Type;
-    if depth > 32 {
-        return Err("CBOR response nesting exceeds 32".into());
+/// Render raw FVal2 bytes as UTF-8 text when printable, or `"hex:..."` otherwise.
+fn bytes_to_json(b: &[u8]) -> Value {
+    let is_printable = !b
+        .iter()
+        .any(|&c| (c < 0x20 && !matches!(c, b'\t' | b'\n' | b'\r')) || c == 0x7f);
+    if is_printable {
+        if let Ok(s) = std::str::from_utf8(b) {
+            return Value::from(s);
+        }
     }
-    let err = |e: minicbor::decode::Error| e.to_string();
-    Ok(match d.datatype().map_err(err)? {
-        Type::U8 | Type::U16 | Type::U32 | Type::U64 => Value::from(d.u64().map_err(err)?),
-        Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::Int => {
-            Value::from(d.i64().map_err(err)?)
+    Value::from(format!(
+        "hex:{}",
+        b.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    ))
+}
+
+/// Extract raw wire bytes from a decoded JSON string value (`"hex:..."` or printable UTF-8).
+pub(crate) fn decode_bytes_field(v: &Value) -> Result<Vec<u8>, String> {
+    let s = v.as_str().ok_or("expected bytes or text string")?;
+    if let Some(hex) = s.strip_prefix("hex:") {
+        if hex.len() % 2 != 0 {
+            return Err("odd hex byte length".into());
         }
-        Type::Bool => Value::from(d.bool().map_err(err)?),
-        Type::Null => {
-            d.null().map_err(err)?;
-            Value::Null
+        (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).map_err(|_| "invalid hex".into()))
+            .collect()
+    } else {
+        Ok(s.as_bytes().to_vec())
+    }
+}
+
+/// Keep unknown/nested response fields structured, without guessing names from request fields.
+fn value(d: &mut fval::wire::Decoder<'_>, depth: usize) -> Result<Value, String> {
+    use fval::wire::Token;
+    if depth > 32 {
+        return Err("FVal response nesting exceeds 32".into());
+    }
+    let err = |e: fval::Error| e.to_string();
+    Ok(match d.next().map_err(err)? {
+        Token::Uint(v) => Value::from(v),
+        Token::Neg(v) => Value::from(v),
+        Token::F32(v) => serde_json::Number::from_f64(f64::from(v))
+            .map(Value::Number)
+            .ok_or("non-finite float")?,
+        Token::F64(v) => serde_json::Number::from_f64(v)
+            .map(Value::Number)
+            .ok_or("non-finite float")?,
+        Token::Bool(b) => Value::from(b),
+        Token::None => Value::Null,
+        Token::Bytes(b) => bytes_to_json(b),
+        Token::BeginChunkedBytes => {
+            let mut raw = Vec::new();
+            while let Some(chunk) = d.next_chunk().map_err(err)? {
+                raw.extend_from_slice(chunk);
+            }
+            bytes_to_json(&raw)
         }
-        Type::String => Value::from(d.str().map_err(err)?),
-        Type::Bytes => Value::from(format!(
-            "hex:{}",
-            d.bytes()
-                .map_err(err)?
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
-        )),
-        Type::Array => {
-            let n = d
-                .array()
-                .map_err(err)?
-                .ok_or("indefinite CBOR arrays are unsupported")?;
+        Token::BeginList | Token::BeginSet => {
             let mut out = Vec::new();
-            for _ in 0..n {
+            while !d.consume_break() {
                 out.push(value(d, depth + 1)?);
             }
             Value::Array(out)
         }
-        Type::Map => {
-            let n = d
-                .map()
-                .map_err(err)?
-                .ok_or("indefinite CBOR maps are unsupported")?;
+        Token::BeginMap | Token::BeginTagged => {
             let mut out = serde_json::Map::new();
-            for _ in 0..n {
-                let key = match d.datatype().map_err(err)? {
-                    Type::String => d.str().map_err(err)?.to_owned(),
-                    _ => d.u64().map_err(err)?.to_string(),
+            while !d.consume_break() {
+                let key = match d.next().map_err(err)? {
+                    Token::Uint(k) => k.to_string(),
+                    Token::Bytes(b) => std::str::from_utf8(b)
+                        .map_err(|_| "non-UTF-8 map key")?
+                        .to_owned(),
+                    other => return Err(format!("unsupported map key {other:?}")),
                 };
                 if out.insert(key, value(d, depth + 1)?).is_some() {
-                    return Err("duplicate CBOR map key".into());
+                    return Err("duplicate map key".into());
                 }
             }
             Value::Object(out)
         }
-        kind => return Err(format!("unsupported CBOR response type {kind:?}")),
+        kind => return Err(format!("unsupported response token {kind:?}")),
     })
 }
 pub(crate) fn decode(bytes: &[u8]) -> Result<Value, String> {
-    let mut d = minicbor::Decoder::new(bytes);
+    let mut d = fval::wire::Decoder::new(bytes);
     let v = value(&mut d, 0)?;
-    if d.position() != bytes.len() {
-        return Err("trailing bytes in CBOR record".into());
+    if !d.is_finished() {
+        return Err("trailing bytes in wire record".into());
     }
     Ok(v)
 }
@@ -211,9 +238,8 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Value, String> {
 fn diagnostic(bytes: &[u8]) -> Result<Value,String> {
     let mut record=decode(bytes)?;
     if record["0"].as_u64()==Some(3) {
-        if let Some(hex)=record["3"].as_str().and_then(|s|s.strip_prefix("hex:")) {
-            let data=(0..hex.len()).step_by(2).map(|i|hex.get(i..i+2).ok_or(()).and_then(|s|u8::from_str_radix(s,16).map_err(|_|()))).collect::<Result<Vec<_>,_>>();
-            if let Ok(text)=data.and_then(|b|String::from_utf8(b).map_err(|_|())) {
+        if let Ok(data)=decode_bytes_field(&record["3"]) {
+            if let Ok(text)=String::from_utf8(data) {
                 if let Some(object)=record.as_object_mut(){object.insert("message".into(),text.into());}
             }
         }
@@ -470,10 +496,14 @@ mod tests {
     use super::*;
     #[test]
     fn structured_panic_is_rendered_on_host() {
-        let mut e=minicbor::Encoder::new(Vec::new());
-        e.map(4).unwrap().u8(0).unwrap().u8(3).unwrap().u8(1).unwrap().str("panic").unwrap()
-         .u8(2).unwrap().str("ptest").unwrap().u8(3).unwrap().bytes(b"intentional failure").unwrap();
-        let value=diagnostic(&e.into_writer()).unwrap();
+        let mut e = fval::wire::Encoder::to_vec();
+        e.begin_map().unwrap();
+        e.u64(0).unwrap(); e.u64(3).unwrap();
+        e.u64(1).unwrap(); e.bytes(b"panic").unwrap();
+        e.u64(2).unwrap(); e.bytes(b"ptest").unwrap();
+        e.u64(3).unwrap(); e.bytes(b"intentional failure").unwrap();
+        e.end().unwrap();
+        let value=diagnostic(&e.finish_vec()).unwrap();
         assert_eq!(value["2"],"ptest");assert_eq!(value["message"],"intentional failure");
     }
     #[test]
@@ -519,7 +549,7 @@ mod tests {
             assert_eq!(plain.bytes,binary.bytes);
         }
         let a=request(&["files.file.list".into(),"--after=cfg".into()],14).unwrap();
-        assert_eq!(decode(&a.bytes).unwrap()["5"]["1"],"hex:636667");
+        assert_eq!(decode_bytes_field(&decode(&a.bytes).unwrap()["5"]["1"]).unwrap(), b"cfg");
     }
     #[test]
     fn native_transport_uses_current_runtime_wire_tags() {
@@ -549,7 +579,7 @@ mod tests {
     }
     #[test]
     fn periodic_reports_decode_to_user_facing_fields() {
-        let bytes=[0xa5,1,0,2,0x43,1,2,3,3,9,4,18,5,0xf5];
+        let bytes=[0xf4,1,0,2,0x83,1,2,3,3,9,4,18,5,0xfa,0xff];
         let value=report(&bytes).unwrap();
         assert_eq!(value["event"],"nan.dw0");assert_eq!(value["cluster"],"hex:010203");
         assert_eq!(value["first_rx_ms"],9);assert_eq!(value["sync_ms"],18);assert_eq!(value["now_cluster"],true);
@@ -560,7 +590,7 @@ mod tests {
         let v=decode(&req.bytes).unwrap();assert_eq!(v["5"]["1"],true);assert_eq!(v["5"]["4"],true);
         assert!(v["5"].get("3").is_none());
         let req=request(&native_words(&["nv".into(),"cadence=8".into()]).unwrap(),2).unwrap();
-        let v=decode(&req.bytes).unwrap();assert_eq!(v["5"]["1"],"cadence");assert_eq!(v["5"]["2"],"hex:38");
+        let v=decode(&req.bytes).unwrap();assert_eq!(v["5"]["1"],"cadence");assert_eq!(decode_bytes_field(&v["5"]["2"]).unwrap(),b"8");
         assert!(is_native("nan.status"));assert!(is_native("wake"));assert!(!is_native("probe.handler"));
     }
     #[test]
@@ -580,7 +610,7 @@ mod tests {
             (Some(49), Some(6), Some(0x1_0000_0042))
         );
         assert_eq!(v["5"]["1"], "flash");
-        assert_eq!(v["5"]["2"], "hex:756e7369676e6564");
+        assert_eq!(decode_bytes_field(&v["5"]["2"]).unwrap(), b"unsigned");
         let v = decode(&request(&["nan.set_announce".into(), "--record=hex:007e7d".into()], 9).unwrap().bytes).unwrap();
         assert_eq!((v["1"].as_u64(), v["2"].as_u64()), (Some(46),Some(11)));
         assert_eq!(v["5"]["1"], "hex:007e7d");
@@ -593,52 +623,29 @@ mod tests {
         assert!(request(&["start".into(), "flash".into()], 1).is_err());
     }
     fn reply(component: u64, method: u64, id: u64, error: bool) -> Vec<u8> {
-        let mut e = minicbor::Encoder::new(Vec::new());
-        e.map(4)
-            .unwrap()
-            .u8(1)
-            .unwrap()
-            .u64(component)
-            .unwrap()
-            .u8(2)
-            .unwrap()
-            .u64(method)
-            .unwrap()
-            .u8(3)
-            .unwrap()
-            .u64(id)
-            .unwrap();
+        let mut e = fval::wire::Encoder::to_vec();
+        e.begin_tagged().unwrap();
+        e.u64(1).unwrap(); e.u64(component).unwrap();
+        e.u64(2).unwrap(); e.u64(method).unwrap();
+        e.u64(3).unwrap(); e.u64(id).unwrap();
         if error {
-            e.u8(7).unwrap().i8(-2).unwrap();
+            e.u64(7).unwrap(); e.i64(-2).unwrap();
         } else {
-            e.u8(6)
-                .unwrap()
-                .map(1)
-                .unwrap()
-                .u8(4)
-                .unwrap()
-                .array(1)
-                .unwrap()
-                .map(4)
-                .unwrap()
-                .u8(1)
-                .unwrap()
-                .str("nan")
-                .unwrap()
-                .u8(5)
-                .unwrap()
-                .u8(3)
-                .unwrap()
-                .u8(6)
-                .unwrap()
-                .i8(-43)
-                .unwrap()
-                .u8(8)
-                .unwrap()
-                .bytes(&[2, 0, 0x7e, 0x7d, 0, 1])
-                .unwrap();
+            e.u64(6).unwrap();
+            e.begin_tagged().unwrap();
+            e.u64(4).unwrap();
+            e.begin_list().unwrap();
+            e.begin_tagged().unwrap();
+            e.u64(1).unwrap(); e.bytes(b"nan").unwrap();
+            e.u64(5).unwrap(); e.u64(3).unwrap();
+            e.u64(6).unwrap(); e.i64(-43).unwrap();
+            e.u64(8).unwrap(); e.bytes(&[2, 0, 0x7e, 0x7d, 0, 1]).unwrap();
+            e.end().unwrap();
+            e.end().unwrap();
+            e.end().unwrap();
         }
-        e.into_writer()
+        e.end().unwrap();
+        e.finish_vec()
     }
     /// What the device sends back for a request: the reply envelope in a 0x444d0002 long packet, our CIDs swapped.
     fn answer(envelope: Vec<u8>) -> Vec<u8> {

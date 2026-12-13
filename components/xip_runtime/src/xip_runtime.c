@@ -1146,8 +1146,9 @@ static int h_send(void *user, uint32_t pkt, size_t len, uint32_t dst, int compon
             uint8_t *at = xip_pool_slot(pool, he->slot) + he->start;
             int32_t error = 0;
             const bool failed = xip_envelope_is_error(at, len, &error);
+            const size_t tail = failed ? 0u : 1u;
             env_head = xip_envelope_head(head, sizeof head, env.component, env.method, env.id, failed ? error : 0);
-            if (!env_head || len + env_head > XIP_PKT_MAX || (size_t)he->start + len + env_head > xip_pool_slot_size(pool)) {
+            if (!env_head || len + env_head + tail > XIP_PKT_MAX || (size_t)he->start + len + env_head + tail > xip_pool_slot_size(pool)) {
                 const int slot = he->slot;
                 if (!more) env_done(in, &env);
                 (void)packet_take(pkt);
@@ -1157,7 +1158,8 @@ static int h_send(void *user, uint32_t pkt, size_t len, uint32_t dst, int compon
             }
             memmove(at + env_head, at, len);
             memcpy(at, head, env_head);
-            len = failed ? env_head : len + env_head;          /* the error head is the whole answer; the old payload stays behind it */
+            if (!failed) at[env_head + len] = FVAL_OP_BREAK;
+            len = failed ? env_head : len + env_head + 1u;     /* the error head is the whole answer; the old payload stays behind it */
         }
         const uint16_t orig_start = he ? he->start : 0;
         uint16_t pstart = orig_start, plen = (uint16_t)len;
@@ -1241,11 +1243,13 @@ static int h_send(void *user, uint32_t pkt, size_t len, uint32_t dst, int compon
             uint8_t *at = xip_pool_slot(pool, e.slot) + e.start;
             int32_t error = 0;
             const bool failed = xip_envelope_is_error(at, len, &error);
+            const size_t tail = failed ? 0u : 1u;
             const size_t hl = xip_envelope_head(head, sizeof head, es.component, es.method, es.id, failed ? error : 0);
-            if (hl && len + hl <= XIP_PKT_MAX && (size_t)e.start + len + hl <= xip_pool_slot_size(pool)) {
+            if (hl && len + hl + tail <= XIP_PKT_MAX && (size_t)e.start + len + hl + tail <= xip_pool_slot_size(pool)) {
                 memmove(at + hl, at, len);
                 memcpy(at, head, hl);
-                len = failed ? hl : len + hl;
+                if (!failed) at[hl + len] = FVAL_OP_BREAK;
+                len = failed ? hl : len + hl + 1u;
                 if (!(method & XIP_SEND_MORE)) env_done(in, &es);
             }
             method &= ~XIP_SEND_MORE;
@@ -1772,7 +1776,12 @@ static bool quic_common_rx(uint32_t addr, uint32_t port, int slot, uint16_t star
     xip_quic_hdr h;
     const xip_quic_class cls = xip_quic_classify(data, len, quic_short_cid, &h);
     QSTAT(rx);
-    if (cls == XIP_QUIC_NOT_QUIC) { QSTAT(declined); return false; }
+    if (cls == XIP_QUIC_NOT_QUIC) {
+        QSTAT(declined);
+        /* All UDP traffic on the QUIC port is QUIC (discovery uses UDP 5227); never fall through to link subscribers. */
+        if (!port && !strcmp(name, "udp")) { drop_slot(slot); return true; }
+        return false;
+    }
     if (cls == XIP_QUIC_MALFORMED) { QSTAT(malformed); drop_slot(slot); return true; }
     if (len > XIP_QUIC_MAX_PACKET) { QSTAT(oversize); drop_slot(slot); return true; }
     const xip_rx_info info = {.link = (int)addr, .name = name, .source = source, .signal = signal, .time_us = time_us, .port = port};
@@ -1812,6 +1821,8 @@ static bool quic_common_rx(uint32_t addr, uint32_t port, int slot, uint16_t star
         local->rx(local->ctx, &info, &h, &pkt);                  /* ownership passes: it releases or passes the packet on */
         return true;
     }
+    /* Retain 0x444d0002 CBOR datagrams (encryption planned separately): on ESP32 they have lower overhead and are
+     * simpler than QUIC datagrams inside a framed QUIC payload. */
     if (h.version != XIP_QUIC_VERSION_CBOR) {
         if (quic_module_offer(&info,slot,start,len)) return true;
         if (!local || !local->rx) { QSTAT(long_other_dropped); drop_slot(slot); return true; }
@@ -2357,7 +2368,10 @@ static void handle_unbound_packet(const packet_delivery *packet)
         if(packet->lflags&XIP_CALL_ENVELOPE){
             xip_envelope env;uint8_t *data=xip_pool_slot(pool,packet->slot)+packet->start;
             if(xip_envelope_parse(data,packet->len,&env)==XIP_ENV_REQUEST && env.has_id){
-                size_t n=xip_envelope_head(data,XIP_PKT_MAX,env.component,env.method,env.id,error);
+                const size_t avail=packet->start<xip_pool_slot_size(pool)?xip_pool_slot_size(pool)-packet->start:0;
+                const size_t cap=avail<XIP_PKT_MAX?avail:XIP_PKT_MAX;
+                const int32_t err=error<0?error:XIP_ERR_NOTFOUND;
+                size_t n=xip_envelope_head(data,cap,env.component,env.method,env.id,err);
                 uint16_t start=packet->start,len=(uint16_t)n;
                 if(n && quic_reply_prefix(packet->from,packet->id,env.id,packet->slot,&start,&len)>=0){
                     int rc=link_tx(packet->from,packet->slot,start,len,packet->id,0,0,0);

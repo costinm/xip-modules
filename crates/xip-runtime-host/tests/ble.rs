@@ -5,7 +5,8 @@ mod common;
 use common::*;
 use std::cell::RefCell;
 use std::ffi::c_void;
-use xip_abi::cbor::{self, Writer};
+use fval::compat as cbor;
+use fval::compat::{Writer};
 use xip_abi::*;
 use xip_runtime_host::{Instance, Runtime};
 
@@ -113,7 +114,7 @@ fn scanned() -> NimbleScan { CALLS.with(|c| c.borrow().scan).expect("nimble.scan
 #[test]
 fn dmesh_methods_80_to_85_keep_their_field_tags_and_the_module_owns_the_policy() {
     let k = Console::new();
-    assert_eq!(k.ok(80, &[0xa0]), [0xa0]);
+    assert_eq!(k.ok(80, &[0xf4, 0xff]), [0xf4, 0xff]);
     // the module builds everything the component is told: the advertisement (flags, 0x1820, the 128-bit pairing UUID), the scan response
     // and the name, the intervals, the PSM and the CoC pool
     let s = started();
@@ -121,33 +122,33 @@ fn dmesh_methods_80_to_85_keep_their_field_tags_and_the_module_owns_the_policy()
     assert_eq!(&s.adv[..s.adv_len as usize], [&[0x02, 0x01, 0x06, 0x03, 0x02, 0x20, 0x18, 0x11, 0x07][..], &PAIRING].concat());
     assert_eq!(&s.scan_rsp[..s.scan_rsp_len as usize], [6, 9, b'D', b'M', b'e', b's', b'h']);
     assert_eq!(&s.name[..s.name_len as usize], b"DMesh");
-    k.ok(80, &enc(|w| { w.map(1).uint(1).boolean(true); }));
+    k.ok(80, &enc(|w| { w.begin_tagged().uint(1).boolean(true).end(); }));
     let s = started();
     assert_eq!(s.adv[8 + 16], 0x02, "a paired device advertises the operational UUID");
-    k.ok(81, &[0xa0]);
-    k.ok(82, &enc(|w| { w.map(1).uint(2).uint(5000); }));
+    k.ok(81, &[0xf4, 0xff]);
+    k.ok(82, &enc(|w| { w.begin_tagged().uint(2).uint(5000).end(); }));
     let sc = scanned();
     assert_eq!(sc.duration_ms, 5000);
     // the scan filter: the 16-bit service UUID, and both 128-bit ones
     assert_eq!((sc.filters[0].ad_types, sc.filters[0].len, &sc.filters[0].data[..2]), ([2, 3], 2, &[0x20, 0x18][..]));
     assert_eq!((sc.filters[1].ad_types, sc.filters[1].len, sc.filters[1].data), ([6, 7], 16, PAIRING));
     assert_eq!(sc.filters[2].data[15], 2);
-    k.ok(82, &[0xa0]);
+    k.ok(82, &[0xf4, 0xff]);
     assert_eq!(scanned().duration_ms, 10_000, "absent: the default");
-    k.ok(82, &enc(|w| { w.map(1).uint(2).uint(5); }));
+    k.ok(82, &enc(|w| { w.begin_tagged().uint(2).uint(5).end(); }));
     assert_eq!(scanned().duration_ms, 1_000, "clamped");
-    k.ok(82, &enc(|w| { w.map(1).uint(2).uint(900_000); }));
+    k.ok(82, &enc(|w| { w.begin_tagged().uint(2).uint(900_000).end(); }));
     assert_eq!(scanned().duration_ms, 30_000);
-    k.ok(84, &[0xa0]);
-    k.ok(85, &enc(|w| { w.map(3).uint(2).bytes(&[6, 5, 4, 3, 2, 1]).uint(3).uint(1).uint(4).uint(0x81); }));
+    k.ok(84, &[0xf4, 0xff]);
+    k.ok(85, &enc(|w| { w.begin_tagged().uint(2).bytes(&[6, 5, 4, 3, 2, 1]).uint(3).uint(1).uint(4).uint(0x81).end(); }));
     let c = connected();
     assert_eq!((c.addr, c.addr_type, c.psm, c.coc_mtu), ([6, 5, 4, 3, 2, 1], 1, 0x81, 1500));
-    k.ok(85, &enc(|w| { w.map(1).uint(2).bytes(&[6, 5, 4, 3, 2, 1]); }));
+    k.ok(85, &enc(|w| { w.begin_tagged().uint(2).bytes(&[6, 5, 4, 3, 2, 1]).end(); }));
     assert_eq!(connected().psm, 0x80, "absent: the default PSM");
     // a PSM outside 0x0080..0x00ff is refused by the module before the component is called
     let before = CALLS.with(|c| c.borrow().connect.map(|c| c.psm));
-    k.error(85, &enc(|w| { w.map(2).uint(2).bytes(&[6, 5, 4, 3, 2, 1]).uint(4).uint(0x100); }), ERR_ARG);
-    k.error(85, &enc(|w| { w.map(1).uint(4).uint(0x81); }), ERR_ARG);
+    k.error(85, &enc(|w| { w.begin_tagged().uint(2).bytes(&[6, 5, 4, 3, 2, 1]).uint(4).uint(0x100).end(); }), ERR_ARG);
+    k.error(85, &enc(|w| { w.begin_tagged().uint(4).uint(0x81).end(); }), ERR_ARG);
     assert_eq!(CALLS.with(|c| c.borrow().connect.map(|c| c.psm)), before);
     let c = CALLS.with(|c| (c.borrow().stops, c.borrow().scan_stops));
     assert_eq!(c, (1, 1));
@@ -156,18 +157,18 @@ fn dmesh_methods_80_to_85_keep_their_field_tags_and_the_module_owns_the_policy()
 #[test]
 fn dmesh_clients_send_byte_fields_as_hex_text() {
     let k = Console::new();
-    k.ok(85, &enc(|w| { w.map(3).uint(2).text("hex:060504030201").uint(3).uint(1).uint(4).uint(0x80); }));
+    k.ok(85, &enc(|w| { w.begin_tagged().uint(2).text("hex:060504030201").uint(3).uint(1).uint(4).uint(0x80).end(); }));
     let c = connected();
     assert_eq!((c.addr, c.addr_type, c.psm), ([6, 5, 4, 3, 2, 1], 1, 0x80));
-    k.error(85, &enc(|w| { w.map(1).uint(2).text("hex:0605"); }), ERR_ARG);
-    k.error(85, &enc(|w| { w.map(1).uint(2).text("hex:zz00zz00zz00"); }), ERR_ARG);
-    k.error(85, &enc(|w| { w.map(1).uint(2).text("hex:060504030"); }), ERR_ARG);
+    k.error(85, &enc(|w| { w.begin_tagged().uint(2).text("hex:0605").end(); }), ERR_ARG);
+    k.error(85, &enc(|w| { w.begin_tagged().uint(2).text("hex:zz00zz00zz00").end(); }), ERR_ARG);
+    k.error(85, &enc(|w| { w.begin_tagged().uint(2).text("hex:060504030").end(); }), ERR_ARG);
 }
 
 #[test]
 fn status_carries_the_dmesh_tags_and_the_additions() {
     let k = Console::new();
-    let s = k.ok(83, &[0xa0]);
+    let s = k.ok(83, &[0xf4, 0xff]);
     assert_eq!(cbor::get_int(&s, 5).unwrap(), Some(7));
     assert_eq!(cbor::get_int(&s, 6).unwrap(), Some(0x40));
     assert_eq!(cbor::get_int(&s, 7).unwrap(), Some(3));
@@ -189,17 +190,17 @@ fn status_carries_the_dmesh_tags_and_the_additions() {
 #[test]
 fn additions_listen_bonds_mode_results_and_sleep() {
     let k = Console::new();
-    k.ok(87, &enc(|w| { w.map(1).uint(2).uint(0x90); }));
+    k.ok(87, &enc(|w| { w.begin_tagged().uint(2).uint(0x90).end(); }));
     let l = started();
     assert_eq!((l.psm, l.adv_len, l.coc_mtu, l.coc_buffers), (0x90, 0, 1500, 3), "listen: the server and the pool, no advertisement");
-    k.ok(88, &[0xa0]);
-    k.ok(89, &enc(|w| { w.map(2).uint(1).uint(BLE_MODE_RENDEZVOUS as u64).uint(2).uint(BLE_BOOT_ON as u64); }));
+    k.ok(88, &[0xf4, 0xff]);
+    k.ok(89, &enc(|w| { w.begin_tagged().uint(1).uint(BLE_MODE_RENDEZVOUS as u64).uint(2).uint(BLE_BOOT_ON as u64).end(); }));
     assert_eq!(CALLS.with(|c| c.borrow().mode), Some((BLE_MODE_RENDEZVOUS, BLE_BOOT_ON)));
-    let results = k.ok(90, &[0xa0]);
+    let results = k.ok(90, &[0xf4, 0xff]);
     let mut r = cbor::get(&results, 1).unwrap().unwrap();
     assert!(matches!(r.next(), Some(cbor::Item::Bytes(b)) if b == [1, 2, 3, 4, 5, 6, 1, 0xc4, 1]));
-    k.ok(91, &[0xa0]);
-    k.ok(92, &[0xa0]);
+    k.ok(91, &[0xf4, 0xff]);
+    k.ok(92, &[0xf4, 0xff]);
     let c = CALLS.with(|c| (c.borrow().clears, c.borrow().suspends, c.borrow().resumes));
     assert_eq!(c, (1, 1, 1));
 }
@@ -208,11 +209,11 @@ fn additions_listen_bonds_mode_results_and_sleep() {
 fn component_errors_and_bad_fields_come_back_as_error_codes() {
     let k = Console::new();
     CALLS.with(|c| c.borrow_mut().refuse = ERR_BUSY);
-    k.error(82, &enc(|w| { w.map(1).uint(2).uint(1000); }), ERR_BUSY);
+    k.error(82, &enc(|w| { w.begin_tagged().uint(2).uint(1000).end(); }), ERR_BUSY);
     CALLS.with(|c| c.borrow_mut().refuse = 0);
     // a field of the wrong size or type is refused before the component is called
-    k.error(85, &enc(|w| { w.map(1).uint(2).bytes(&[1, 2, 3]); }), ERR_ARG);
-    k.error(85, &enc(|w| { w.map(1).uint(4).text("psm"); }), ERR_ARG);
+    k.error(85, &enc(|w| { w.begin_tagged().uint(2).bytes(&[1, 2, 3]).end(); }), ERR_ARG);
+    k.error(85, &enc(|w| { w.begin_tagged().uint(4).text("psm").end(); }), ERR_ARG);
     assert!(CALLS.with(|c| c.borrow().connect.is_none()));
     // a host without the component
     let bare = Runtime::default();
@@ -220,7 +221,7 @@ fn component_errors_and_bad_fields_come_back_as_error_codes() {
     c.set_component(104);
     c.start(b"");
     bare.run(0);
-    let answer = c.request(104, 83, &[0xa0]).unwrap();
+    let answer = c.request(104, 83, &[0xf4, 0xff]).unwrap();
     assert_eq!(cbor::get_int(&answer, 99).unwrap(), Some(ERR_UNSUPPORTED as i64));
 }
 
@@ -235,8 +236,7 @@ fn over_datagrams() -> (Requests, Instance) {
     (q, c)
 }
 fn envelope(q: &Requests, method: u64, id: u64, fields: &[u8]) -> Vec<u8> {
-    let mut request = enc(|w| { w.map(4).uint(1).uint(104).uint(2).uint(method).uint(3).uint(id).uint(5); });
-    request.extend_from_slice(fields);
+    let request = enc(|w| { w.begin_tagged().uint(1).uint(104).uint(2).uint(method).uint(3).uint(id).uint(5).raw(fields).end(); });
     let mut frames = q.send(&request);
     assert_eq!(frames.len(), 1, "one answer");
     frames.remove(0)
@@ -245,7 +245,7 @@ fn envelope(q: &Requests, method: u64, id: u64, fields: &[u8]) -> Vec<u8> {
 #[test]
 fn envelopes_get_the_runtimes_answer_and_error_shape() {
     let (q, _c) = over_datagrams();
-    let ok = envelope(&q, 83, 0x1_0000_0007, &[0xa0]);
+    let ok = envelope(&q, 83, 0x1_0000_0007, &[0xf4, 0xff]);
     assert_eq!((cbor::get_int(&ok, 1).unwrap(), cbor::get_int(&ok, 2).unwrap(), cbor::get_int(&ok, 3).unwrap()), (Some(104), Some(83), Some(0x1_0000_0007)));
     assert!(cbor::get(&ok, 7).unwrap().is_none());
     let status = {
@@ -256,19 +256,18 @@ fn envelopes_get_the_runtimes_answer_and_error_shape() {
     };
     assert_eq!(cbor::get_int(&status, 5).unwrap(), Some(7), "the same map as a direct request");
     // a field of the wrong type, a method this module does not have: `7: error`, never `{99: error}`
-    let bad = envelope(&q, 85, 8, &enc(|w| { w.map(1).uint(2).bytes(&[1, 2, 3]); }));
+    let bad = envelope(&q, 85, 8, &enc(|w| { w.begin_tagged().uint(2).bytes(&[1, 2, 3]).end(); }));
     assert_eq!((cbor::get_int(&bad, 7).unwrap(), cbor::get_int(&bad, 3).unwrap()), (Some(ERR_ARG as i64), Some(8)));
     assert!(cbor::get(&bad, 6).unwrap().is_none() && cbor::get(&bad, 99).unwrap().is_none());
-    let unknown = envelope(&q, 3, 9, &[0xa0]);
+    let unknown = envelope(&q, 3, 9, &[0xf4, 0xff]);
     assert_eq!(cbor::get_int(&unknown, 7).unwrap(), Some(ERR_UNSUPPORTED as i64));
     assert!(CALLS.with(|c| c.borrow().connect.is_none()));
     // the component's own refusal comes back the same way
     CALLS.with(|c| c.borrow_mut().refuse = ERR_BUSY);
-    let busy = envelope(&q, 82, 11, &enc(|w| { w.map(1).uint(2).uint(1000); }));
+    let busy = envelope(&q, 82, 11, &enc(|w| { w.begin_tagged().uint(2).uint(1000).end(); }));
     assert_eq!(cbor::get_int(&busy, 7).unwrap(), Some(ERR_BUSY as i64));
     // A missing owner is reported by shared dispatch; BLE must not receive it.
-    let mut other = enc(|w| { w.map(4).uint(1).uint(105).uint(2).uint(83).uint(3).uint(10).uint(5); });
-    other.extend_from_slice(&[0xa0]);
+    let other = enc(|w| { w.begin_tagged().uint(1).uint(105).uint(2).uint(83).uint(3).uint(10).uint(5).begin_tagged().end().end(); });
     let missing=q.send(&other);assert_eq!(missing.len(),1);
     assert_eq!(cbor::get_int(&missing[0],7).unwrap(),Some(ERR_NOTFOUND as i64));
     assert_eq!(cbor::get_int(&missing[0],3).unwrap(),Some(10));

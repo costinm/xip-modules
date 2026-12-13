@@ -218,7 +218,7 @@ int main(void){{
             "{}",
             String::from_utf8_lossy(&run.stderr)
         );
-        use xip_abi::cbor;
+        use fval::compat as cbor;
         assert_eq!(cbor::get_int(&run.stdout, 1).unwrap(), Some(0));
         assert_eq!(cbor::get_int(&run.stdout, 2).unwrap(), Some(64));
         assert_eq!(

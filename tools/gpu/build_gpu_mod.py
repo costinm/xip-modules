@@ -201,6 +201,51 @@ def audit_spv(spv_path: Path, spirv_val: str, spirv_dis: str) -> None:
         )
 
 
+def unroll_1hop_self_calls(ir_text: str, allow_patterns: list[str]) -> str:
+    """Break bounded 1-hop self-delegation wrappers (e.g. IndexedWire -> Wire) into fn -> fn__gpu_leaf."""
+    if not allow_patterns:
+        return ir_text
+
+    def_pat = re.compile(r"(?m)^define\s+[^\n]*?(@[A-Za-z0-9_$.]+)\(")
+    out: list[str] = []
+    pos = 0
+    for m in def_pat.finditer(ir_text):
+        fn_name = m.group(1)
+        if not any(p in fn_name for p in allow_patterns):
+            continue
+        end = ir_text.find("\n}", m.start())
+        if end == -1:
+            continue
+        end += 2
+        fn_src = ir_text[m.start():end]
+        nl = fn_src.find("\n")
+        header, body = fn_src[:nl], fn_src[nl:]
+        if f"{fn_name}(" not in body:
+            continue
+
+        leaf_name = f"{fn_name}__gpu_leaf"
+        orig_fixed = header + body.replace(f"{fn_name}(", f"{leaf_name}(")
+        leaf_lines: list[str] = []
+        for line in body.splitlines():
+            if f"{fn_name}(" in line:
+                assert not re.match(r"^\s*%\S+\s*=\s*(?:tail\s+)?call\b", line), (
+                    f"non-void self-call cannot be trapped in leaf clone for {fn_name}: {line}"
+                )
+                indent = line[: len(line) - len(line.lstrip())]
+                leaf_lines.append(f"{indent}call void @llvm.trap()")
+            else:
+                leaf_lines.append(line)
+        leaf_fixed = header.replace(f"{fn_name}(", f"{leaf_name}(", 1) + "\n".join(leaf_lines)
+        out.append(ir_text[pos:m.start()])
+        out.append(orig_fixed)
+        out.append("\n\n")
+        out.append(leaf_fixed)
+        pos = end
+
+    out.append(ir_text[pos:])
+    return "".join(out)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Lower Rust LLVM IR (.ll) to Vulkan SPIR-V XIP module.")
     ap.add_argument("in_ll", help="Input LLVM IR file (.ll)")
@@ -210,9 +255,16 @@ def main() -> None:
     ap.add_argument("--cl-out", help="Optional path to keep intermediate .cl source")
     ap.add_argument("--cl-only", action="store_true", help="Only emit OpenCL C + rodata (skip clspv)")
     ap.add_argument("--no-audit", action="store_true", help="Skip spirv-val and spirv-dis checks")
+    ap.add_argument(
+        "--allow-1hop-self",
+        action="append",
+        default=[],
+        help="Allow bounded 1-hop self-delegation for matching LLVM IR symbol substring",
+    )
     args = ap.parse_args()
 
     src = Path(args.in_ll).read_text(encoding="utf-8")
+    src = unroll_1hop_self_calls(src, args.allow_1hop_self)
     cl_src, rodata_bytes, depths = lower_ir_to_cl(src, only_kernels=args.only)
 
     out_path = Path(args.out)

@@ -132,8 +132,9 @@ impl Rig {
 fn map(fields: &[(u64, i64)]) -> Vec<u8> {
     let mut buf = [0u8; 64];
     let mut w = Writer::new(&mut buf);
-    w.map(fields.len());
+    w.begin_tagged();
     for (k, v) in fields { w.uint(*k).int(*v); }
+    w.end();
     w.finish().unwrap().to_vec()
 }
 
@@ -149,8 +150,9 @@ fn battery_reports_millivolts_and_percent() {
     assert_eq!((*id, *kind), (EVENT_BATTERY, 5));
     // 1900 mV * 2.20 = 4180 mV => (4180-3300)*100/900 = 97 %
     let mut r = cbor::Reader::new(v);
-    assert_eq!(r.next(), Some(Item::Array(8)));
+    assert_eq!(r.next(), Some(Item::BeginList));
     let vals: Vec<u64> = (0..8).map(|_| r.next().unwrap().as_uint().unwrap()).collect();
+    assert!(r.consume_break());
     assert_eq!((vals[3], vals[4]), (4180, 97));
     // the answer carries the same numbers
     let a = &w.responses[0];
@@ -205,7 +207,7 @@ fn the_probe_with_a_pin_list() {
     let mut rig = Rig::new(1000);
     let mut buf = [0u8; 32];
     let mut wr = Writer::new(&mut buf);
-    wr.map(3).uint(1).uint(3).uint(2).uint(500).uint(4).array(2).uint(34).uint(35);
+    wr.begin_tagged().uint(1).uint(3).uint(2).uint(500).uint(4).array().uint(34).uint(35).end().end();
     let req = wr.finish().unwrap().to_vec();
     assert_eq!(rig.call(M_PROBE, 0, &req, true), 0);
     assert_eq!(rig.world.borrow().events.len(), 2, "first round now");

@@ -100,60 +100,93 @@ def read_slots(path=None):
 
 
 def _cbor_head(major, n):
-    if n < 24:
-        return bytes([major << 5 | n])
-    if n < 256:
-        return bytes([major << 5 | 24, n])
-    if n < 65536:
-        return bytes([major << 5 | 25]) + n.to_bytes(2, "big")
-    return bytes([major << 5 | 26]) + n.to_bytes(4, "big")
+    if major == 0 and n <= 127:
+        return bytes([n])
+    if major == 1 and n <= 15:
+        return bytes([0xd0 | n])
+    if major == 2 and n <= 79:
+        return bytes([0x80 | n])
+    ext = 0xe0 | (major << 2)
+    if n <= 0xff:
+        return bytes([ext, n])
+    if n <= 0xffff:
+        return bytes([ext | 1]) + n.to_bytes(2, "little")
+    if n <= 0xffffffff:
+        return bytes([ext | 2]) + n.to_bytes(4, "little")
+    return bytes([ext | 3]) + n.to_bytes(8, "little")
+
+
+def _can_tagged(d):
+    prev = 0
+    for k in d.keys():
+        if isinstance(k, bool) or not isinstance(k, int) or k <= 0 or k > 0x1fffffff or k <= prev:
+            return False
+        prev = k
+    return True
 
 
 def cbor(obj):
-    """Definite-length CBOR of ints, strings, lists and dicts (the manifest needs nothing else)."""
+    """FVal2 (`fval::wire`) encoding of ints, strings, lists, dicts, and bools (for module manifests)."""
     if isinstance(obj, bool):
-        return bytes([0xf5 if obj else 0xf4])
+        return bytes([0xfa if obj else 0xf9])
     if isinstance(obj, int):
         return _cbor_head(0, obj) if obj >= 0 else _cbor_head(1, -1 - obj)
+    if isinstance(obj, bytes):
+        return _cbor_head(2, len(obj)) + obj
     if isinstance(obj, str):
-        return _cbor_head(3, len(obj.encode())) + obj.encode()
+        raw = obj.encode()
+        return _cbor_head(2, len(raw)) + raw
     if isinstance(obj, (list, tuple)):
-        return _cbor_head(4, len(obj)) + b"".join(cbor(x) for x in obj)
+        return b"\xf1" + b"".join(cbor(x) for x in obj) + b"\xff"
     if isinstance(obj, dict):
-        return _cbor_head(5, len(obj)) + b"".join(cbor(k) + cbor(v) for k, v in obj.items())
+        op = b"\xf4" if _can_tagged(obj) else b"\xf3"
+        return op + b"".join(cbor(k) + cbor(v) for k, v in obj.items()) + b"\xff"
     raise TypeError(obj)
 
 
 def _cbor_item(data, pos):
-    """Just enough CBOR to read a manifest's name and component number back: (value, next position)."""
-    major, info = data[pos] >> 5, data[pos] & 31
+    """Decode one FVal2 (`fval::wire`) item: (value, next position)."""
+    b = data[pos]
     pos += 1
-    n = info
-    if info == 24:
-        n, pos = data[pos], pos + 1
-    elif info == 25:
-        n, pos = int.from_bytes(data[pos:pos + 2], "big"), pos + 2
-    elif info == 26:
-        n, pos = int.from_bytes(data[pos:pos + 4], "big"), pos + 4
-    if major == 0:
-        return n, pos
-    if major == 3:
+    if b < 0x80:
+        return b, pos
+    if b < 0xd0:
+        n = b & 0x7f
         return data[pos:pos + n].decode(), pos + n
-    if major == 4:
+    if b < 0xe0:
+        return -1 - (b & 0x0f), pos
+    if 0xe0 <= b <= 0xeb:
+        if b == 0xeb:
+            raise ValueError("chunked bytes unsupported in manifest")
+        w = b & 3
+        width = 1 << w
+        n = int.from_bytes(data[pos:pos + width], "little")
+        pos += width
+        major = (b - 0xe0) >> 2
+        if major == 0:
+            return n, pos
+        if major == 1:
+            return -1 - n, pos
+        return data[pos:pos + n].decode(), pos + n
+    if b == 0xf0:
+        return None, pos
+    if b == 0xf9:
+        return False, pos
+    if b == 0xfa:
+        return True, pos
+    if b == 0xf1:
         out = []
-        for _ in range(n):
+        while data[pos] != 0xff:
             v, pos = _cbor_item(data, pos)
             out.append(v)
-        return out, pos
-    if major == 5:
+        return out, pos + 1
+    if b in (0xf3, 0xf4):
         out = {}
-        for _ in range(n):
+        while data[pos] != 0xff:
             k, pos = _cbor_item(data, pos)
             out[k], pos = _cbor_item(data, pos)
-        return out, pos
-    if major == 7:
-        return n == 21, pos
-    raise ValueError(major)
+        return out, pos + 1
+    raise ValueError(f"unsupported fval2 opcode 0x{b:02x}")
 
 
 def manifest_identity(base):
@@ -163,21 +196,27 @@ def manifest_identity(base):
 
 
 def with_version(base, version):
-    """`base` (a definite-length CBOR map starting {1: name, ...}) with `8: version` right behind the name, so a reader that needs only the
+    """`base` (an FVal2 TAGGED/MAP starting {1: name, ...}) with `8: version` right behind the name, so a reader that needs only the
     name and the version (mod_flash reads 48 bytes) finds both at the front. An existing key 8 is replaced."""
-    count = base[0] - 0xa0
-    if base[0] & 0xe0 != 0xa0 or count > 23 or base[1:2] != b"\x01":
-        raise ValueError("a manifest is a small definite-length map starting with the name")
+    if not base or base[0] not in (0xf3, 0xf4) or base[-1] != 0xff or base[1:2] != b"\x01":
+        raise ValueError("a manifest is an FVal2 map starting with the name")
     _, name_end = _cbor_item(base, 2)           # past key 1's value
-    rest, pos, kept = b"", name_end, 0
-    for _ in range(count - 1):
+    rest, pos = b"", name_end
+    keys_after = []
+    while base[pos] != 0xff:
         start = pos
         key, pos = _cbor_item(base, pos)
         _, pos = _cbor_item(base, pos)
         if key != 8:
             rest += base[start:pos]
-            kept += 1
-    return bytes([0xa0 + kept + 2]) + base[1:name_end] + cbor(8) + cbor(version) + rest
+            keys_after.append(key)
+    # Key 8 sits immediately after key 1, so use MAP (0xF3) whenever a smaller key follows.
+    ascending = all(isinstance(k, int) and not isinstance(k, bool) for k in keys_after)
+    if ascending:
+        seq = [1, 8] + keys_after
+        ascending = all(seq[i] < seq[i + 1] for i in range(len(seq) - 1))
+    op = b"\xf4" if ascending else b"\xf3"
+    return op + base[1:name_end] + cbor(8) + cbor(version) + rest + b"\xff"
 
 
 def _wire_entry_ok(entry):
@@ -203,11 +242,10 @@ def catalog_free(base, name=None):
     """`base`, the generated map of a module's API.md (`mesh-api-gen --out-manifest`), with only keys 1 (name) and 2 (component number).
     `name` (`--name`) replaces the name of key 1. Keys 3..5 (methods, field lists, records) are the API catalog for tools: the schemas under
     api/generated are the source the clients read, and no firmware reads the catalog from an image, so an image does not carry it."""
-    count = base[0] - 0xa0
-    if base[0] & 0xe0 != 0xa0 or count > 23:
-        raise ValueError("a manifest is a small definite-length map")
+    if not base or base[0] not in (0xf3, 0xf4) or base[-1] != 0xff:
+        raise ValueError("a manifest is an FVal2 map")
     kept, rest, pos = [], b"", 1
-    for _ in range(count):
+    while base[pos] != 0xff:
         start = pos
         key, pos = _cbor_item(base, pos)
         _, pos = _cbor_item(base, pos)
@@ -216,7 +254,7 @@ def catalog_free(base, name=None):
             rest += (cbor(1) + cbor(name)) if key == 1 and name is not None else base[start:pos]
     if kept != [1, 2]:
         raise ValueError("a generated manifest starts with its name (key 1) and component number (key 2)")
-    return bytes([0xa2]) + rest
+    return b"\xf4" + rest + b"\xff"
 
 
 def manifest_with(base, autostart=None, name=None, tag=None, port=0, stream=0, version=0, components=(), wire=()):
@@ -229,7 +267,7 @@ def manifest_with(base, autostart=None, name=None, tag=None, port=0, stream=0, v
       11: components       (an array of texts: the components the module hosts, at most 3 of at most 15 bytes. The runtime asks the module for the
                             table of each after it started and serves it to `get_component(name)` callers through thunks.)
       13: components       (an array of up to 8 [id, version] pairs, the wire components this module serves: id a distinct positive
-                            component ID (at most 0x7fffffff), version a uint32, 0 or more. Encoded as CBOR arrays of 2-element arrays.)
+                            component ID (at most 0x7fffffff), version a uint32, 0 or more. Encoded as FVal2 arrays of 2-element arrays.)
       8: version           (an integer: higher is newer, no other meaning; absent is 0 and not written. The loader runs the highest
                             version of a name. Written right behind the name.)
 
@@ -240,30 +278,24 @@ def manifest_with(base, autostart=None, name=None, tag=None, port=0, stream=0, v
         if name is None or tag is None:
             sys.exit("a module without an API.md needs --name and --tag")
         base = cbor({1: name, 2: tag})
-    count = base[0] - 0xa0
-    if base[0] & 0xe0 != 0xa0 or count > 21:
-        raise ValueError("a manifest is a small definite-length map")
+    if base[0] not in (0xf3, 0xf4) or base[-1] != 0xff:
+        raise ValueError("a manifest is an FVal2 map")
     extra = b""
     if autostart is not None:
         extra += cbor(6) + cbor(autostart)
-        count += 1
     if port:
         extra += cbor(9) + cbor(port)
-        count += 1
     if stream:
         extra += cbor(10) + cbor(stream)
-        count += 1
     if components:
         if len(components) > 3 or any(not c or len(c.encode()) > 15 for c in components):
             sys.exit("--components: at most 3 names of 1 to 15 bytes")
         extra += cbor(11) + cbor(list(components))
-        count += 1
     if wire:
         if len(wire) > 8 or len({e[0] for e in wire if len(e) == 2}) != len(wire) or not all(_wire_entry_ok(e) for e in wire):
             sys.exit("--wire: at most 8 entries of distinct component IDs (1 to 0x7fffffff), each with a version (uint32)")
         extra += cbor(13) + cbor([[c, v] for c, v in wire])
-        count += 1
-    manifest = bytes([0xa0 + count]) + base[1:] + extra
+    manifest = base[:-1] + extra + b"\xff"
     return with_version(manifest, version) if version else manifest
 
 

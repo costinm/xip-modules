@@ -1,6 +1,7 @@
 //! Optional local announcement policy; private keys and crypto remain native.
 use alloc::vec::Vec;
 use dmesh_discovery::announce as a;
+use fval::compat as cbor;
 use xip_abi::*;
 pub const INFO_MAX: usize = 255;
 
@@ -104,7 +105,7 @@ fn make_announce_with(
 mod tests {
     use super::*;
     use core::ffi::c_void;
-    use mesh_api::envelope as tagged;
+    use frpc::envelope as tagged;
     pub fn verify_announce(
         announce: a::Announce,
         digest: impl FnOnce(&[u8]) -> Result<[u8; 32], i32>,
@@ -139,7 +140,7 @@ mod tests {
     }
     unsafe extern "C" fn info(_: *mut c_void, out: *mut u8, cap: usize) -> i32 {
         let mut w = cbor::Writer::new(core::slice::from_raw_parts_mut(out, cap));
-        w.map(1).uint(1).map(1).uint(2).uint(13);
+        w.begin_tagged().uint(1).begin_tagged().uint(2).uint(13).end().end();
         w.finish().unwrap().len() as i32
     }
     fn digest(input: &[u8]) -> Result<[u8; 32], i32> {

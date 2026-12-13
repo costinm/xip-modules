@@ -73,15 +73,26 @@ class TypeSys:
             return None
         return int(m.group(1)), self.norm(m.group(2))
 
+    def _int_bits(self, ty: str) -> int | None:
+        t = self.norm(ty)
+        if t.startswith("i") and t[1:].isdigit():
+            return int(t[1:])
+        return None
+
     def align_of(self, ty: str) -> int:
         t = self.norm(ty)
-        if t in ("i1", "i8"):
-            return 1
-        if t == "i16":
-            return 2
-        if t == "i32":
+        ib = self._int_bits(t)
+        if ib is not None and 1 <= ib <= 64:
+            if ib <= 8:
+                return 1
+            if ib <= 16:
+                return 2
+            if ib <= 32:
+                return 4
+            return 8
+        if t == "float":
             return 4
-        if t in ("i64", "ptr"):
+        if t in ("ptr", "double"):
             return 8
         arr = self.is_array(t)
         if arr:
@@ -95,13 +106,12 @@ class TypeSys:
         t = self.norm(ty)
         if t == "void":
             return 0
-        if t in ("i1", "i8"):
-            return 1
-        if t == "i16":
-            return 2
-        if t == "i32":
+        ib = self._int_bits(t)
+        if ib is not None and 1 <= ib <= 64:
+            return (ib + 7) // 8
+        if t == "float":
             return 4
-        if t in ("i64", "ptr"):
+        if t in ("ptr", "double"):
             return 8
         arr = self.is_array(t)
         if arr:
@@ -136,13 +146,18 @@ class TypeSys:
         t = self.norm(ty)
         if t == "void":
             return "void"
-        if t in ("i1", "i8"):
-            return "uchar"
-        if t == "i16":
-            return "ushort"
-        if t == "i32":
+        ib = self._int_bits(t)
+        if ib is not None and 1 <= ib <= 64:
+            if ib <= 8:
+                return "uchar"
+            if ib <= 16:
+                return "ushort"
+            if ib <= 32:
+                return "uint"
+            return "ulong"
+        if t == "float":
             return "uint"
-        if t == "i64":
+        if t == "double":
             return "ulong"
         if t == "ptr":
             return "__generic uchar*"
@@ -162,31 +177,25 @@ class TypeSys:
 
     def c_signed(self, ty: str) -> str:
         t = self.norm(ty)
-        if t == "i8":
-            return "char"
-        if t == "i16":
-            return "short"
-        if t == "i32":
-            return "int"
-        if t == "i64":
+        ib = self._int_bits(t)
+        if ib is not None and 1 <= ib <= 64:
+            if ib <= 8:
+                return "char"
+            if ib <= 16:
+                return "short"
+            if ib <= 32:
+                return "int"
             return "long"
-        if t == "i1":
-            return "char"
         raise ValueError(f"unsupported signed type: {ty}")
 
     def bits(self, ty: str) -> int:
         t = self.norm(ty)
-        if t == "i1":
-            return 1
-        if t == "i8":
-            return 8
-        if t == "i16":
-            return 16
-        if t == "i32":
+        ib = self._int_bits(t)
+        if ib is not None and 1 <= ib <= 64:
+            return ib
+        if t == "float":
             return 32
-        if t == "i64":
-            return 64
-        if t == "ptr":
+        if t in ("ptr", "double"):
             return 64
         raise ValueError(f"no bitwidth for {ty}")
 

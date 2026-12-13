@@ -1,10 +1,9 @@
 //! Recovery service policy; native runtime supplies Wi-Fi and UDP mechanisms.
-use xip_abi::{
-    cbor, CallView, Hw, WifiIntent, WifiState, ERR_ARG, ERR_BUSY, ERR_TIMEOUT, ERR_UNSUPPORTED,
-};
+use fval::compat as cbor;
+use xip_abi::{CallView, Hw, WifiIntent, WifiState, ERR_ARG, ERR_BUSY, ERR_TIMEOUT, ERR_UNSUPPORTED};
 pub(crate) fn event(hw: Hw, code: u64) {
     let mut data=[0;24]; let mut w=cbor::Writer::new(&mut data);
-    w.map(2).uint(0).uint(code).uint(1).uint(hw.now_ms());
+    w.map().uint(0).uint(code).uint(1).uint(hw.now_ms()).end();
     if let Some(data)=w.finish(){let _=hw.info_publish(44,101,data);}
 }
 pub struct Network {
@@ -32,7 +31,7 @@ impl Reply {
         let mut b = [0; 320];
         let mut w = cbor::Writer::new(&mut b);
         let (method, id) = self.envelope;
-        w.map(4)
+        w.begin_tagged()
             .uint(1)
             .uint(44)
             .uint(2)
@@ -47,6 +46,7 @@ impl Reply {
                 w.uint(7).int(rc as i64);
             }
         }
+        w.end();
         match w.finish() {
             Some(b) => hw.message(self.from, self.component, self.method, self.id, b),
             None => xip_abi::ERR_SIZE,
@@ -70,7 +70,7 @@ fn info(hw: Hw, b: &mut [u8]) -> Result<&[u8], i32> {
     }
     let ready = s.sta == 2 && s.ip4 != [0; 4];
     let mut w = cbor::Writer::new(b);
-    w.map(7)
+    w.begin_tagged()
         .uint(1)
         .boolean(ready)
         .uint(2)
@@ -84,7 +84,8 @@ fn info(hw: Hw, b: &mut [u8]) -> Result<&[u8], i32> {
         .uint(6)
         .bytes(&s.sta_mac)
         .uint(7)
-        .uint(s.channel as u64);
+        .uint(s.channel as u64)
+        .end();
     w.finish().ok_or(xip_abi::ERR_SIZE)
 }
 fn state(hw: Hw) -> Option<WifiState> {
@@ -126,6 +127,9 @@ impl Network {
                         }
                     }
                 }
+            }
+            if let Some(g) = current_generation(hw) {
+                generation = g;
             }
         }
         if i.sta_ssid_len != 0 {
@@ -374,9 +378,9 @@ fn announcement(hw: Hw, version: u32) -> Option<(xip_abi::Packet, usize)> {
     let (ptr, cap) = hw.pkt_buf(packet.raw()).ok()?;
     let data = unsafe { core::slice::from_raw_parts_mut(ptr, cap) };
     let mut w = cbor::Writer::new(data);
-    w.map(8).uint(0).uint(44).uint(1).uint(1).uint(2).uint(version as u64)
+    w.map().uint(0).uint(44).uint(1).uint(1).uint(2).uint(version as u64)
         .uint(3).bytes(&mac).uint(4).uint(5227).uint(5).uint(chip)
-        .uint(6).boolean(sta).uint(7).uint(hw.now_ms()/1000);
+        .uint(6).boolean(sta).uint(7).uint(hw.now_ms()/1000).end();
     let len = w.finish()?.len();
     Some((packet, len))
 }
@@ -451,17 +455,19 @@ mod tests {
             return status;
         }
         let b = core::slice::from_raw_parts_mut(out, cap);
-        let mut w = xip_abi::cbor::Writer::new(b);
-        w.array(if status == 0 { 0 } else { 1 });
+        let mut w = fval::compat::Writer::new(b);
+        w.array();
         if status != 0 {
-            w.map(3)
+            w.begin_tagged()
                 .uint(1)
                 .text("disc")
                 .uint(2)
                 .uint(47)
                 .uint(4)
-                .boolean(status == 2);
+                .boolean(status == 2)
+                .end();
         }
+        w.end();
         w.finish().unwrap().len() as i32
     }
     #[test]
@@ -503,7 +509,10 @@ mod tests {
             user:(&mut pool as *mut Pool).cast(),get_component:Some(component),pkt_alloc:Some(alloc),pkt_buf:Some(buf),pkt_free:Some(free),send:Some(busy_send),..unsafe{core::mem::zeroed()}};
         let hw=unsafe{Hw::new(&host)}.unwrap();
         let (packet,n)=announcement(hw,123).unwrap();assert!(pool.owned && n<256);
-        assert_eq!(cbor::get_int(&pool.data[..n],0),Ok(Some(44)));
+        let mut r = cbor::Reader::new(&pool.data[..n]);
+        assert_eq!(r.next(), Some(cbor::Item::BeginMap));
+        assert_eq!(r.next(), Some(cbor::Item::Uint(0)));
+        assert_eq!(r.next(), Some(cbor::Item::Uint(44)));
         assert_eq!(cbor::get_int(&pool.data[..n],2),Ok(Some(123)));
         drop(packet);assert!(!pool.owned && pool.freed==1);
         pool.fail_buf=true;assert!(announcement(hw,123).is_none());assert!(!pool.owned && pool.freed==2);

@@ -1,5 +1,6 @@
 //! Persist a retained panic only after the ordinary filesystem commit succeeds.
-use xip_abi::{Hw, CallView, cbor};
+use fval::compat as cbor;
+use xip_abi::{Hw, CallView};
 use alloc::vec::Vec;
 fn buffer(len:usize,value:u8)->Option<Vec<u8>> {let mut v=Vec::new();v.try_reserve_exact(len).ok()?;v.resize(len,value);Some(v)}
 use xip_abi::ModulePanic as Service;
@@ -11,9 +12,9 @@ fn service(hw: Hw) -> Option<&'static Service> {
 }
 pub fn acknowledge(hw: Hw, call: &CallView) -> bool {
     if call.component != 15 || call.method != 19 || call.id != ID { return false; }
-    if matches!(cbor::Reader::new(call.data).next(), Some(cbor::Item::Map(_))) {
+    if matches!(cbor::Reader::new(call.data).next(), Some(cbor::Item::BeginMap | cbor::Item::BeginTagged)) {
         if let Some(s) = service(hw) { unsafe { (s.logged)(hw.ctx()); } }
-        let _=hw.info_publish(44,101,b"\xa2\x00\x05\x01\xf5");
+        let _=hw.info_publish(44,101,b"\xf3\x00\x05\x01\xfa\xff");
     }
     true
 }
@@ -33,7 +34,7 @@ pub fn pending(hw: Hw, files: &mut crate::files::Files) -> bool {
     if layout.logs(hw, |b| { newest = newest.max(b.last()); Ok(()) }).is_err() { return false; }
     let Some(seq) = newest.checked_add(1) else { return false; };
     let Some(mut request)=buffer(payload.len()+64,0)else{return false;}; let mut w = cbor::Writer::new(&mut request);
-    w.map(3).uint(10).uint(seq).uint(11).uint(1).uint(13).bytes(&payload[..n as usize]);
+    w.begin_tagged().uint(10).uint(seq).uint(11).uint(1).uint(13).bytes(&payload[..n as usize]).end();
     let Some(data) = w.finish() else { return false; };
     let call = CallView { component:15, method:19, value:0, flags:0, data,
         time_us:0, pkt:0, from:address, id:ID, request_id:None, src:None };
@@ -47,8 +48,8 @@ mod tests {
     struct Fake { acknowledged: bool }
     unsafe extern "C" fn report(_: *mut c_void, _: *const u8, _: usize) {}
     unsafe extern "C" fn read(_: *mut c_void, out: *mut u8, cap: usize, address: *mut u32) -> i32 {
-        if cap < 1 { return xip_abi::ERR_SIZE; }
-        *out=0xa0; *address=7; 1
+        if cap < 2 { return xip_abi::ERR_SIZE; }
+        *out=0xf4; *out.add(1)=0xff; *address=7; 2
     }
     unsafe extern "C" fn logged(user: *mut c_void) { (*(user as *mut Fake)).acknowledged=true; }
     static SERVICE: Service=Service { version:1, size:core::mem::size_of::<Service>() as u32, report, read, logged };
@@ -107,9 +108,9 @@ mod tests {
             user:(&mut fake as *mut Fake).cast(), get_component:Some(get), ..unsafe{core::mem::zeroed()} };
         let hw=unsafe{Hw::new(&host)}.unwrap();
         assert!(available(hw));
-        let mut call=CallView{component:15,method:19,id:ID,from:7,value:0,flags:0,data:&[0x20],time_us:0,pkt:0,request_id:None,src:None};
+        let mut call=CallView{component:15,method:19,id:ID,from:7,value:0,flags:0,data:&[0xd0],time_us:0,pkt:0,request_id:None,src:None};
         assert!(acknowledge(hw,&call)); assert!(!fake.acknowledged);
-        call.id=0; call.data=&[0xa0]; assert!(!acknowledge(hw,&call)); assert!(!fake.acknowledged);
+        call.id=0; call.data=&[0xf4,0xff]; assert!(!acknowledge(hw,&call)); assert!(!fake.acknowledged);
         call.id=ID; assert!(acknowledge(hw,&call)); assert!(fake.acknowledged);
     }
 }
@@ -157,7 +158,7 @@ pub fn prepare(hw:Hw,files:&mut crate::files::Files,occupied:&mut bool)->bool{
         Ok(None)=>{
             let Some(mut request)=buffer(1100,0)else{return false;};let mut w=cbor::Writer::new(&mut request);
             let Some(blank)=buffer(1024,255)else{return false;};
-            w.map(3).uint(1).bytes(&PANIC_NAME).uint(4).boolean(false).uint(13).bytes(&blank);
+            w.begin_tagged().uint(1).bytes(&PANIC_NAME).uint(4).boolean(false).uint(13).bytes(&blank).end();
             let Some(data)=w.finish()else{return false;};
             let call=CallView{component:15,method:18,value:0,flags:0,data,time_us:0,pkt:0,from:44,id:PREPARE_ID,request_id:None,src:None};
             files.request(hw,&call)>=0

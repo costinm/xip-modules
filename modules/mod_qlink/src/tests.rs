@@ -1,13 +1,10 @@
 use super::*;
 use core::ffi::{c_char, c_int, c_void, CStr};
-use quic_link::pool::{PoolPacket, StaticPacketPool};
+use quic_link::pool::{PoolPacket, StaticPool};
 use std::collections::BTreeMap;
 use std::{boxed::Box, vec, vec::Vec};
-use xip_abi::{
-    cbor, Call, Host, PacketPoolInfo, Stream, StreamPacket, ABI_VERSION, ADDR_LINK, CALL_LINK,
-    ERR_ARG, ERR_BUSY, HOST_COMPONENT, HOST_START, HOST_STOP, PKT_HEADROOM, PKT_MAX, PKT_SLOT_MIN,
-    STREAM_VERSION,
-};
+use fval::compat as cbor;
+use xip_abi::{Call, Host, PacketPoolInfo, Stream, StreamPacket, ABI_VERSION, ADDR_LINK, CALL_LINK, ERR_ARG, ERR_BUSY, HOST_COMPONENT, HOST_START, HOST_STOP, PKT_HEADROOM, PKT_MAX, PKT_SLOT_MIN, STREAM_VERSION};
 
 struct Slot {
     bytes: Box<[u8]>,
@@ -432,7 +429,7 @@ fn qlink_roundtrip_over_serial_and_sequential_streams() {
 
     assert_eq!(call_host(&mut state, &host, HOST_START), 0);
 
-    let pool: StaticPacketPool<32> = StaticPacketPool::new();
+    let pool: StaticPool<32> = StaticPool::new();
     let mut client = SingleStreamEndpoint::new(&pool, default_qlink_config());
     client
         .assoc_mut()

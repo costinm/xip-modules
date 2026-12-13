@@ -1,10 +1,10 @@
 //! Explicit circuit transport. This never creates forwarding rules.
 use crate::xip_wire::{encode_record, Event, Reader, XipPort};
-use quic_base::{PacketPool, PoolPacket, XipLazyPacket, XipLazyPool};
+use quic_base::{LazyPacket, LazyPool, PacketPool, PoolPacket};
 use quic_link::circuit::{ViaSpec, circuit_cid_len};
 use quic_link::{
-    ConnectionId, LinkId, LinkInfo, LinkIngress, LinkMeta, LinkName, LinkProfile, LinkTxOutcome,
-    PacketLink, PeerL2Address, TokioAssocDriver,
+    ConnectionId, LinkId, LinkInfo, LinkIngress, LinkMeta, LinkName, LinkProfile, LinkSecurity,
+    LinkTxOutcome, PacketLink, PeerAddr, TokioAssocDriver,
 };
 use std::{
     os::fd::AsRawFd,
@@ -89,7 +89,7 @@ impl Via {
         let io = Arc::new(Mutex::new(self.open(baud)?));
         let via = self.clone();
         let profile = circuit_profile(&io.lock().unwrap(), peer_cid);
-        driver.add_link_with(id, PeerL2Address::new(1).unwrap(), profile, |pool, ingress| {
+        driver.add_link_with(id, PeerAddr::new(1).unwrap(), profile, |pool, ingress| {
             let task_io = io.clone();
             let task_via = via.clone();
             let task = tokio::spawn(async move {
@@ -113,8 +113,7 @@ impl Via {
                     max_packet_size: 1100,
                     prefix_required: 0,
                     suffix_required: 0,
-                    requires_packet_encryption: false,
-                    secure_link: false,
+                    security: LinkSecurity::CleartextAllowed,
                     nominal_bitrate_bps: 0,
                     local_mac: None,
                 },
@@ -188,8 +187,8 @@ impl Io {
     fn receive_packet(
         &mut self,
         via: &Via,
-        pool: &XipLazyPool,
-        ingress: &dyn LinkIngress<XipLazyPacket>,
+        pool: &LazyPool,
+        ingress: &dyn LinkIngress<LazyPacket>,
     ) -> std::io::Result<bool> {
         match self {
             Self::Udp(socket) => {
@@ -205,7 +204,7 @@ impl Io {
                 {
                     ingress.on_packet(
                         LinkMeta {
-                            peer: PeerL2Address::new(1).unwrap(),
+                            peer: PeerAddr::new(1).unwrap(),
                             received_at_us: 0,
                             rssi_dbm: None,
                         },
@@ -225,7 +224,7 @@ impl Io {
                     {
                         ingress.on_packet(
                             LinkMeta {
-                                peer: PeerL2Address::new(1).unwrap(),
+                                peer: PeerAddr::new(1).unwrap(),
                                 received_at_us: 0,
                                 rssi_dbm: None,
                             },
@@ -276,16 +275,16 @@ impl Drop for Circuit {
         }
     }
 }
-impl PacketLink<XipLazyPacket> for Circuit {
+impl PacketLink<LazyPacket> for Circuit {
     fn info(&self) -> &LinkInfo {
         &self.info
     }
 
     fn send_packet(
         &mut self,
-        _: PeerL2Address,
-        packet: XipLazyPacket,
-    ) -> Result<LinkTxOutcome, XipLazyPacket> {
+        _: PeerAddr,
+        packet: LazyPacket,
+    ) -> Result<LinkTxOutcome, LazyPacket> {
         let (udp, result) = {
             let mut io = self.io.lock().unwrap();
             (

@@ -408,8 +408,9 @@ and ESP return original announcement bytes with optional last-seen, age and
 direct/crawled metadata; the CLI verifies signatures and labels unsigned records.
 
 Telemetry is in `~/.local/state/dmesh/devices/<vip>/diagnostics/telemetry.txt`
-and `telemetry.cbor`, with dated names on rotation. Text has UTC timestamps and
-flat `key=value` records, split by heap, sleep, module, image and event. CBOR
+and `telemetry.fval`, with dated names on rotation (older `telemetry*.cbor`
+segments remain untouched). Text has UTC timestamps and
+flat `key=value` records, split by heap, sleep, module, image and event. `telemetry.fval`
 retains the full structured data. `dmesh-cli devices compact` regenerates readable
 text and updates the older directory/archive layout while preserving collected data.
 Use `devices refresh DEVICE --endpoint=tcp://HOST:5227 --serial=/dev/serial/by-id/DEVICE`

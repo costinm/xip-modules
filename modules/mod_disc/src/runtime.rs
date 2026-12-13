@@ -6,10 +6,9 @@ mod relay;
 mod routing;
 use crate::api as wire;
 use esp_mod_nan::api as nan_api;
-use xip_abi::{
-    cbor::{self, Item, Reader, Writer},
-    *,
-};
+use fval::compat as cbor;
+use fval::compat::{Item, Reader, Writer};
+use xip_abi::*;
 const COMPONENT: i32 = 47;
 const NAN: i32 = nan_api::COMPONENT;
 const SET_ANNOUNCE: i32 = 11;
@@ -77,7 +76,7 @@ impl Context {
         let token = self.next_id;
         let mut data = [0; 272];
         let mut w = Writer::new(&mut data);
-        w.map(1).uint(1).bytes(&self.record[..self.len]);
+        w.begin_tagged().uint(1).bytes(&self.record[..self.len]).end();
         let data = w.finish().ok_or(ERR_SIZE)?;
         let alarm = hw.alarm_set(2000, 0, 0, ALARM_EXACT, COMPONENT, TIMEOUT);
         if alarm < 0 {
@@ -181,10 +180,10 @@ impl State {
     /// outer record change, so a sweep costs no re-signing.
     fn discovery_reply(hw: &Hw, cx: &Context, call: &CallView) {
         use dmesh_discovery::announce as a;
-        let record = match mesh_api::envelope::decode(call.data) {
+        let record = match frpc::envelope::decode(call.data) {
             Some(r)
-                if r.component == Some(mesh_api::envelope::Name::Tag(6))
-                    && r.method == Some(mesh_api::envelope::Name::Tag(2)) =>
+                if r.component == Some(frpc::envelope::Name::Tag(6))
+                    && r.method == Some(frpc::envelope::Name::Tag(2)) =>
             {
                 r
             }
@@ -239,7 +238,9 @@ impl Module for State {
             if cx.pending.as_ref().is_some_and(|p| p.token == call.id) {
                 let mut r = Reader::new(call.data);
                 let v = r.next();
-                if r.rest().is_empty() && matches!(v, Some(Item::Map(0) | Item::Neg(_))) {
+                let ok = (matches!(v, Some(Item::BeginMap | Item::BeginTagged)) && r.at_end() && r.rest().is_empty())
+                    || (matches!(v, Some(Item::Neg(_))) && r.rest().is_empty());
+                if ok {
                     cx.complete(hw, call.data);
                 } else {
                     cx.fail(hw, ERR_IO);
@@ -294,7 +295,7 @@ impl Module for State {
             }
             let mut out = [0; 272];
             let mut w = Writer::new(&mut out);
-            w.map(1).uint(1).bytes(&cx.record[..cx.len]);
+            w.begin_tagged().uint(1).bytes(&cx.record[..cx.len]).end();
             reply.send(hw, w.finish().ok_or(ERR_SIZE)?);
             Ok(())
         })();
@@ -472,14 +473,14 @@ mod tests {
         let hw = unsafe { Hw::new(&h) }.unwrap();
         let mut s = state();
         for _ in 0..2 {
-            s.handle(&hw, &call(1, &[0xa0]));
+            s.handle(&hw, &call(1, &[0xf4, 0xff]));
         }
         assert_eq!(f.sent[0].data, f.sent[1].data);
         assert_eq!(
             cbor::get(&f.sent[0].data, 1).unwrap().unwrap().next(),
             Some(Item::Bytes(b"cached"))
         );
-        s.handle(&hw, &call(1, &[0xa1, 1, 0xf5]));
+        s.handle(&hw, &call(1, &[0xf4, 1, 0xfa, 0xff]));
         assert_eq!(
             Reader::new(&f.sent.last().unwrap().data)
                 .next()
@@ -487,7 +488,7 @@ mod tests {
                 .as_int(),
             Some(ERR_UNSUPPORTED as i64)
         );
-        s.handle(&hw, &call(1, &[0xa0]));
+        s.handle(&hw, &call(1, &[0xf4, 0xff]));
         assert_eq!(f.sent[0].data, f.sent.last().unwrap().data);
         s.stop(&hw);
         assert_eq!(f.frees, 1);
@@ -500,7 +501,7 @@ mod tests {
         let hw = unsafe { Hw::new(&h) }.unwrap();
         let mut s = state();
         // an envelope {1: 47, 2: 2, 3: id, 5: {}} as the runtime hands it over: component, method and the fields, answered by (from, token)
-        let mut request = call(2, &[0xa0]);
+        let mut request = call(2, &[0xf4, 0xff]);
         request.flags = 1 | CALL_ENVELOPE | CALL_LINK;
         request.from = ADDR_LINK;
         request.id = 9;
@@ -513,7 +514,7 @@ mod tests {
             Some(Item::Bytes(b"cached"))
         );
         let token = sent.id;
-        let mut ack = call(11, &[0xa0]);
+        let mut ack = call(11, &[0xf4, 0xff]);
         ack.component = 46;
         ack.from = 46;
         ack.id = token + 1;
@@ -529,7 +530,7 @@ mod tests {
         let reply = &f.sent[1];
         // the runtime matches this answer to the envelope by (link, token, component, method) and adds {1, 2, 3, 6: ..}
         assert_eq!((reply.dst, reply.id, reply.component, reply.method), (ADDR_LINK, 9, COMPONENT, 2));
-        assert_eq!(reply.data, [0xa0]);
+        assert_eq!(reply.data, [0xf4, 0xff]);
         s.handle(&hw, &ack);
         assert_eq!(f.sent.len(), 2, "duplicate ACK is not another request");
         assert_eq!(f.canceled, [1]);
@@ -542,8 +543,8 @@ mod tests {
         let h = host(&mut f);
         let hw = unsafe { Hw::new(&h) }.unwrap();
         let mut s = state();
-        s.handle(&hw, &call(2, &[0xa0]));
-        s.handle(&hw, &call(2, &[0xa0]));
+        s.handle(&hw, &call(2, &[0xf4, 0xff]));
+        s.handle(&hw, &call(2, &[0xf4, 0xff]));
         assert_eq!(
             Reader::new(&f.sent.last().unwrap().data)
                 .next()
@@ -556,7 +557,7 @@ mod tests {
         timeout.flags = 0;
         s.handle(&hw, &timeout);
         assert!(unsafe { &*(s.context as *const Context) }.pending.is_none());
-        s.handle(&hw, &call(2, &[0xa0]));
+        s.handle(&hw, &call(2, &[0xf4, 0xff]));
         s.stop(&hw);
         assert_eq!(
             Reader::new(&f.sent.last().unwrap().data)
@@ -574,7 +575,7 @@ mod tests {
         let h = host(&mut f);
         let hw = unsafe { Hw::new(&h) }.unwrap();
         let mut s = state();
-        let mut request = call(2, &[0xa0]);
+        let mut request = call(2, &[0xf4, 0xff]);
         request.from = ADDR_MAIN;
         s.handle(&hw, &request);
         assert_eq!(f.alarms, 0);
@@ -598,14 +599,14 @@ mod tests {
         let h = host(&mut f);
         let hw = unsafe { Hw::new(&h) }.unwrap();
         let mut s = state();
-        s.handle(&hw, &call(2, &[0xa0]));
+        s.handle(&hw, &call(2, &[0xf4, 0xff]));
         assert!(unsafe { &*(s.context as *const Context) }.pending.is_none());
         assert!(f.packets.is_empty());
         assert_eq!(f.canceled, [1]);
         f.fail_send = false;
-        s.handle(&hw, &call(2, &[0xa0]));
+        s.handle(&hw, &call(2, &[0xf4, 0xff]));
         let token = f.sent.last().unwrap().id;
-        let mut ack = call(11, &[0xf6]);
+        let mut ack = call(11, &[0xf0]);
         ack.component = 46;
         ack.from = 46;
         ack.id = token;
@@ -653,10 +654,10 @@ mod tests {
         let (handle, ip, port, scope, data) = &f.udp[0];
         assert_eq!((*handle, *port, *scope), (77, 3339, 2), "from the handle to the source");
         assert_eq!(*ip, [9u8; 16]);
-        let decoded = mesh_api::envelope::decode(data).unwrap();
+        let decoded = frpc::envelope::decode(data).unwrap();
         assert_eq!(decoded.id, Some(42), "correlated to the request's id");
-        assert_eq!(decoded.component, Some(mesh_api::envelope::Name::Tag(6)));
-        assert_eq!(decoded.method, Some(mesh_api::envelope::Name::Tag(2)));
+        assert_eq!(decoded.component, Some(frpc::envelope::Name::Tag(6)));
+        assert_eq!(decoded.method, Some(frpc::envelope::Name::Tag(2)));
         s.stop(&hw);
         assert!(f.packets.is_empty());
     }

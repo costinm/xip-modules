@@ -10,6 +10,7 @@ publish = false
 
 [dependencies]
 xip-abi = { path = "../../crates/xip-abi" }
+fval = { git = "https://github.com/costinm/fval", default-features = false }
 quic-link = { git = "https://github.com/costinm/ssh-mesh", default-features = false }
 
 [package.metadata]

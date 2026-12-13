@@ -47,18 +47,19 @@ impl NanTransport {
     /// A transport.set adapter decodes the supported shared wire fields before invoking NAN.
     pub fn decode(fields: &[u8]) -> Result<Self, i32> {
         let mut r = Self::default();
-        let mut reader = cbor::Reader::new(fields);
-        let Some(cbor::Item::Map(n)) = reader.next() else { return Err(ERR_ARG) };
-        if n == 0 { return Err(ERR_ARG); }
-        for _ in 0..n {
-            let Some(cbor::Item::Uint(tag)) = reader.next() else { return Err(ERR_ARG) };
+        let mut reader = fval::wire::Decoder::new(fields);
+        reader.begin_tagged_or_map().map_err(|_| ERR_ARG)?;
+        let mut count = 0usize;
+        while !reader.at_container_end() {
+            let tag = reader.uint().map_err(|_| ERR_ARG)?;
             // Reject unimplemented fields instead of acknowledging an unapplied setting.
             if !matches!(tag, 1 | 14 | 15 | 16 | 18 | 26 | 28 | 29 | 31 | 32 | 33 | 35 | 36 | 37) { return Err(ERR_UNSUPPORTED); }
-            if !reader.skip() { return Err(ERR_ARG); }
+            reader.skip().map_err(|_| ERR_ARG)?;
+            count += 1;
         }
-        if !reader.rest().is_empty() { return Err(ERR_ARG); }
+        if count == 0 || !reader.is_finished() { return Err(ERR_ARG); }
         macro_rules! field { ($tag:expr, $name:ident, $ty:ty) => {
-            if let Some(v) = cbor::get_int(fields, $tag).map_err(|_| ERR_ARG)? {
+            if let Some(v) = fval::compat::get_int(fields, $tag).map_err(|_| ERR_ARG)? {
                 r.$name = <$ty>::try_from(v).map_err(|_| ERR_ARG)?;
             }
         }; }
@@ -126,16 +127,17 @@ impl NanTune {
     /// A `nan.tune` adapter decodes the supported fine-tuning fields before invoking NAN.
     pub fn decode(fields: &[u8]) -> Result<Self, i32> {
         let mut r = Self::default();
-        let mut reader = cbor::Reader::new(fields);
-        let Some(cbor::Item::Map(n)) = reader.next() else { return Err(ERR_ARG) };
-        if n == 0 { return Err(ERR_ARG); }
-        for _ in 0..n {
-            let Some(cbor::Item::Uint(tag)) = reader.next() else { return Err(ERR_ARG) };
+        let mut reader = fval::wire::Decoder::new(fields);
+        reader.begin_tagged_or_map().map_err(|_| ERR_ARG)?;
+        let mut count = 0usize;
+        while !reader.at_container_end() {
+            let tag = reader.uint().map_err(|_| ERR_ARG)?;
             if !matches!(tag, 1) { return Err(ERR_UNSUPPORTED); }
-            if !reader.skip() { return Err(ERR_ARG); }
+            reader.skip().map_err(|_| ERR_ARG)?;
+            count += 1;
         }
-        if !reader.rest().is_empty() { return Err(ERR_ARG); }
-        if let Some(v) = cbor::get_int(fields, 1).map_err(|_| ERR_ARG)? {
+        if count == 0 || !reader.is_finished() { return Err(ERR_ARG); }
+        if let Some(v) = fval::compat::get_int(fields, 1).map_err(|_| ERR_ARG)? {
             r.power = u8::try_from(v).map_err(|_| ERR_ARG)?;
         }
         r.validate()?;
@@ -172,11 +174,13 @@ mod tests {
     use super::*;
     #[test]
     fn transport_wire_validation_rejects_unapplied_fields_and_bad_selectors() {
-        assert_eq!(NanTransport::decode(&[0xa2,1,0,0x12,8]).unwrap().uart,8);
-        assert!(matches!(NanTransport::decode(&[0xa2,1,1,2,1]),Err(ERR_UNSUPPORTED)));
-        assert!(matches!(NanTransport::decode(&[0xa2,1,1,0x18,31,3]),Err(ERR_ARG)));
-        assert!(matches!(NanTransport::decode(&[0xa1,0x18,28,1]),Err(ERR_ARG)));
-        assert!(matches!(NanTransport::decode(&[0xa1,0x18,25,0x46,0,0,0,0,0,0]),Err(ERR_UNSUPPORTED)));
-        let r=NanTransport::decode(&[0xa1,0x10,1]).unwrap();assert_eq!(r.ap,1);assert_eq!(r.sta,255);
+        assert_eq!(NanTransport::decode(&[0xf4, 1, 0, 18, 8, 0xff]).unwrap().uart, 8);
+        assert!(matches!(NanTransport::decode(&[0xf4, 1, 1, 2, 1, 0xff]), Err(ERR_UNSUPPORTED)));
+        assert!(matches!(NanTransport::decode(&[0xf4, 1, 1, 31, 3, 0xff]), Err(ERR_ARG)));
+        assert!(matches!(NanTransport::decode(&[0xf4, 28, 1, 0xff]), Err(ERR_ARG)));
+        assert!(matches!(NanTransport::decode(&[0xf4, 25, 0x86, 0, 0, 0, 0, 0, 0, 0xff]), Err(ERR_UNSUPPORTED)));
+        let r = NanTransport::decode(&[0xf4, 16, 1, 0xff]).unwrap();
+        assert_eq!(r.ap, 1);
+        assert_eq!(r.sta, 255);
     }
 }

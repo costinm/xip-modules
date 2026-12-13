@@ -97,7 +97,7 @@ static const char *berry_run(berry_state *st, const char *name, const char *src,
 }
 
 /* Answer a request with the CBOR built in the state block (the answer is at most PKT_MAX bytes). */
-static void berry_reply(const xip_host *host, berry_state *st, const xip_call *call, const xip_cbor_w *w)
+static void berry_reply(const xip_host *host, berry_state *st, const xip_call *call, xip_cbor_w *w)
 {
     int n = xip_cbor_done(w);
     if (n < 0) { xip_log(host, "berry: answer too large"); return; }

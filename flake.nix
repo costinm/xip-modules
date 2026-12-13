@@ -108,7 +108,9 @@
             name = "esp-xip-modules-esp-dev";
             paths = [
               self.packages.${system}.module-tools
-            ] ++ pkgs.lib.optional (ssh-mesh.packages ? ${system}) ssh-mesh.packages.${system}.mesh-api-gen ++ [
+            ] ++ pkgs.lib.optionals (ssh-mesh.packages ? ${system} && (ssh-mesh.packages.${system} ? fval-gen || ssh-mesh.packages.${system} ? mesh-api-gen)) [
+              (ssh-mesh.packages.${system}.fval-gen or ssh-mesh.packages.${system}.mesh-api-gen)
+            ] ++ [
               pkgs.bashInteractive
               pkgs.cmake
               pkgs.coreutils
@@ -148,7 +150,9 @@
               pkgs.python3
               pkgs.coreutils
               pkgs.gnugrep
-            ] ++ pkgs.lib.optional (ssh-mesh.packages ? ${system}) ssh-mesh.packages.${system}.mesh-api-gen;
+            ] ++ pkgs.lib.optionals (ssh-mesh.packages ? ${system} && (ssh-mesh.packages.${system} ? fval-gen || ssh-mesh.packages.${system} ? mesh-api-gen)) [
+              (ssh-mesh.packages.${system}.fval-gen or ssh-mesh.packages.${system}.mesh-api-gen)
+            ];
             XIP_RUNTIME_VERSION = "1";
             buildPhase = ''
               runHook preBuild
@@ -204,9 +208,10 @@
             name = "xip-dmesh";
             paths = [ self.packages.${system}.dmesh-cli dmesh.packages.${system}.dmesh ssh-mesh.packages.${system}.ssh-mesh ];
           };
-          # Tools to compile the modules (modules/*) to WebAssembly and nothing else: Rust (nightly, as the modules use
-          # allocator_api and RUSTC_BOOTSTRAP) with the wasm32 targets and rust-src (rust-lld is part of it), plus binaryen
-          # (wasm-opt), wabt, wasm-tools and wasmtime to optimize, inspect and run the result (and gcc for the C of a host build).
+          # Tools to compile the modules (modules/*) to WebAssembly and bare-metal no_std embedded targets (RV32 / Thumb):
+          # Rust (nightly, as the modules use allocator_api, build-std, emit-stack-sizes, and RUSTC_BOOTSTRAP) with the
+          # wasm32/riscv32/thumb targets and rust-src (rust-lld is part of it), plus binaryen (wasm-opt), wabt,
+          # wasm-tools and wasmtime to optimize, inspect and run the result (and gcc/binutils for native/ELF inspection).
           # Separate from `esp-dev`: that one is ESP-IDF and C.
           # modules/mod_wasm3/WASM.md:  nix build .#wasm-dev --out-link ${WASM_DEV:-$HOME/opt/wasm-dev}
           wasm-dev =
@@ -214,16 +219,33 @@
               rpkgs = import nixpkgs { inherit system; overlays = [ rust-overlay.overlays.default ]; };
               rust = rpkgs.rust-bin.nightly.latest.minimal.override {
                 extensions = [ "rust-src" "clippy" ];
-                targets = [ "x86_64-unknown-linux-musl" "wasm32-unknown-unknown" "wasm32v1-none" "wasm32-wasip1" ];
+                targets = [
+                  "x86_64-unknown-linux-musl"
+                  "wasm32-unknown-unknown"
+                  "wasm32v1-none"
+                  "wasm32-wasip1"
+                  "riscv32imc-unknown-none-elf"
+                  "riscv32imac-unknown-none-elf"
+                  "thumbv6m-none-eabi"
+                ];
               };
             in
             rpkgs.symlinkJoin {
               name = "xip-wasm-dev";
               paths = [ rust rpkgs.binaryen rpkgs.wabt rpkgs.wasm-tools rpkgs.wasmtime rpkgs.gcc ];
             };
-          # Stable GPU (Vulkan SPIR-V) tools: Vulkan loader/headers/tools, SPIR-V validator/disassembler, and build tools
-          # for optional clspv staging (`scripts/build-clspv.sh`). Module IR compilation reuses the nightly rustc in `wasm-dev`.
-          # OpenCL and experimental GPU backends remain in the separate mesh-gpu repository.
+          # Target-simulation tools (qemu-system-riscv32) for bare-metal/RTOS RV32 verification under $HOME/opt/sim-dev:
+          #   nix build .#sim-dev --out-link ${SIM_DEV:-$HOME/opt/sim-dev}
+          qemu = pkgs.qemu;
+          sim-dev = pkgs.symlinkJoin {
+            name = "xip-sim-dev";
+            paths = [ pkgs.qemu ];
+          };
+          # Stable GPU (Vulkan SPIR-V) tools: Vulkan loader/headers/tools, SPIR-V validator/disassembler,
+          # Mesa Lavapipe (software Vulkan functional oracle ONLY, never a hardware GPU pass), Khronos
+          # validation layers, and build tools for optional clspv staging (`scripts/build-clspv.sh`).
+          # VK_DRIVER_FILES / VK_ICD_FILENAMES and VK_LAYER_PATH stay opt-in / scoped to test runners.
+          # Module IR compilation reuses the nightly rustc in `wasm-dev`.
           #   nix build .#gpu-dev --out-link ${GPU_DEV:-$HOME/opt/gpu-dev}
           gpu-dev = pkgs.symlinkJoin {
             name = "xip-gpu-dev";
@@ -232,6 +254,8 @@
               vulkan-headers
               vulkan-tools
               spirv-tools
+              mesa
+              vulkan-validation-layers
               python3
               cmake
               ninja
@@ -255,8 +279,25 @@
         in
         {
           default = pkgs.mkShell {
-            packages = [ self.packages.${system}.esp-dev ];
+            packages = [
+              self.packages.${system}.esp-dev
+              self.packages.${system}.sim-dev
+              self.packages.${system}.gpu-dev
+            ];
             shellHook = ''
+              # Keep Lavapipe VK_DRIVER_FILES / VK_LAYER_PATH unset globally so host hardware Vulkan ICDs are untouched.
+              [ -f ./env.sh ] && . ./env.sh
+            '';
+          };
+          verify = pkgs.mkShell {
+            packages = [
+              self.packages.${system}.esp-dev
+              self.packages.${system}.sim-dev
+              self.packages.${system}.gpu-dev
+              self.packages.${system}.wasm-dev
+            ];
+            shellHook = ''
+              # Keep Lavapipe VK_DRIVER_FILES / VK_LAYER_PATH unset globally so host hardware Vulkan ICDs are untouched.
               [ -f ./env.sh ] && . ./env.sh
             '';
           };

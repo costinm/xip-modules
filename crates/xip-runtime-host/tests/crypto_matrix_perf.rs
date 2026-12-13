@@ -11,7 +11,7 @@ use quic_link::{
     LinkId, LinkProfile, QuicLinkAssoc,
     flow::StreamPriority,
     link::OWNER_ASSOC,
-    pool::{PacketPool as LinkPacketPool, PoolPacket as LinkPoolPacket, StaticPacketLease, StaticPacketPool},
+    pool::{PacketPool as LinkPacketPool, PoolPacket as LinkPoolPacket, StaticPacketLease, StaticPool},
 };
 use quic_mux::{
     AssociationBrokenReason, AssociationId, MuxCallbacks, MuxLimits, QuicMux, RxMeta,
@@ -25,7 +25,8 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
     time::Instant,
 };
-use xip_abi::{PKT_MAX, cbor};
+use fval::compat as cbor;
+use xip_abi::{PKT_MAX};
 use xip_runtime_host::{Config, Instance, NativeTx, Runtime, flash::FlashFile};
 
 #[cfg(target_os = "linux")]
@@ -258,8 +259,8 @@ impl ClientCryptoMode {
 }
 
 struct Quic2HostClient {
-    pool_ref: &'static StaticPacketPool<32>,
-    mux: QuicMux<&'static StaticPacketPool<32>>,
+    pool_ref: &'static StaticPool<32>,
+    mux: QuicMux<&'static StaticPool<32>>,
     assoc: QuicLinkAssoc<StaticPacketLease<'static, 32>>,
     link_id: LinkId,
     link_name: &'static str,
@@ -275,8 +276,8 @@ impl Quic2HostClient {
         mode: ClientCryptoMode,
         node_secret: Option<[u8; 32]>,
     ) -> Self {
-        let pool_ref: &'static StaticPacketPool<32> =
-            Box::leak(Box::new(StaticPacketPool::<32>::new()));
+        let pool_ref: &'static StaticPool<32> =
+            Box::leak(Box::new(StaticPool::<32>::new()));
         let limits = MuxLimits {
             initial_max_data: 64 * 1024,
             initial_max_stream_data: 32 * 1024,
@@ -633,7 +634,7 @@ fn configure_quic2_module(
     let mut buf = [0u8; 64];
     let mut w = cbor::Writer::new(&mut buf);
     if let Some(ns) = node_secret {
-        w.map(4)
+        w.begin_tagged()
             .uint(1)
             .boolean(udp_encrypt)
             .uint(2)
@@ -641,9 +642,10 @@ fn configure_quic2_module(
             .uint(4)
             .boolean(serial_encrypt)
             .uint(6)
-            .uint(cipher as u64);
+            .uint(cipher as u64)
+            .end();
     } else {
-        w.map(4)
+        w.begin_tagged()
             .uint(1)
             .boolean(udp_encrypt)
             .uint(2)
@@ -651,7 +653,8 @@ fn configure_quic2_module(
             .uint(4)
             .boolean(serial_encrypt)
             .uint(6)
-            .uint(cipher as u64);
+            .uint(cipher as u64)
+            .end();
     }
     let req = w.finish().unwrap();
     let resp = quic2.request(55, 3, req).unwrap();
@@ -733,7 +736,7 @@ fn bench_mod_quic2_wasm_crypto_matrix() {
             }
             for dir in [ProbeDirection::Upload, ProbeDirection::Download] {
                 if mode.is_initial() {
-                    let _ = quic2_mod.request(55, 2, &[0xa0]).unwrap();
+                    let _ = quic2_mod.request(55, 2, &[0xf4, 0xff]).unwrap();
                 }
                 let mut local_cli;
                 let c: &mut Quic2HostClient = if let Some(existing) = cli.as_mut() {
@@ -791,7 +794,7 @@ fn bench_mod_quic2_wasm_crypto_matrix() {
             }
         }
 
-        let status = quic2_mod.request(55, 1, &[0xa0]).unwrap();
+        let status = quic2_mod.request(55, 1, &[0xf4, 0xff]).unwrap();
         assert_eq!(cbor::get_int(&status, 7).unwrap(), Some(0));
 
         quic2_mod.stop();

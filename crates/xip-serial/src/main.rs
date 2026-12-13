@@ -262,7 +262,7 @@ async fn serve_bridge(port: String, socket: PathBuf, baud: Option<u32>) -> Resul
     let is_cbor = socket
         .file_name()
         .and_then(|n| n.to_str())
-        .is_some_and(|n| n.ends_with(".cbor"));
+        .is_some_and(|n| n.ends_with(".fval") || n.ends_with(".cbor"));
     if is_cbor {
         let listener = UnixSeqpacketListener::bind(&socket)?;
         eprintln!("xip-serial bridging {port} on {} (SOCK_SEQPACKET)", socket.display());
@@ -331,7 +331,7 @@ mod tests {
         });
 
         let dir = tempfile::tempdir().unwrap();
-        let sock = dir.path().join("bridge.sock.cbor");
+        let sock = dir.path().join("bridge.sock.fval");
         let server = tokio::spawn(serve_bridge(tty_path, sock.clone(), None));
         while !sock.exists() {
             tokio::time::sleep(Duration::from_millis(5)).await;

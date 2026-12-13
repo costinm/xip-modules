@@ -130,7 +130,7 @@ done:
     m3_FreeEnvironment(env);
 }
 
-static void w3_reply(const xip_host *host, wasm3_state *st, const xip_call *call, const xip_cbor_w *w)
+static void w3_reply(const xip_host *host, wasm3_state *st, const xip_call *call, xip_cbor_w *w)
 {
     int n = xip_cbor_done(w);
     if (n < 0) { xip_log(host, "wasm3: answer too large"); return; }
@@ -171,7 +171,7 @@ static void w3_request(const xip_host *host, wasm3_state *st, const xip_call *ca
         if (item.type != XIP_CBOR_ARRAY || item.n > WASM3_ARGS) args_ok = 0;
         else for (; argc < item.n; argc++) {
             xip_cbor_item v;
-            if (xip_cbor_next(&field, &v) || xip_cbor_as_int(&v, &args[argc])) { args_ok = 0; break; }
+            if (xip_cbor_next(&item.sub, &v) || xip_cbor_as_int(&v, &args[argc])) { args_ok = 0; break; }
         }
     }
     int64_t cap = WASM3_MEM_CAP;

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Explicit local-dev mode toggle for sibling dmesh / ssh-mesh checkouts.
+# Explicit local-dev mode toggle for sibling dmesh / ssh-mesh / fval checkouts.
 #
 #   scripts/dev-mode.sh on        write [patch] overrides into .cargo/config.toml
 #                                 and install the check-only pre-commit hook
@@ -14,7 +14,7 @@ cd "$REPO"
 
 cfg="$REPO/.cargo/config.toml"
 hook_src="$REPO/scripts/pre-commit.sh"
-UPSTREAM_CRATES='^(ssh-mesh|mesh|mesh-api|micro-cel|quic-base|quic-link|quic-mux|quic-relay|quic-tools|dmesh-discovery|dmesh-rawnan|uart-codec|mesh-uart|lmesh)$'
+UPSTREAM_CRATES='^(ssh-mesh|mesh|mesh-api|mesh-cel|fval|frpc|fval-schema|fval-convert|fval-gen|micro-cel|quic-base|quic-link|quic-mux|quic-relay|quic-tools|dmesh-discovery|dmesh-rawnan|uart-codec|mesh-uart|lmesh)$'
 
 resolve_dmesh() {
     local dir="${DMESH_DIR:-}"
@@ -33,13 +33,25 @@ resolve_ssh_mesh() {
     if [ -z "$dir" ]; then
         local candidate
         for candidate in "$REPO/../rust/ssh-mesh" "$REPO/../ssh-mesh"; do
-            if [ -f "$candidate/crates/mesh-api/Cargo.toml" ]; then
+            if [ -f "$candidate/crates/mesh/Cargo.toml" ]; then
                 dir="$candidate"
                 break
             fi
         done
     fi
-    if [ -n "$dir" ] && [ -f "$dir/crates/mesh-api/Cargo.toml" ]; then
+    if [ -n "$dir" ] && [ -f "$dir/crates/mesh/Cargo.toml" ]; then
+        (cd "$dir" && pwd -P)
+        return 0
+    fi
+    return 1
+}
+
+resolve_fval() {
+    local dir="${FVAL_DIR:-}"
+    if [ -z "$dir" ] && [ -f "$REPO/../fval/crates/fval/Cargo.toml" ]; then
+        dir="$REPO/../fval"
+    fi
+    if [ -n "$dir" ] && [ -f "$dir/crates/fval/Cargo.toml" ]; then
         (cd "$dir" && pwd -P)
         return 0
     fi
@@ -129,8 +141,9 @@ case "${1:-status}" in
 on)
     dmesh_dir="$(resolve_dmesh || true)"
     ssh_dir="$(resolve_ssh_mesh || true)"
-    if [ -z "$dmesh_dir" ] && [ -z "$ssh_dir" ]; then
-        echo "dev-mode: no dmesh or ssh-mesh sibling checkout found; set DMESH_DIR or SSH_MESH_DIR" >&2
+    fval_dir="$(resolve_fval || true)"
+    if [ -z "$dmesh_dir" ] && [ -z "$ssh_dir" ] && [ -z "$fval_dir" ]; then
+        echo "dev-mode: no dmesh, ssh-mesh, or fval sibling checkout found; set DMESH_DIR, SSH_MESH_DIR, or FVAL_DIR" >&2
         exit 1
     fi
     remove_block
@@ -161,8 +174,6 @@ on)
             printf '[patch."%s"]\n' "$ssh_url"
             for pair in \
                 mesh:mesh \
-                mesh-api:mesh-api \
-                micro-cel:cel \
                 quic-base:quic-base \
                 quic-link:quic-link \
                 quic-mux:quic-mux \
@@ -172,6 +183,22 @@ on)
                 sub="${pair#*:}"
                 if [ -f "$ssh_dir/crates/$sub/Cargo.toml" ]; then
                     printf '%s = { path = "%s/crates/%s" }\n' "$pkg" "$ssh_dir" "$sub"
+                fi
+            done
+        fi
+        if [ -n "$fval_dir" ]; then
+            { [ -n "$dmesh_dir" ] || [ -n "$ssh_dir" ]; } && printf '\n'
+            fval_url="${FVAL_GIT_URL:-https://github.com/costinm/fval}"
+            printf '[patch."%s"]\n' "$fval_url"
+            for pair in \
+                fval:fval \
+                frpc:frpc \
+                fval-schema:fval-schema \
+                fval-convert:fval-convert; do
+                pkg="${pair%%:*}"
+                sub="${pair#*:}"
+                if [ -f "$fval_dir/crates/$sub/Cargo.toml" ]; then
+                    printf '%s = { path = "%s/crates/%s" }\n' "$pkg" "$fval_dir" "$sub"
                 fi
             done
         fi
@@ -190,7 +217,7 @@ on)
             echo "dev-mode: note: leaving the existing hook at $h untouched" >&2
         fi
     fi
-    echo "dev-mode: local dev ON (dmesh: ${dmesh_dir:-none}, ssh-mesh: ${ssh_dir:-none})"
+    echo "dev-mode: local dev ON (dmesh: ${dmesh_dir:-none}, ssh-mesh: ${ssh_dir:-none}, fval: ${fval_dir:-none})"
     ;;
 off)
     remove_block
@@ -219,6 +246,11 @@ status)
         echo "ssh-mesh sibling: $ssh_dir"
     else
         echo "ssh-mesh sibling: none"
+    fi
+    if fval_dir="$(resolve_fval)"; then
+        echo "fval sibling: $fval_dir"
+    else
+        echo "fval sibling: none"
     fi
     dirty_locks=()
     for lock in crates/Cargo.lock main-rs/Cargo.lock modules/*/Cargo.lock; do

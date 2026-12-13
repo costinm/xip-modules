@@ -18,3 +18,4 @@ required-features = ["flat-image"]
 
 [dependencies]
 xip-abi = { path = "../xip-abi", default-features = false }
+fval = { workspace = true }

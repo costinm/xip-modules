@@ -32,10 +32,19 @@ static void test_classify(void)
     assert(xip_quic_classify(sh8, sizeof sh8, 0, &h) == XIP_QUIC_SHORT && h.dcid_len == 8);
     /* a fixed length overrides the class rule */
     assert(xip_quic_classify(sh8, sizeof sh8, 3, &h) == XIP_QUIC_SHORT && h.dcid_len == 3 && h.body == 4);
-    /* not QUIC: empty, fixed bit clear (either form) */
+    /* not QUIC: empty or fixed bit clear (either form). 0xF3/0xF4 headers are parsed per RFC 8999 long-header rules. */
     const uint8_t plain[] = {0x00, 1, 2, 3}, nofix[] = {0x80, 0, 0, 0, 1, 0, 0};
     assert(xip_quic_classify(plain, sizeof plain, 0, &h) == XIP_QUIC_NOT_QUIC && xip_quic_classify(nofix, sizeof nofix, 0, &h) == XIP_QUIC_NOT_QUIC);
     assert(xip_quic_classify(plain, 0, 0, &h) == XIP_QUIC_NOT_QUIC && xip_quic_classify(NULL, 4, 0, &h) == XIP_QUIC_NOT_QUIC);
+    const uint8_t f3_short[] = {0xf3, 0xff}, f4_short[] = {0xf4, 0xff};
+    assert(xip_quic_classify(f3_short, sizeof f3_short, 0, &h) == XIP_QUIC_MALFORMED);
+    assert(xip_quic_classify(f4_short, sizeof f4_short, 0, &h) == XIP_QUIC_MALFORMED);
+    const uint8_t f3_qv1[] = {0xf3, 0x00, 0x00, 0x00, 0x01, 0x01, 0x2a, 0x01, 0x05, 0xaa};
+    const uint8_t f4_qv2[] = {0xf4, 0x6b, 0x33, 0x43, 0xcf, 0x01, 0x2a, 0x01, 0x05, 0xbb};
+    const uint8_t f4_qv1_short[] = {0xf4, 0x00, 0x00, 0x00, 0x01, 0x01};
+    assert(xip_quic_classify(f3_qv1, sizeof f3_qv1, 0, &h) == XIP_QUIC_LONG && h.version == 0x00000001u);
+    assert(xip_quic_classify(f4_qv2, sizeof f4_qv2, 0, &h) == XIP_QUIC_LONG && h.version == 0x6b3343cfu);
+    assert(xip_quic_classify(f4_qv1_short, sizeof f4_qv1_short, 0, &h) == XIP_QUIC_MALFORMED);
     /* malformed: every truncation of the long and short packets is a clean answer, never a read past the end */
     for (size_t n = 1; n < 10; n++) {
         const xip_quic_class c = xip_quic_classify(initial, n, 0, &h);
@@ -65,18 +74,19 @@ static void test_build_and_envelope(void)
     xip_quic_hdr h;
     uint8_t pkt[80];
     memcpy(pkt, want, n);
-    /* {1: 49, 2: 5, 3: 987, 5: {}} */
-    const uint8_t env[] = {0xa4, 0x01, 0x18, 0x31, 0x02, 0x05, 0x03, 0x19, 0x03, 0xdb, 0x05, 0xa0};
+    /* {1: 49, 2: 5, 3: 987, 5: {}} in FVal2 TAGGED */
+    const uint8_t env[] = {0xf4, 0x01, 0x31, 0x02, 0x05, 0x03, 0xe1, 0xdb, 0x03, 0x05, 0xf4, 0xff, 0xff};
     memcpy(pkt + n, env, sizeof env);
     assert(xip_quic_classify(pkt, n + sizeof env, 0, &h) == XIP_QUIC_LONG && h.version == XIP_QUIC_VERSION_CBOR && h.body == n);
     xip_quic_env e;
     assert(xip_quic_envelope(pkt + h.body, sizeof env, &e) == 0 && e.component == 49 && e.method == 5 && e.has_id && e.id == 987);
-    const uint8_t noid[] = {0xa2, 0x01, 0x14, 0x02, 0x05};
+    const uint8_t noid[] = {0xf4, 0x01, 0x14, 0x02, 0x05, 0xff};
     assert(xip_quic_envelope(noid, sizeof noid, &e) == 0 && !e.has_id && e.id == 0);
-    const uint8_t answer[] = {0xa4, 0x01, 0x14, 0x02, 0x05, 0x03, 0x01, 0x06, 0xa0}, failure[] = {0xa4, 0x01, 0x14, 0x02, 0x05, 0x03, 0x01, 0x07, 0x21};
+    const uint8_t answer[] = {0xf4, 0x01, 0x14, 0x02, 0x05, 0x03, 0x01, 0x06, 0xf4, 0xff, 0xff};
+    const uint8_t failure[] = {0xf4, 0x01, 0x14, 0x02, 0x05, 0x03, 0x01, 0x07, 0xd1, 0xff};
     assert(xip_quic_envelope(answer, sizeof answer, &e) == 0 && e.response && xip_quic_envelope(failure, sizeof failure, &e) == 0 && e.response);
     assert(xip_quic_envelope(env, sizeof env, &e) == 0 && !e.response);
-    const uint8_t nomethod[] = {0xa1, 0x01, 0x14}, notmap[] = {0x81, 0x01}, textid[] = {0xa3, 1, 0x14, 2, 5, 3, 0x61, 'x'}, zero[] = {0xa2, 1, 0, 2, 5};
+    const uint8_t nomethod[] = {0xf4, 0x01, 0x14, 0xff}, notmap[] = {0xf1, 0x01, 0xff}, textid[] = {0xf4, 1, 0x14, 2, 5, 3, 0x81, 'x', 0xff}, zero[] = {0xf4, 1, 0, 2, 5, 0xff};
     assert(xip_quic_envelope(nomethod, sizeof nomethod, &e) != 0 && xip_quic_envelope(notmap, sizeof notmap, &e) != 0);
     assert(xip_quic_envelope(textid, sizeof textid, &e) != 0 && xip_quic_envelope(zero, sizeof zero, &e) != 0);
     for (size_t k = 0; k < sizeof env; k++) (void)xip_quic_envelope(env, k, &e);     /* truncations: no read past the end (ASan) */

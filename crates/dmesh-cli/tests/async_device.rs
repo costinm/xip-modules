@@ -38,54 +38,52 @@ impl Drop for Stop {
     }
 }
 fn echo_request(id: u64) -> Vec<u8> {
-    let mut e = minicbor::Encoder::new(Vec::new());
-    e.map(4)
-        .unwrap()
-        .u8(1)
-        .unwrap()
-        .u8(2)
-        .unwrap()
-        .u8(2)
-        .unwrap()
-        .u8(1)
-        .unwrap()
-        .u8(3)
-        .unwrap()
-        .u64(id)
-        .unwrap()
-        .u8(5)
-        .unwrap()
-        .map(1)
-        .unwrap()
-        .u8(1)
-        .unwrap()
-        .str(&format!("burst-{id}"))
-        .unwrap();
-    encode_record(PORT_QUIC, &wrap_request(&e.into_writer()))
+    let mut e = fval::wire::Encoder::to_vec();
+    e.begin_tagged().unwrap();
+    e.u64(1).unwrap();
+    e.u64(2).unwrap();
+    e.u64(2).unwrap();
+    e.u64(1).unwrap();
+    e.u64(3).unwrap();
+    e.u64(id).unwrap();
+    e.u64(5).unwrap();
+    e.begin_tagged().unwrap();
+    e.u64(1).unwrap();
+    e.bytes(format!("burst-{id}").as_bytes()).unwrap();
+    e.end().unwrap();
+    e.end().unwrap();
+    encode_record(PORT_QUIC, &wrap_request(&e.finish_vec()))
 }
 fn answer(bytes: &[u8]) -> Option<(u64, Result<String, i32>)> {
+    use fval::wire::{Decoder, Token};
     let bytes = unwrap_answer(bytes)?;
-    let mut d = minicbor::Decoder::new(bytes);
-    let n = d.map().ok()??;
+    let mut d = Decoder::new(bytes);
+    if !matches!(d.next().ok()?, Token::BeginMap | Token::BeginTagged) {
+        return None;
+    }
     let (mut component, mut method, mut id, mut result) = (None, None, None, None);
-    for _ in 0..n {
-        match d.u8().ok()? {
+    while !d.consume_break() {
+        match d.u64().ok()? {
             1 => component = Some(d.u64().ok()?),
             2 => method = Some(d.u64().ok()?),
             3 => id = Some(d.u64().ok()?),
             6 => {
-                if d.map().ok()?? != 1 || d.u8().ok()? != 1 {
+                if !matches!(d.next().ok()?, Token::BeginMap | Token::BeginTagged) || d.u64().ok()? != 1 {
                     return None;
                 }
-                result = Some(Ok(d.str().ok()?.to_owned()));
+                let s = std::str::from_utf8(d.bytes().ok()?).ok()?.to_owned();
+                if !d.consume_break() {
+                    return None;
+                }
+                result = Some(Ok(s));
             }
-            7 => result = Some(Err(d.i32().ok()?)),
+            7 => result = Some(Err(i32::try_from(d.i64().ok()?).ok()?)),
             _ => {
                 d.skip().ok()?;
             }
         }
     }
-    if component != Some(2) || method != Some(1) || d.position() != bytes.len() {
+    if component != Some(2) || method != Some(1) || !d.is_finished() {
         return None;
     }
     Some((id?, result?))

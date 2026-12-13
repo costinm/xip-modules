@@ -1,7 +1,8 @@
 //! CBOR device-control operations of the sys component, native dispatch and envelope correlation.
 mod common;
 use common::*;
-use xip_abi::cbor::{self, Writer};
+use fval::compat as cbor;
+use fval::compat::{Writer};
 use xip_abi::*;
 use xip_runtime_host::{Instance, Runtime};
 
@@ -29,10 +30,9 @@ impl SysModule {
     }
     /// Invoke a method with the envelope `{1: component, 2: method, 3: id, 5: fields}`; the answer envelope.
     fn binary(&self, component: u64, method: u64, fields: &[u8]) -> Vec<u8> {
-        let mut req = enc(|w| {
-            w.map(4).uint(1).uint(component).uint(2).uint(method).uint(3).uint(0x1_0000_004d).uint(5);
+        let req = enc(|w| {
+            w.begin_tagged().uint(1).uint(component).uint(2).uint(method).uint(3).uint(0x1_0000_004d).uint(5).raw(fields).end();
         });
-        req.extend_from_slice(fields);
         let mut frames = self.q.send(&req);
         assert_eq!(frames.len(), 1, "one answer");
         let answer = frames.remove(0);
@@ -61,15 +61,15 @@ impl SysModule {
 #[test]
 fn native_monitor_uses_binary_fields_and_power_is_not_sys_owned() {
     let k = SysModule::new();
-    let monitor = enc(|w| { w.map(2).uint(1).boolean(true).uint(2).uint(6); });
+    let monitor = enc(|w| { w.begin_tagged().uint(1).boolean(true).uint(2).uint(6).end(); });
     k.binary_error(10, 7, &monitor, ERR_UNSUPPORTED);
-    let fields = enc(|w| { w.map(1).uint(1).boolean(true); });
+    let fields = enc(|w| { w.begin_tagged().uint(1).boolean(true).end(); });
     k.binary_ok(10, 2, &fields);
-    assert_eq!(k.binary_ok(10, 7, &monitor), [0xa0]);
+    assert_eq!(k.binary_ok(10, 7, &monitor), [0xf4, 0xff]);
     assert_eq!(k.rt.wifi_monitor().map(|m| (m.enable, m.channel)), Some((1, 6)));
-    k.binary_error(10, 7, &enc(|w| { w.map(1).uint(2).uint(14); }), ERR_ARG);
-    k.binary_ok(10, 7, &enc(|w| { w.map(1).uint(1).boolean(false); }));
-    for method in 1..=4 { k.binary_error(11, method, &[0xa0], ERR_UNSUPPORTED); }
+    k.binary_error(10, 7, &enc(|w| { w.begin_tagged().uint(2).uint(14).end(); }), ERR_ARG);
+    k.binary_ok(10, 7, &enc(|w| { w.begin_tagged().uint(1).boolean(false).end(); }));
+    for method in 1..=4 { k.binary_error(11, method, &[0xf4, 0xff], ERR_UNSUPPORTED); }
     assert!(k.rt.power_requests().is_empty());
 }
 
@@ -77,8 +77,8 @@ fn native_monitor_uses_binary_fields_and_power_is_not_sys_owned() {
 fn native_wifi_intent_and_tuning_preserve_layout_and_validation() {
     let k = SysModule::new();
     let fields = enc(|w| {
-        w.map(6).uint(1).boolean(true).uint(2).boolean(true).uint(4).uint(6)
-            .uint(6).text("home").uint(7).text("password").uint(10).boolean(true);
+        w.begin_tagged().uint(1).boolean(true).uint(2).boolean(true).uint(4).uint(6)
+            .uint(6).text("home").uint(7).text("password").uint(10).boolean(true).end();
     });
     let result = k.binary_ok(10, 2, &fields);
     assert_eq!(cbor::get_int(&result, 1).unwrap(), Some(1));
@@ -87,27 +87,27 @@ fn native_wifi_intent_and_tuning_preserve_layout_and_validation() {
     assert_eq!(&wanted.sta_ssid[..wanted.sta_ssid_len as usize], b"home");
     assert_eq!(&wanted.sta_psk[..wanted.sta_psk_len as usize], b"password");
     assert_eq!(wanted.size as usize, std::mem::size_of::<WifiIntent>());
-    let got = k.binary_ok(10, 1, &[0xa0]);
+    let got = k.binary_ok(10, 1, &[0xf4, 0xff]);
     assert_eq!(cbor::get_text(&got, 6).unwrap(), Some(b"home".as_slice()));
-    let replacement = enc(|w| { w.map(4).uint(1).boolean(true).uint(3).boolean(true).uint(8).text("lab").uint(5).bytes(&[1,2,3,4,5,6]); });
+    let replacement = enc(|w| { w.begin_tagged().uint(1).boolean(true).uint(3).boolean(true).uint(5).bytes(&[1,2,3,4,5,6]).uint(8).text("lab").end(); });
     k.binary_ok(10, 2, &replacement);
     let (wanted, generation) = k.rt.wifi_intent();
     assert_eq!((wanted.sta, wanted.ap, wanted.now, wanted.channel, generation), (0, 1, 0, 0, 2));
     assert_eq!(wanted.sta_ssid_len, 0);
     assert_eq!(wanted.bssid, [1,2,3,4,5,6]);
     for fields in [
-        enc(|w| { w.map(1).uint(4).uint(15); }),
-        enc(|w| { w.map(1).uint(6).text("0123456789012345678901234567890123456789"); }),
-        enc(|w| { w.map(1).uint(5).bytes(&[1,2]); }),
-        enc(|w| { w.map(1).uint(4).uint(300); }),
+        enc(|w| { w.begin_tagged().uint(4).uint(15).end(); }),
+        enc(|w| { w.begin_tagged().uint(6).text("0123456789012345678901234567890123456789").end(); }),
+        enc(|w| { w.begin_tagged().uint(5).bytes(&[1,2]).end(); }),
+        enc(|w| { w.begin_tagged().uint(4).uint(300).end(); }),
     ] { k.binary_error(10, 2, &fields, ERR_ARG); }
     assert_eq!(k.rt.wifi_intent().1, 2, "invalid requests must not replace the intent");
-    let tuning = enc(|w| { w.map(3).uint(1).uint(2).uint(7).uint(12).uint(11).uint(1); });
+    let tuning = enc(|w| { w.begin_tagged().uint(1).uint(2).uint(7).uint(12).uint(11).uint(1).end(); });
     k.binary_ok(10, 6, &tuning);
     assert_eq!((k.rt.wifi_tuning().ampdu, k.rt.wifi_tuning().rx_static, k.rt.wifi_tuning().lr), (TUNE_OFF, 12, TUNE_ON));
-    let got = k.binary_ok(10, 5, &[0xa0]);
+    let got = k.binary_ok(10, 5, &[0xf4, 0xff]);
     assert_eq!(cbor::get_int(&got, 7).unwrap(), Some(12));
-    for fields in [enc(|w| { w.map(1).uint(11).uint(3); }), enc(|w| { w.map(1).uint(7).uint(1); })] {
+    for fields in [enc(|w| { w.begin_tagged().uint(11).uint(3).end(); }), enc(|w| { w.begin_tagged().uint(7).uint(1).end(); })] {
         k.binary_error(10, 6, &fields, ERR_ARG);
     }
 }
@@ -115,7 +115,7 @@ fn native_wifi_intent_and_tuning_preserve_layout_and_validation() {
 #[test]
 fn flash_auth_nv_defaults_strict_validates_and_clears_development_override() {
     let k = SysModule::new();
-    let get = enc(|w| { w.map(1).uint(1).text("flash.auth"); });
+    let get = enc(|w| { w.begin_tagged().uint(1).text("flash.auth").end(); });
     let read = || {
         let r = k.binary_ok(49, 10, &get);
         match cbor::get(&r, 1).unwrap().unwrap().next().unwrap() {
@@ -125,16 +125,16 @@ fn flash_auth_nv_defaults_strict_validates_and_clears_development_override() {
     };
     assert_eq!(read(), b"strict");
     for value in [b"unsigned".as_slice(), b"strict"] {
-        let set = enc(|w| { w.map(2).uint(1).text("flash.auth").uint(2).bytes(value); });
+        let set = enc(|w| { w.begin_tagged().uint(1).text("flash.auth").uint(2).bytes(value).end(); });
         k.binary_ok(49, 10, &set);
         assert_eq!(read(), value);
     }
-    let bad = enc(|w| { w.map(2).uint(1).text("flash.auth").uint(2).bytes(b"typo"); });
+    let bad = enc(|w| { w.begin_tagged().uint(1).text("flash.auth").uint(2).bytes(b"typo").end(); });
     k.binary_error(49, 10, &bad, ERR_ARG);
     assert_eq!(read(), b"strict");
-    let dev = enc(|w| { w.map(2).uint(1).text("flash.auth").uint(2).bytes(b"unsigned"); });
+    let dev = enc(|w| { w.begin_tagged().uint(1).text("flash.auth").uint(2).bytes(b"unsigned").end(); });
     k.binary_ok(49, 10, &dev);
-    let clear = enc(|w| { w.map(2).uint(1).text("flash.auth").uint(2).bytes(b""); });
+    let clear = enc(|w| { w.begin_tagged().uint(1).text("flash.auth").uint(2).bytes(b"").end(); });
     k.binary_ok(49, 10, &clear);
     assert_eq!(read(), b"strict");
 }
@@ -142,30 +142,30 @@ fn flash_auth_nv_defaults_strict_validates_and_clears_development_override() {
 #[test]
 fn binary_device_operations_preserve_envelopes_and_return_structured_fields() {
     let k = SysModule::new();
-    let status = k.binary_ok(49, 5, &[0xa0]);
-    assert!(matches!(cbor::get(&status, 1).unwrap().unwrap().next(), Some(cbor::Item::Map(_))));
-    k.binary_error(49,9,&[0xa0],ERR_UNSUPPORTED);
-    let start = enc(|w| { w.map(2).uint(1).text("test").uint(2).bytes(b"serve it"); });
-    assert_eq!(k.binary_ok(49, 6, &start), [0xa0]);
+    let status = k.binary_ok(49, 5, &[0xf4, 0xff]);
+    assert!(matches!(cbor::get(&status, 1).unwrap().unwrap().next(), Some(cbor::Item::BeginMap | cbor::Item::BeginTagged)));
+    k.binary_error(49,9,&[0xf4, 0xff],ERR_UNSUPPORTED);
+    let start = enc(|w| { w.begin_tagged().uint(1).text("test").uint(2).bytes(b"serve it").end(); });
+    assert_eq!(k.binary_ok(49, 6, &start), [0xf4, 0xff]);
     assert_eq!(k.rt.state().started, "test");
     assert_eq!(k.rt.state().start_request, "serve it");
-    let stop = enc(|w| { w.map(1).uint(1).text("test"); });
-    assert_eq!(k.binary_ok(49, 7, &stop), [0xa0]);
+    let stop = enc(|w| { w.begin_tagged().uint(1).text("test").end(); });
+    assert_eq!(k.binary_ok(49, 7, &stop), [0xf4, 0xff]);
     assert_eq!(k.rt.state().stopped, "test");
-    let nv_set = enc(|w| { w.map(2).uint(1).text("wifi.rx_static").uint(2).bytes(b"12"); });
-    assert_eq!(k.binary_ok(49, 10, &nv_set), [0xa0]);
-    let nv_get = enc(|w| { w.map(1).uint(1).text("wifi.rx_static"); });
+    let nv_set = enc(|w| { w.begin_tagged().uint(1).text("wifi.rx_static").uint(2).bytes(b"12").end(); });
+    assert_eq!(k.binary_ok(49, 10, &nv_set), [0xf4, 0xff]);
+    let nv_get = enc(|w| { w.begin_tagged().uint(1).text("wifi.rx_static").end(); });
     let nv = k.binary_ok(49, 10, &nv_get);
     assert_eq!(cbor::get(&nv, 1).unwrap().unwrap().next(), Some(cbor::Item::Bytes(b"12")));
-    let bad_start = k.binary(49, 6, &[0xa0]);
+    let bad_start = k.binary(49, 6, &[0xf4, 0xff]);
     assert_eq!(cbor::get_int(&bad_start, 7).unwrap(), Some(ERR_ARG as i64));
     assert!(cbor::get(&bad_start, 6).unwrap().is_none());
     // fields that are not a map make the datagram a raw frame (the NOW bench's pattern field): the sys component does not take it and nothing answers
-    assert!(k.q.send(&enc(|w| { w.map(4).uint(1).uint(10).uint(2).uint(2).uint(3).uint(1).uint(5).null(); })).is_empty());
+    assert!(k.q.send(&enc(|w| { w.begin_tagged().uint(1).uint(10).uint(2).uint(2).uint(3).uint(1).uint(5).null().end(); })).is_empty());
     assert_eq!(k.rt.wifi_intent().1, 0, "malformed native fields must not change intent");
-    let recursive = k.binary(49, 4, &[0xa0]);
+    let recursive = k.binary(49, 4, &[0xf4, 0xff]);
     assert_eq!(cbor::get_int(&recursive, 7).unwrap(), Some(ERR_UNSUPPORTED as i64));
-    assert_eq!(k.binary_ok(49, 8, &[0xa0]), [0xa0]);
+    assert_eq!(k.binary_ok(49, 8, &[0xf4, 0xff]), [0xf4, 0xff]);
     assert!(k.rt.state().reset_called);
 }
 
@@ -174,7 +174,7 @@ fn binary_device_operations_preserve_envelopes_and_return_structured_fields() {
 fn retired_text_methods_and_lines_return_numeric_errors() {
     let k = SysModule::new();
     for method in [4, 9] {
-        let result = k.c.request(49, method, &[0xa0]).unwrap();
+        let result = k.c.request(49, method, &[0xf4, 0xff]).unwrap();
         assert_eq!(cbor::Reader::new(&result).next().and_then(|item| item.as_int()), Some(ERR_UNSUPPORTED as i64));
     }
 }
@@ -184,44 +184,44 @@ fn link_send_puts_one_packet_on_the_named_link_and_reports_the_link_errors() {
     let k = SysModule::new();
     let addr = k.rt.add_native_link("probe", 1500, xip_runtime_host::NativeTx::Done) as u64;
     let payload: Vec<u8> = (0..1400u32).map(|i| (i % 251) as u8).collect();
-    let f = enc(|w| { w.map(3).uint(1).uint(addr).uint(2).bytes(&payload).uint(3).uint(0x1234); });
-    assert_eq!(k.binary_ok(49, 11, &f), [0xa0]);
+    let f = enc(|w| { w.begin_tagged().uint(1).uint(addr).uint(2).bytes(&payload).uint(3).uint(0x1234).end(); });
+    assert_eq!(k.binary_ok(49, 11, &f), [0xf4, 0xff]);
     let sent = k.rt.take_link_tx("probe");
     assert_eq!(sent.len(), 1);
     assert_eq!((sent[0].0, sent[0].1.len(), sent[0].1 == payload), (0x1234, 1400, true));
     // hex text, as the DMesh clients send bytes
-    let h = enc(|w| { w.map(2).uint(1).uint(addr).uint(2).text("hex:0102ff"); });
+    let h = enc(|w| { w.begin_tagged().uint(1).uint(addr).uint(2).text("hex:0102ff").end(); });
     k.binary_ok(49, 11, &h);
     assert_eq!(k.rt.take_link_tx("probe")[0].1, vec![1, 2, 0xff]);
     // no such link, bad data, empty data
-    k.binary_error(49, 11, &enc(|w| { w.map(2).uint(1).uint(0x4000_0fff).uint(2).bytes(b"x"); }), ERR_NOTFOUND);
-    k.binary_error(49, 11, &enc(|w| { w.map(2).uint(1).uint(addr).uint(2).text("hex:0"); }), ERR_ARG);
-    k.binary_error(49, 11, &enc(|w| { w.map(2).uint(1).uint(addr).uint(2).bytes(b""); }), ERR_ARG);
-    k.binary_error(49, 11, &enc(|w| { w.map(1).uint(2).bytes(b"x"); }), ERR_ARG);
+    k.binary_error(49, 11, &enc(|w| { w.begin_tagged().uint(1).uint(0x4000_0fff).uint(2).bytes(b"x").end(); }), ERR_NOTFOUND);
+    k.binary_error(49, 11, &enc(|w| { w.begin_tagged().uint(1).uint(addr).uint(2).text("hex:0").end(); }), ERR_ARG);
+    k.binary_error(49, 11, &enc(|w| { w.begin_tagged().uint(1).uint(addr).uint(2).bytes(b"").end(); }), ERR_ARG);
+    k.binary_error(49, 11, &enc(|w| { w.begin_tagged().uint(2).bytes(b"x").end(); }), ERR_ARG);
     assert_eq!(k.rt.packets_in_use(), 0, "every packet went back to the pool");
 }
 
 #[test]
 fn wifi_state_and_nonblocking_scan_keep_existing_cbor_shapes() {
     let k = SysModule::new();
-    let fields = enc(|w| { w.map(4).uint(1).boolean(true).uint(2).boolean(true).uint(6).text("test-net").uint(10).boolean(true); });
+    let fields = enc(|w| { w.begin_tagged().uint(1).boolean(true).uint(2).boolean(true).uint(6).text("test-net").uint(10).boolean(true).end(); });
     k.binary_ok(10, 2, &fields);
-    let state = k.binary_ok(10, 3, &[0xa0]);
+    let state = k.binary_ok(10, 3, &[0xf4, 0xff]);
     assert_eq!(cbor::get_int(&state, 1).unwrap(), Some(2));
     assert_eq!(cbor::get_text(&state, 2).unwrap(), Some(b"test-net".as_slice()));
     assert_eq!(cbor::get_text(&state, 3).unwrap(), Some(b"192.168.49.7".as_slice()));
     assert_eq!(cbor::get_int(&state, 4).unwrap(), Some(-40));
     assert_eq!(cbor::get(&state, 8).unwrap().unwrap().next(), Some(cbor::Item::Bytes(&[2,0,0,0,0,1])));
     assert_eq!(cbor::get(&state, 10).unwrap().unwrap().next(), Some(cbor::Item::Bool(true)));
-    k.binary_error(10, 4, &[0xa0], ERR_BUSY);
-    let scan = k.binary_ok(10, 4, &[0xa0]);
+    k.binary_error(10, 4, &[0xf4, 0xff], ERR_BUSY);
+    let scan = k.binary_ok(10, 4, &[0xf4, 0xff]);
     let mut rows = cbor::get(&scan, 1).unwrap().unwrap();
-    assert_eq!(rows.next(), Some(cbor::Item::Array(2)));
-    assert_eq!(rows.next(), Some(cbor::Item::Map(5)));
+    assert_eq!(rows.next(), Some(cbor::Item::BeginList));
+    assert_eq!(rows.next(), Some(cbor::Item::BeginTagged));
     assert_eq!(rows.next(), Some(cbor::Item::Uint(1)));
     assert_eq!(rows.next(), Some(cbor::Item::Bytes(b"costin")));
     assert_eq!(rows.next(), Some(cbor::Item::Uint(2)));
     assert!(matches!(rows.next(), Some(cbor::Item::Bytes(mac)) if mac.len()==6));
     assert_eq!(rows.next(), Some(cbor::Item::Uint(3)));
-    assert_eq!(rows.next(), Some(cbor::Item::Neg(40)), "RSSI must retain its sign");
+    assert_eq!(rows.next(), Some(cbor::Item::Neg(-41)), "RSSI must retain its sign");
 }

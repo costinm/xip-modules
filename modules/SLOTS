@@ -8,7 +8,7 @@ mod_flash  18 2
 mod_lora   3
 mod_disc   4
 mod_nan    7 2
-mod_rtest  5
+mod_rtest  20 2
 mod_ble    6
 mod_quic2  9 2
 mod_qlink  9

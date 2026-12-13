@@ -60,8 +60,9 @@
 #[cfg(test)]
 extern crate std;
 
-pub use mesh_api::abi::*;
-pub use mesh_api::{cbor, fields};
+pub mod abi;
+pub use abi::*;
+pub use frpc::{envelope, fields};
 pub mod heap;
 #[cfg(feature = "alloc")]
 pub mod task;
@@ -607,7 +608,7 @@ impl Hw {
     /// shape modules use to refuse a request, so that the caller sees one error form.
     pub fn reply_error(&self, call: &CallView, rc: i32) -> i32 {
         let mut buf = [0u8; 9];
-        let mut w = cbor::Writer::new(&mut buf);
+        let mut w = fval::compat::Writer::new(&mut buf);
         w.int(rc as i64);
         match w.finish() {
             Some(bytes) => self.reply(call, bytes),

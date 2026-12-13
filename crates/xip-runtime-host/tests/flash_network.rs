@@ -72,9 +72,12 @@ async fn announcements_are_not_discovery_probes_or_echoed_back() {
             .await
             .unwrap();
         let (n, _) = udp.recv_from(&mut buf).await.unwrap();
-        assert_eq!(xip_abi::cbor::get_int(&buf[..n],0),Ok(Some(44)));
-        assert_eq!(xip_abi::cbor::get_int(&buf[..n],1),Ok(Some(1)));
-        assert_eq!(xip_abi::cbor::get_int(&buf[..n],4),Ok(Some(5227)));
+        let mut r = fval::compat::Reader::new(&buf[..n]);
+        assert_eq!(r.next(), Some(fval::compat::Item::BeginMap));
+        assert_eq!(r.next(), Some(fval::compat::Item::Uint(0)));
+        assert_eq!(r.next(), Some(fval::compat::Item::Uint(44)));
+        assert_eq!(fval::compat::get_int(&buf[..n],1),Ok(Some(1)));
+        assert_eq!(fval::compat::get_int(&buf[..n],4),Ok(Some(5227)));
         m.stop();
     };
     tokio::select! {_=rt.run_realtime(Duration::from_secs(3))=>panic!("probe timed out"),_=client=>{}}
@@ -131,11 +134,12 @@ fn recovery() -> (Runtime, xip_runtime_host::Instance) {
 }
 fn wifi_control(rt: &Runtime, method: u64, id: u64, ssid: Option<&str>, psk: Option<&str>) {
     let mut b = [0; 256];
-    let mut w = xip_abi::cbor::Writer::new(&mut b);
-    w.map(4).uint(1).uint(44).uint(2).uint(method).uint(3).uint(id)
-        .uint(5).map(usize::from(ssid.is_some()) + usize::from(psk.is_some()));
+    let mut w = fval::compat::Writer::new(&mut b);
+    w.begin_tagged().uint(1).uint(44).uint(2).uint(method).uint(3).uint(id)
+        .uint(5).begin_tagged();
     if let Some(ssid) = ssid { w.uint(1).text(ssid); }
     if let Some(psk) = psk { w.uint(2).text(psk); }
+    w.end().end();
     assert_eq!(rt.inject_frame("serial", 1, 0, w.finish().unwrap()), 0);
     rt.run(0);
 }
@@ -155,11 +159,11 @@ fn recovery_join_and_info_work_with_flash_only() {
     rt.run(5000);
     let r = replies(&rt);
     assert_eq!(r.len(), 1);
-    assert_eq!(xip_abi::cbor::get_int(&r[0], 3), Ok(Some(7)));
-    let result = xip_abi::cbor::get(&r[0], 6).unwrap().unwrap();
-    assert!(matches!(xip_abi::cbor::get(result.rest(), 3).unwrap().unwrap().next(),
-        Some(xip_abi::cbor::Item::Bytes(b)) if b == [192, 168, 49, 7]));
-    assert_eq!(xip_abi::cbor::get_text(result.rest(), 2), Ok(Some(b"temporary".as_slice())));
+    assert_eq!(fval::compat::get_int(&r[0], 3), Ok(Some(7)));
+    let result = fval::compat::get(&r[0], 6).unwrap().unwrap();
+    assert!(matches!(fval::compat::get(result.rest(), 3).unwrap().unwrap().next(),
+        Some(fval::compat::Item::Bytes(b)) if b == [192, 168, 49, 7]));
+    assert_eq!(fval::compat::get_text(result.rest(), 2), Ok(Some(b"temporary".as_slice())));
     let (i, _) = rt.wifi_intent();
     assert_eq!(&i.sta_psk[..i.sta_psk_len as usize], b"temporary-pass");
     assert_eq!((i.now, i.ap), (1, 1));
@@ -191,7 +195,7 @@ fn recovery_join_waits_for_requested_network_and_dhcp_without_blocking_info() {
     rt.set_wifi_state(state); rt.run(5000);
     let r = replies(&rt);
     assert_eq!(r.len(), 1);
-    assert_eq!(xip_abi::cbor::get_int(&r[0], 3), Ok(Some(9)));
+    assert_eq!(fval::compat::get_int(&r[0], 3), Ok(Some(9)));
 }
 #[test]
 fn recovery_join_retries_do_not_extend_timeout_and_invalid_credentials_do_not_apply() {
@@ -199,7 +203,7 @@ fn recovery_join_retries_do_not_extend_timeout_and_invalid_credentials_do_not_ap
     let before = rt.wifi_intent();
     wifi_control(&rt, 21, 1, Some("temp"), Some("short"));
     let r = replies(&rt);
-    assert_eq!(xip_abi::cbor::get_int(&r[0], 7), Ok(Some(xip_abi::ERR_ARG as i64)));
+    assert_eq!(fval::compat::get_int(&r[0], 7), Ok(Some(xip_abi::ERR_ARG as i64)));
     assert!(rt.wifi_intent() == before);
     rt.set_wifi_state(xip_abi::WifiState::default());
     wifi_control(&rt, 21, 2, Some("missing-network"), Some("valid-pass"));
@@ -208,10 +212,10 @@ fn recovery_join_retries_do_not_extend_timeout_and_invalid_credentials_do_not_ap
     wifi_control(&rt, 21, 2, Some("missing-network"), Some("valid-pass"));
     wifi_control(&rt, 21, 3, Some("different"), None);
     let r = replies(&rt);
-    assert_eq!(xip_abi::cbor::get_int(&r[0], 7), Ok(Some(xip_abi::ERR_BUSY as i64)));
+    assert_eq!(fval::compat::get_int(&r[0], 7), Ok(Some(xip_abi::ERR_BUSY as i64)));
     rt.run(31000);
     let r = replies(&rt);
     assert_eq!(r.len(), 1);
-    assert_eq!(xip_abi::cbor::get_int(&r[0], 3), Ok(Some(2)));
-    assert_eq!(xip_abi::cbor::get_int(&r[0], 7), Ok(Some(xip_abi::ERR_TIMEOUT as i64)));
+    assert_eq!(fval::compat::get_int(&r[0], 3), Ok(Some(2)));
+    assert_eq!(fval::compat::get_int(&r[0], 7), Ok(Some(xip_abi::ERR_TIMEOUT as i64)));
 }

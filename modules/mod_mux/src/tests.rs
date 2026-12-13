@@ -1,6 +1,6 @@
 use super::*;
 use core::ffi::{c_char, c_int, c_void, CStr};
-use quic_base::{StaticPacketLease, StaticPacketPool};
+use quic_base::{StaticPacketLease, StaticPool};
 use quic_mux::{
     AssociationEgress, AssociationId, MuxCallbacks, MuxLimits, PacketPool, PoolPacket, QuicMux,
     RxMeta, RxOutcome, RxStreamChunk, StreamCloseReason, StreamError, StreamId,
@@ -8,12 +8,8 @@ use quic_mux::{
 };
 use std::collections::{BTreeMap, VecDeque};
 use std::{boxed::Box, vec, vec::Vec};
-use xip_abi::{
-    cbor, Call, Host, PacketPoolInfo, Stream, StreamPacket, ABI_VERSION, ADDR_LINK, CALL_LINK,
-    ERR_AGAIN, ERR_ARG, ERR_BUSY, HOST_COMPONENT, HOST_START, HOST_STOP, PKT_HEADROOM, PKT_MAX,
-    PKT_SLOT_MIN, SOCKET_EVENT_CLOSED, SOCKET_EVENT_OPEN, SOCKET_EVENT_READABLE,
-    SOCKET_EVENT_WRITE_DONE, STREAM_VERSION,
-};
+use fval::compat as cbor;
+use xip_abi::{Call, Host, PacketPoolInfo, Stream, StreamPacket, ABI_VERSION, ADDR_LINK, CALL_LINK, ERR_AGAIN, ERR_ARG, ERR_BUSY, HOST_COMPONENT, HOST_START, HOST_STOP, PKT_HEADROOM, PKT_MAX, PKT_SLOT_MIN, SOCKET_EVENT_CLOSED, SOCKET_EVENT_OPEN, SOCKET_EVENT_READABLE, SOCKET_EVENT_WRITE_DONE, STREAM_VERSION};
 
 struct Slot {
     bytes: Box<[u8]>,
@@ -548,7 +544,7 @@ fn ppp_serial_stream_roundtrip_and_clean_stop() {
     }
 
     // Peer client `QuicMux` encodes a stream frame for `OWNER_ASSOC` (`AssociationId(1)`).
-    let pool: StaticPacketPool<16> = StaticPacketPool::new();
+    let pool: StaticPool<16> = StaticPool::new();
     let mut client = QuicMux::new(&pool, MuxLimits::default());
     let assoc = links::OWNER_ASSOC;
     client.add_association(assoc, true).unwrap();
@@ -663,7 +659,7 @@ fn tcp_fragmented_ingress_tx_coalescing_and_multipath_failover() {
         assert_eq!(dispatch(&host, &mut state, &host_call(HOST_START)), 0);
     }
 
-    let pool: StaticPacketPool<16> = StaticPacketPool::new();
+    let pool: StaticPool<16> = StaticPool::new();
     let mut client = QuicMux::new(&pool, MuxLimits::default());
     let assoc = links::OWNER_ASSOC;
     client.add_association(assoc, true).unwrap();

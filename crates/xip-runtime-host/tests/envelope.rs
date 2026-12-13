@@ -3,7 +3,8 @@
 //! deliver raw frames. The native components with no hosting module go to the module of component 49.
 mod common;
 use common::notify;
-use xip_abi::cbor::{self, Writer};
+use fval::compat as cbor;
+use fval::compat::{Writer};
 use xip_abi::*;
 use xip_runtime_host::{Instance, NativeTx, Runtime};
 use common::Requests;
@@ -65,7 +66,7 @@ unsafe extern "C" fn module(host: *const Host, state: *mut u8, call: *const Call
             reply(data);
         }
         M_FAIL if call.flags & 1 != 0 => {
-            reply(&[0x27]); // -8
+            reply(&[0xd7]); // -8
         }
         M_LATER | M_STREAM => {
             *mem = call.from as u64;
@@ -75,7 +76,7 @@ unsafe extern "C" fn module(host: *const Host, state: *mut u8, call: *const Call
         M_ANSWER | M_EVENT | M_END => {
             let (from, token, method) = (*mem as u32, *mem.add(1), *mem.add(2) as i32);
             let flag = if call.method == M_EVENT { SEND_MORE } else { 0 };
-            message(h, from, C, method | flag, token, &[0xa1, 1, call.value as u8]);
+            message(h, from, C, method | flag, token, &[0xf4, 1, call.value as u8, 0xff]);
         }
         _ => {}
     }
@@ -89,7 +90,7 @@ unsafe extern "C" fn fallback(host: *const Host, _: *mut u8, call: *const Call) 
         let mut seen = call.component.to_le_bytes().to_vec();
         seen.extend_from_slice(&call.method.to_le_bytes());
         notify(h, SEEN, &seen);
-        message(h, call.from, call.component, call.method, call.id, &[0x21]);
+        message(h, call.from, call.component, call.method, call.id, &[0xd1]);
     }
     0
 }
@@ -120,9 +121,8 @@ impl Bench {
 #[test]
 fn an_envelope_becomes_an_ordinary_request_and_the_answer_is_wrapped() {
     let b = Bench::new();
-    let fields = enc(|w| { w.map(1).uint(1).text("hi"); });
-    let mut request = enc(|w| { w.map(4).uint(1).uint(C as u64).uint(2).uint(M_ECHO as u64).uint(3).uint(0x1_0000_0001).uint(5); });
-    request.extend_from_slice(&fields);
+    let fields = enc(|w| { w.begin_tagged().uint(1).text("hi").end(); });
+    let request = enc(|w| { w.begin_tagged().uint(1).uint(C as u64).uint(2).uint(M_ECHO as u64).uint(3).uint(0x1_0000_0001).uint(5).raw(&fields).end(); });
     let frames = b.send(&request);
     // the module saw (component, method, fields) with the request and envelope bits and the reply token, not the envelope
     let seen = b.seen();
@@ -135,12 +135,14 @@ fn an_envelope_becomes_an_ordinary_request_and_the_answer_is_wrapped() {
     assert_eq!((cbor::get_int(answer, 1).unwrap(), cbor::get_int(answer, 2).unwrap(), cbor::get_int(answer, 3).unwrap()), (Some(C as i64), Some(M_ECHO as i64), Some(0x1_0000_0001)));
     assert!(cbor::get(answer, 7).unwrap().is_none());
     let mut result = cbor::get(answer, 6).unwrap().unwrap();
-    assert_eq!(result.next(), Some(cbor::Item::Map(1)));
+    assert_eq!(result.next(), Some(cbor::Item::BeginTagged));
     // no fields and no id: an empty map for the module, id 0 in the answer
-    let frames = b.send(&enc(|w| { w.map(2).uint(1).uint(C as u64).uint(2).uint(M_ECHO as u64); }));
-    assert_eq!(b.seen()[1].5, [0xa0]);
+    let frames = b.send(&enc(|w| { w.begin_tagged().uint(1).uint(C as u64).uint(2).uint(M_ECHO as u64).end(); }));
+    assert_eq!(b.seen()[1].5, [0xf4, 0xff]);
     assert_eq!(cbor::get_int(&frames[0], 3).unwrap(), Some(0));
-    assert_eq!(cbor::get(&frames[0], 6).unwrap().unwrap().next(), Some(cbor::Item::Map(0)));
+    let mut r = cbor::get(&frames[0], 6).unwrap().unwrap();
+    assert_eq!(r.next(), Some(cbor::Item::BeginTagged));
+    assert!(r.at_end());
 }
 
 #[test]
@@ -149,14 +151,14 @@ fn additional_component_routes_without_fallback_and_preserves_wire_identity() {
         if (*call).flags & CALL_ENVELOPE != 0 {
             assert_eq!(((*call).component, (*call).method), (1, 4));
             assert_eq!((*call).request_id, 987);
-            message(&*host, (*call).from, 1, 4, (*call).id, &[0xa0]);
+            message(&*host, (*call).from, 1, 4, (*call).id, &[0xf4, 0xff]);
         }
         0
     }
     let q=Requests::new();
     let m=q.rt.add_handler("nan",owner,0);m.set_component(46);
     m.serve_envelope_component(1, 1).unwrap();m.start(b"");q.rt.run(0);
-    let request=enc(|w| {w.map(4).uint(1).uint(1).uint(2).uint(4).uint(3).uint(987).uint(5).map(1).uint(1).uint(0);});
+    let request=enc(|w| {w.begin_tagged().uint(1).uint(1).uint(2).uint(4).uint(3).uint(987).uint(5).begin_tagged().uint(1).uint(0).end().end();});
     let frames=q.send(&request);assert_eq!(frames.len(),1);
     assert_eq!(cbor::get_int(&frames[0],1).unwrap(),Some(1));
     assert_eq!(cbor::get_int(&frames[0],2).unwrap(),Some(4));
@@ -174,7 +176,7 @@ fn additional_component_routes_without_fallback_and_preserves_wire_identity() {
 #[test]
 fn a_bare_error_becomes_the_one_error_shape() {
     let b = Bench::new();
-    let frames = b.send(&enc(|w| { w.map(3).uint(1).uint(C as u64).uint(2).uint(M_FAIL as u64).uint(3).uint(77); }));
+    let frames = b.send(&enc(|w| { w.begin_tagged().uint(1).uint(C as u64).uint(2).uint(M_FAIL as u64).uint(3).uint(77).end(); }));
     assert_eq!(frames.len(), 1);
     assert_eq!(cbor::get_int(&frames[0], 7).unwrap(), Some(-8));
     assert_eq!(cbor::get_int(&frames[0], 3).unwrap(), Some(77));
@@ -186,14 +188,14 @@ fn a_bare_error_becomes_the_one_error_shape() {
 fn a_component_nobody_hosts_goes_to_the_module_of_component_49() {
     let b = Bench::new();
     // No owner/loader/fallback: a correlated NOTFOUND, never a wrong-module dispatch.
-    let missing=b.send(&enc(|w| { w.map(3).uint(1).uint(61).uint(2).uint(1).uint(3).uint(5); }));
+    let missing=b.send(&enc(|w| { w.begin_tagged().uint(1).uint(61).uint(2).uint(1).uint(3).uint(5).end(); }));
     assert_eq!(missing.len(),1);assert_eq!(cbor::get_int(&missing[0],7).unwrap(),Some(ERR_NOTFOUND as i64));
     assert!(b.seen().is_empty());
     let native = b.q.rt.add_handler("native", fallback, 16);
     native.set_component(49);
     native.start(b"");
     b.q.rt.run(0);
-    let frames = b.send(&enc(|w| { w.map(3).uint(1).uint(61).uint(2).uint(3).uint(3).uint(9); }));
+    let frames = b.send(&enc(|w| { w.begin_tagged().uint(1).uint(61).uint(2).uint(3).uint(3).uint(9).end(); }));
     assert_eq!(frames.len(), 1);
     assert_eq!((cbor::get_int(&frames[0], 1).unwrap(), cbor::get_int(&frames[0], 2).unwrap(), cbor::get_int(&frames[0], 3).unwrap(), cbor::get_int(&frames[0], 7).unwrap()), (Some(61), Some(3), Some(9), Some(-2)));
     let seen: Vec<_> = native.events().into_iter().filter(|e| e.id == SEEN).collect();
@@ -205,9 +207,9 @@ fn a_component_nobody_hosts_goes_to_the_module_of_component_49() {
 fn what_is_not_a_request_envelope_is_never_dispatched() {
     let b = Bench::new();
     // an answer-shaped map and a map without routing fields never reach a module (the classifier counts them)
-    assert!(b.send(&enc(|w| { w.map(4).uint(1).uint(C as u64).uint(2).uint(1).uint(3).uint(1).uint(6).map(0); })).is_empty());
-    assert!(b.send(&enc(|w| { w.map(1).uint(9).uint(9); })).is_empty());
-    assert!(b.send(&enc(|w| { w.map(2).uint(1).uint(C as u64).uint(2).uint(0); })).is_empty());
+    assert!(b.send(&enc(|w| { w.begin_tagged().uint(1).uint(C as u64).uint(2).uint(1).uint(3).uint(1).uint(6).begin_tagged().end().end(); })).is_empty());
+    assert!(b.send(&enc(|w| { w.begin_tagged().uint(9).uint(9).end(); })).is_empty());
+    assert!(b.send(&enc(|w| { w.begin_tagged().uint(1).uint(C as u64).uint(2).uint(0).end(); })).is_empty());
     assert!(b.seen().is_empty());
 }
 
@@ -221,7 +223,7 @@ fn module_ports_deliver_raw_frames_whatever_they_hold() {
     m.start(b"");
     rt.run(0);
     // even a valid envelope on a port is a frame of the link, not a request
-    let envelope = enc(|w| { w.map(3).uint(1).uint(C as u64).uint(2).uint(M_ECHO as u64).uint(3).uint(1); });
+    let envelope = enc(|w| { w.begin_tagged().uint(1).uint(C as u64).uint(2).uint(M_ECHO as u64).uint(3).uint(1).end(); });
     for record in [&b"plain bytes"[..], &envelope[..]] {
         assert_eq!(rt.inject_frame("serial", 5, 0, record), 0);
     }
@@ -237,9 +239,9 @@ fn module_ports_deliver_raw_frames_whatever_they_hold() {
 #[test]
 fn an_answer_may_come_later_from_another_call_and_keeps_the_request_id() {
     let b = Bench::new();
-    assert!(b.send(&enc(|w| { w.map(3).uint(1).uint(C as u64).uint(2).uint(M_LATER as u64).uint(3).uint(500); })).is_empty());
+    assert!(b.send(&enc(|w| { w.begin_tagged().uint(1).uint(C as u64).uint(2).uint(M_LATER as u64).uint(3).uint(500).end(); })).is_empty());
     // another request meanwhile does not take its place
-    let other = b.send(&enc(|w| { w.map(3).uint(1).uint(C as u64).uint(2).uint(M_FAIL as u64).uint(3).uint(501); }));
+    let other = b.send(&enc(|w| { w.begin_tagged().uint(1).uint(C as u64).uint(2).uint(M_FAIL as u64).uint(3).uint(501).end(); }));
     assert_eq!(cbor::get_int(&other[0], 3).unwrap(), Some(501));
     assert_eq!(b.m.send(C, M_ANSWER, 0, &[]), 0);
     b.q.rt.run(0);
@@ -253,7 +255,7 @@ fn an_answer_may_come_later_from_another_call_and_keeps_the_request_id() {
 #[test]
 fn send_more_keeps_the_request_open_for_a_subscription() {
     let b = Bench::new();
-    assert!(b.send(&enc(|w| { w.map(3).uint(1).uint(C as u64).uint(2).uint(M_STREAM as u64).uint(3).uint(42); })).is_empty());
+    assert!(b.send(&enc(|w| { w.begin_tagged().uint(1).uint(C as u64).uint(2).uint(M_STREAM as u64).uint(3).uint(42).end(); })).is_empty());
     for _ in 0..3 {
         assert_eq!(b.m.send(C, M_EVENT, 0, &[]), 0);
     }
@@ -276,8 +278,8 @@ fn send_more_keeps_the_request_open_for_a_subscription() {
 #[test]
 fn the_module_sees_the_envelope_id_beside_the_reply_token() {
     let b = Bench::new();
-    b.send(&enc(|w| { w.map(3).uint(1).uint(C as u64).uint(2).uint(M_ECHO as u64).uint(3).uint(0x1_0000_0042); }));
-    b.send(&enc(|w| { w.map(2).uint(1).uint(C as u64).uint(2).uint(M_ECHO as u64); }));
+    b.send(&enc(|w| { w.begin_tagged().uint(1).uint(C as u64).uint(2).uint(M_ECHO as u64).uint(3).uint(0x1_0000_0042).end(); }));
+    b.send(&enc(|w| { w.begin_tagged().uint(1).uint(C as u64).uint(2).uint(M_ECHO as u64).end(); }));
     let ev: Vec<_> = b.m.events().into_iter().filter(|e| e.id == REQ).collect();
     assert_eq!(ev.len(), 2);
     assert_eq!((ev[0].data[0], u64::from_le_bytes(ev[0].data[1..9].try_into().unwrap())), (1, 0x1_0000_0042));
@@ -323,7 +325,7 @@ fn a_module_hands_an_envelope_to_the_runtime_dispatch_and_gets_the_wrapped_answe
         rc
     };
     // a native component nobody hosts: the sys module serves it, and the answer is wrapped with the request's id and comes back to the sender with the token
-    assert_eq!(send(&enc(|w| { w.map(3).uint(1).uint(10).uint(2).uint(3).uint(3).uint(0x99); }), 7), 0);
+    assert_eq!(send(&enc(|w| { w.begin_tagged().uint(1).uint(10).uint(2).uint(3).uint(3).uint(0x99).end(); }), 7), 0);
     let back: Vec<_> = nan.events().into_iter().filter(|e| e.id == 3).collect();
     assert_eq!(back.len(), 1);
     let d = &back[0].data;
@@ -331,11 +333,11 @@ fn a_module_hands_an_envelope_to_the_runtime_dispatch_and_gets_the_wrapped_answe
     let answer = &d[20..];
     assert_eq!((cbor::get_int(answer, 1).unwrap(), cbor::get_int(answer, 2).unwrap(), cbor::get_int(answer, 3).unwrap(), cbor::get_int(answer, 7).unwrap()), (Some(10), Some(3), Some(0x99), Some(-2)));
     // a hosting module's own component
-    assert_eq!(send(&enc(|w| { w.map(3).uint(1).uint(C as u64).uint(2).uint(M_ECHO as u64).uint(3).uint(5).uint(5).map(0); }), 8), 0);
+    assert_eq!(send(&enc(|w| { w.begin_tagged().uint(1).uint(C as u64).uint(2).uint(M_ECHO as u64).uint(3).uint(5).uint(5).begin_tagged().end().end(); }), 8), 0);
     let back: Vec<_> = nan.events().into_iter().filter(|e| e.id == 3).collect();
     let answer = &back[1].data[20..];
     assert_eq!((cbor::get_int(answer, 1).unwrap(), cbor::get_int(answer, 3).unwrap()), (Some(C as i64), Some(5)));
     assert!(cbor::get(answer, 6).unwrap().is_some());
     // not an envelope request: refused at the send
-    assert_eq!(send(&enc(|w| { w.map(1).uint(9).uint(9); }), 9), ERR_ARG);
+    assert_eq!(send(&enc(|w| { w.begin_tagged().uint(9).uint(9).end(); }), 9), ERR_ARG);
 }

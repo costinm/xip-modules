@@ -181,12 +181,13 @@ impl Sim {
 }
 
 fn map(fields: &[(u64, i64)], data: Option<&[u8]>) -> Vec<u8> {
-    use xip_abi::cbor::Writer;
+    use fval::compat::Writer;
     let mut buf = [0u8; 400];
     let mut w = Writer::new(&mut buf);
-    w.map(fields.len() + data.is_some() as usize);
+    w.map();
     for (k, v) in fields { w.uint(*k).int(*v); }
     if let Some(d) = data { w.uint(31).bytes(d); }
+    w.end();
     w.finish().unwrap().to_vec()
 }
 
@@ -204,11 +205,14 @@ fn start_requests_parse_in_both_forms() {
     assert_eq!(parse_start(b"tx data=0a0b", &mut c, &mut p), Ok((OP_TX, 2)));
     assert!(parse_start(b"bogus", &mut c, &mut p).is_err());
     assert!(parse_start(b"rx nosuch=1", &mut c, &mut p).is_err());
-    let cbor = [0xa3, 0x00, 0x62, b't', b'x', 0x02, 0x1a, 0x35, 0xa4, 0xe4, 0x80, 0x1f, 0x41, 0x61, 0x00]; // {0:"tx",2:900000000,31:h'61'}
-    // (the map above has 3 pairs but the last pair is incomplete: malformed)
-    assert!(parse_start(&cbor[..cbor.len() - 1], &mut c, &mut p).is_err());
-    let good = [0xa3, 0x00, 0x62, b't', b'x', 0x02, 0x1a, 0x35, 0xa4, 0xe4, 0x80, 0x18, 0x1f, 0x41, 0x61];
-    let _ = good;
+    let mut good_buf = [0u8; 32];
+    let mut gw = fval::compat::Writer::new(&mut good_buf);
+    gw.map().uint(0).text("tx").uint(2).uint(900_000_000).uint(31).bytes(&[0x61]).end();
+    let good = gw.finish().unwrap();
+    assert!(parse_start(&good[..good.len() - 1], &mut c, &mut p).is_err());
+    assert_eq!(parse_start(good, &mut c, &mut p), Ok((OP_TX, 1)));
+    assert_eq!(c.frequency_hz, 900_000_000);
+    assert_eq!(p[0], 0x61);
 }
 
 #[test]
