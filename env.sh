@@ -43,8 +43,8 @@ export TMPDIR="${TMPDIR:-/tmp}"
 # Older checkouts kept the out-links under target/nix/*: still used when present. A fresh clone with a shared ESP root can reuse the
 # profile that sits next to it (<root>/../nix/esp32-profile or <root>/../nix/profile).
 export SSH_MESH_DEV="${SSH_MESH_DEV:-$DEV_ROOT/ssh-mesh-dev}"
-export CARGO_HOME="${CARGO_HOME:-$([ -d "${SSH_MESH_DEV}/cargo" ] && echo "${SSH_MESH_DEV}/cargo" || ([ -d "${HOME:-}/opt/rust/cargo" ] && echo "${HOME}/opt/rust/cargo" || echo "$_em_target/cargo"))}"
-export RUSTUP_HOME="${RUSTUP_HOME:-$([ -d "$RUST_SDK_ROOT/rustup" ] && echo "$RUST_SDK_ROOT/rustup" || echo "$XIP_ESP_ROOT/rustup")}"
+export CARGO_HOME="${CARGO_HOME:-$([ -d "${SSH_MESH_DEV}/cargo" ] && echo "${SSH_MESH_DEV}/cargo" || ([ -d "${HOME:-}/opt/rust/cargo" ] && echo "${HOME}/opt/rust/cargo" || ([ -d "${HOME:-}/.cargo" ] && echo "${HOME}/.cargo" || echo "$_em_target/cargo")))}"
+export RUSTUP_HOME="${RUSTUP_HOME:-$([ -d "$RUST_SDK_ROOT/rustup" ] && echo "$RUST_SDK_ROOT/rustup" || ([ -d "$XIP_ESP_ROOT/rustup" ] && echo "$XIP_ESP_ROOT/rustup" || ([ -d "${HOME:-}/.rustup" ] && echo "${HOME}/.rustup" || echo "$XIP_ESP_ROOT/rustup")))}"
 export ESP_DEV="${ESP_DEV:-$DEV_ROOT/esp-dev}"
 _em_path=""
 for _em_d in "$SSH_MESH_DEV/bin" "$SSH_MESH_DEV/nix/musl-armv7-toolchain/bin" "$SSH_MESH_DEV/nix/musl-aarch64-toolchain/bin" "$RUST_SDK_ROOT/cargo/bin" "$CARGO_HOME/bin" "$RUSTUP_HOME/toolchains/stable-x86_64-unknown-linux-gnu/bin" "$ESP_DEV/bin" "$ESP_DEV-dmesh/bin" "$XIP_ESP_ROOT/rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin" "$WASM_DEV/bin" "$GPU_DEV/bin" "$SIM_DEV/bin" "$CLSPV_ROOT/bin" "/nix/var/nix/profiles/default/bin" "$_em_target"/nix/*/bin; do

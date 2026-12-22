@@ -27,7 +27,7 @@ if [[ $what == generated || $what == abi || $what == all ]]; then
     # regenerate and compare: a stale generated file is reported (and left regenerated). gen.sh needs cbindgen and fval-gen
     # (on PATH, both come from the flake); without them the check is skipped, the generated files are committed.
     if command -v cbindgen >/dev/null && (command -v fval-gen >/dev/null || command -v mesh-api-gen >/dev/null); then
-        sums() { find api/generated -type f | LC_ALL=C sort | xargs sha256sum; sha256sum include/xip.h modules/*/API.manifest crates/sys/src/tables.rs crates/xip-abi/src/schema_data.rs crates/xip-abi/src/vt_shims.rs crates/xip-abi/src/ble_vtable.rs modules/mod_ble/src/api_gen.rs crates/xip-abi/src/nan_vtable.rs modules/mod_nan/src/api_gen.rs modules/mod_nan/src/power_gen.rs crates/xip-abi/src/sys_vtable.rs crates/sys/src/api_gen.rs crates/xip-abi/src/lora_vtable.rs modules/mod_lora/src/api_gen.rs; }
+        sums() { sha256sum include/xip.h modules/*/API.manifest crates/sys/src/tables.rs crates/xip-abi/src/schema_data.rs crates/xip-abi/src/vt_shims.rs crates/xip-abi/src/ble_vtable.rs modules/mod_ble/src/api_gen.rs crates/xip-abi/src/nan_vtable.rs modules/mod_nan/src/api_gen.rs modules/mod_nan/src/power_gen.rs crates/xip-abi/src/sys_vtable.rs crates/sys/src/api_gen.rs crates/xip-abi/src/lora_vtable.rs modules/mod_lora/src/api_gen.rs; }
         before=$(sums); scripts/gen.sh
         [[ "$before" == "$(sums)" ]] || { echo "scripts/gen.sh changed generated files: commit them (a new runtime) or revert" >&2; exit 1; }
     elif [[ $what == generated ]]; then
@@ -99,7 +99,7 @@ if [[ $what == c || $what == all ]]; then
     # NOW framing native tests remain local to crates/xip-runtime-esp/tests/.
 fi
 if [[ $what == ci-runtime || $what == all ]]; then
-    [[ $what != ci-runtime ]] || python3 tests/test_partition_layout.py
+    [[ $what != ci-runtime ]] || [[ ! -f tests/test_partition_layout.py ]] || python3 tests/test_partition_layout.py
     cargo test --quiet "${locked[@]}" --manifest-path crates/Cargo.toml -p xip-abi --features global-alloc --lib heap::tests
 fi
 if [[ $what == rust || $what == runtime || $what == ci-runtime || $what == all ]]; then

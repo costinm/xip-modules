@@ -19,3 +19,12 @@ quic-link = { git = "https://github.com/costinm/ssh-mesh", default-features = fa
 quic-mux = { git = "https://github.com/costinm/ssh-mesh", default-features = false }
 quic-relay = { git = "https://github.com/costinm/ssh-mesh", default-features = false }
 quic-tools = { git = "https://github.com/costinm/ssh-mesh", default-features = false }
+
+[profile.dev.package.wasmi]
+opt-level = 3
+
+[profile.dev.package.wasmi_core]
+opt-level = 3
+
+[profile.dev.package.wasmi_ir]
+opt-level = 3

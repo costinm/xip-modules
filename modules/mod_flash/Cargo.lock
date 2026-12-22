@@ -203,6 +203,7 @@ dependencies = [
 [[package]]
 name = "frpc"
 version = "0.1.0"
+source = "git+https://github.com/costinm/fval#126c85e0b6d823553e45b6bed307ea04f92e413a"
 dependencies = [
  "fval",
 ]
@@ -210,6 +211,7 @@ dependencies = [
 [[package]]
 name = "fval"
 version = "0.1.0"
+source = "git+https://github.com/costinm/fval#126c85e0b6d823553e45b6bed307ea04f92e413a"
 
 [[package]]
 name = "generic-array"
@@ -283,9 +285,9 @@ dependencies = [
 
 [[package]]
 name = "libc"
-version = "0.2.190"
+version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ce5d3ddc6d3fa000eb1536d85e147bfe31aacaba692ed6a876f95cb7c855be78"
+checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "opaque-debug"
@@ -463,54 +465,6 @@ dependencies = [
 
 [[package]]
 name = "zeroize"
-version = "1.9.1"
+version = "1.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e13084392c5e4bc371903e2935a5eaeed24905a7511356b883835e18a78f6879"
-
-[[patch.unused]]
-name = "mesh"
-version = "0.1.0"
-
-[[patch.unused]]
-name = "quic-base"
-version = "0.1.0"
-
-[[patch.unused]]
-name = "quic-link"
-version = "0.1.0"
-
-[[patch.unused]]
-name = "quic-mux"
-version = "0.1.0"
-
-[[patch.unused]]
-name = "quic-relay"
-version = "0.1.0"
-
-[[patch.unused]]
-name = "quic-tools"
-version = "0.1.0"
-
-[[patch.unused]]
-name = "dmesh-discovery"
-version = "0.1.0"
-
-[[patch.unused]]
-name = "dmesh-rawnan"
-version = "0.1.0"
-
-[[patch.unused]]
-name = "mesh-uart"
-version = "0.1.0"
-
-[[patch.unused]]
-name = "uart-codec"
-version = "0.1.0"
-
-[[patch.unused]]
-name = "fval-convert"
-version = "0.1.0"
-
-[[patch.unused]]
-name = "fval-schema"
-version = "0.1.0"
+checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"

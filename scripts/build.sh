@@ -12,7 +12,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 # Building consumes the provisioned SDK and cached crates, never installs them.
-export CARGO_NET_OFFLINE=true
+export CARGO_NET_OFFLINE="${CARGO_NET_OFFLINE:-true}"
 export RUSTUP_AUTO_INSTALL=0
 export IDF_COMPONENT_MANAGER=0
 if [[ ${1:-} == --help || ${1:-} == -h ]]; then

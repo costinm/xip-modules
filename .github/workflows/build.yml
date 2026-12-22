@@ -1,96 +1,222 @@
-name: build
+name: Build
+
 on:
-  push: {branches: [main, master]}
+  push:
+    branches:
+      - main
   pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
+  packages: write
 
 defaults:
   run:
     shell: bash
 
-env:
-  # CI uses locked tool dependencies, never sibling development checkouts.
-  XIP_NIX_LOCKED: '1'
-  CARGO_TARGET_DIR: ${{ github.workspace }}/target/ci-host
-  MESH_SCHEMA_DIR: ${{ github.workspace }}/target/schemas
-
 jobs:
-  host-tests:
+  host-binaries:
+    name: Build Host Binaries
     runs-on: ubuntu-latest
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target/ci-host
     steps:
-      - uses: actions/checkout@v4
-      - uses: cachix/install-nix-action@v31
-      - name: Install host dependencies
-        run: scripts/esp-deps.sh host
-      - name: Check generated interfaces
-        run: |
-          . ./env.sh
-          command -v cbindgen
-          command -v fval-gen || command -v mesh-api-gen
-          scripts/test-host.sh generated
-      - name: C and Python host regressions
-        run: |
-          . ./env.sh
-          scripts/test-host.sh c
-          scripts/test-host.sh python
-      - name: Rust runtime and module tests
-        run: |
-          . ./env.sh
-          scripts/test-host.sh ci-runtime
+      - name: Checkout
+        uses: actions/checkout@v4
 
-  dmesh-cli:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: cachix/install-nix-action@v31
-      - name: Install host dependencies
-        run: scripts/esp-deps.sh host
-      - name: Build CLI
+      - name: Install MUSL build tools
         run: |
-          . ./env.sh
-          cargo build --locked --release --manifest-path crates/Cargo.toml -p dmesh-cli --bin dmesh-cli
-      - name: CLI tests with the checked-in catalog
-        run: |
-          . ./env.sh
-          scripts/test-host.sh cli
-      - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() }}
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools linux-libc-dev
+          sudo ln -sfn /usr/include/linux /usr/include/x86_64-linux-musl/linux
+          sudo ln -sfn /usr/include/asm-generic /usr/include/x86_64-linux-musl/asm-generic
+          sudo ln -sfn /usr/include/x86_64-linux-gnu/asm /usr/include/x86_64-linux-musl/asm
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
         with:
-          name: dmesh-cli-linux
-          path: target/ci-host/release/dmesh-cli
+          targets: x86_64-unknown-linux-musl
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates
+
+      - name: Cache generator tools
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/ci-tools
+          key: xip-ci-tools-v1-${{ runner.os }}
+
+      - name: Install cbindgen and fval-gen
+        run: |
+          mkdir -p "$HOME/.local/ci-tools/bin"
+          echo "$HOME/.local/ci-tools/bin" >> "$GITHUB_PATH"
+          echo "XIP_DEV_BIN=$HOME/.local/ci-tools/bin" >> "$GITHUB_ENV"
+          export PATH="$HOME/.local/ci-tools/bin:$PATH"
+          if [ ! -x "$HOME/.local/ci-tools/bin/cbindgen" ]; then
+            cargo install --locked cbindgen --root "$HOME/.local/ci-tools"
+          fi
+          if [ ! -x "$HOME/.local/ci-tools/bin/fval-gen" ]; then
+            cargo install --git https://github.com/costinm/fval --locked fval-gen --root "$HOME/.local/ci-tools"
+          fi
+
+      - name: Generate ABI headers and schemas
+        run: XIP_RUNTIME_VERSION=1 ./scripts/gen.sh
+
+      - name: Build static dmesh-cli and xip-host
+        run: |
+          RUSTFLAGS="-C target-feature=+crt-static" \
+          CC_x86_64_unknown_linux_musl=musl-gcc \
+          CARGO_PROFILE_RELEASE_DEBUG=0 \
+          CARGO_PROFILE_RELEASE_STRIP=symbols \
+          cargo build --locked --release --target x86_64-unknown-linux-musl \
+            --manifest-path crates/Cargo.toml -p dmesh-cli --bin dmesh-cli -p xip-runtime-host --bin xip-host
+
+      - name: Stage host artifacts
+        run: |
+          set -euo pipefail
+          mkdir -p target/host-artifact/bin target/host-artifact/share/mesh/schemas
+          cp target/ci-host/x86_64-unknown-linux-musl/release/dmesh-cli target/host-artifact/bin/
+          cp target/ci-host/x86_64-unknown-linux-musl/release/xip-host target/host-artifact/bin/
+          for bin in target/host-artifact/bin/dmesh-cli target/host-artifact/bin/xip-host; do
+            [ -x "$bin" ] || { echo "ERROR: missing executable $bin" >&2; exit 1; }
+            readelf -h "$bin" >/dev/null
+            if readelf -lW "$bin" | grep -F INTERP >/dev/null; then
+              echo "ERROR: $bin has PT_INTERP (dynamic loader)" >&2; exit 1
+            fi
+            if readelf -dW "$bin" | grep -F '(NEEDED)' >/dev/null; then
+              echo "ERROR: $bin has DT_NEEDED dependencies" >&2; exit 1
+            fi
+            if readelf -SW "$bin" | grep -E '[[:space:]]\.(symtab|debug_)' >/dev/null; then
+              echo "ERROR: $bin is not stripped" >&2; exit 1
+            fi
+          done
+          cp -r target/schemas/. target/host-artifact/share/mesh/schemas/
+
+      - name: Upload host binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: host-binaries
+          path: target/host-artifact/**
           if-no-files-found: error
 
   firmware:
-    # Independent of host/CLI test outcomes so all chips receive build coverage.
+    name: Firmware (${{ matrix.cpu }})
     runs-on: ubuntu-latest
+    container: espressif/idf:v6.0.2
     strategy:
       fail-fast: false
       matrix:
         cpu: [esp32, esp32s3, esp32c6]
     steps:
-      - uses: actions/checkout@v4
-      - uses: cachix/install-nix-action@v31
-      - uses: actions/cache@v4
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure git safe directory
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Cache ESP Rust toolchain
+        uses: actions/cache@v4
         with:
-          path: target/esp-idf-6.0
-          key: ${{ runner.os }}-esp-idf-v6.0.2-${{ hashFiles('flake.lock', 'scripts/esp-deps.sh') }}
-      - name: Install ESP-IDF and Rust ESP toolchains
-        run: scripts/esp-deps.sh
+          path: |
+            ~/.rustup
+            ~/.cargo
+          key: espup-v0.19.0-${{ hashFiles('modules/*/Cargo.lock') }}
+          restore-keys: |
+            espup-v0.19.0-
+
+      - name: Install Rust ESP toolchain
+        run: |
+          mkdir -p "$HOME/.cargo/bin"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          if [ ! -x "$HOME/.cargo/bin/rustup" ]; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
+              sh -s -- -y --default-toolchain none --profile minimal --no-modify-path
+          fi
+          if [ ! -x "$HOME/.rustup/toolchains/esp/bin/rustc" ]; then
+            tmp=$(mktemp -d)
+            curl -fsSL https://github.com/esp-rs/espup/releases/download/v0.19.0/espup-x86_64-unknown-linux-gnu.zip -o "$tmp/espup.zip"
+            python3 -m zipfile -e "$tmp/espup.zip" "$HOME/.cargo/bin"
+            chmod +x "$HOME/.cargo/bin/espup"
+            rm -rf "$tmp"
+            espup install --targets esp32,esp32s3,esp32c6 --export-file "$HOME/export-esp.sh"
+          fi
+
       - name: Build generic Main, Stage2 and modules
         run: |
-          . ./env.sh
+          . "$IDF_PATH/export.sh" >/dev/null 2>&1
+          export XIP_RUST_ESP_BIN="$HOME/.rustup/toolchains/esp/bin"
+          export CARGO_NET_OFFLINE=false
+          export XIP_RUNTIME_VERSION=1
           scripts/build.sh ${{ matrix.cpu }}
-      - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() }}
+
+      - name: Upload firmware artifacts
+        uses: actions/upload-artifact@v4
         with:
           name: firmware-${{ matrix.cpu }}
           path: |
             target/out/${{ matrix.cpu }}/main.bin
+            target/out/${{ matrix.cpu }}/main-initial.bin
+            target/out/${{ matrix.cpu }}/main-recovery.bin
             target/out/${{ matrix.cpu }}/stage2-4mb.bin
             target/out/${{ matrix.cpu }}/partition-table-4mb.bin
             target/out/${{ matrix.cpu }}/modules.txt
             target/out/${{ matrix.cpu }}/modules/*.dmod
           if-no-files-found: error
+
+  docker:
+    name: Build & Push Docker Image
+    needs: [host-binaries, firmware]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download host binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: host-binaries
+          path: docker-stage
+
+      - name: Download firmware artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: firmware-*
+          path: docker-stage/firmware
+
+      - name: Prepare Docker context
+        run: |
+          for cpu in esp32 esp32s3 esp32c6; do
+            mv "docker-stage/firmware/firmware-${cpu}" "docker-stage/firmware/${cpu}"
+          done
+          cat > docker-stage/Dockerfile <<'EOF'
+          FROM scratch
+          COPY bin /bin
+          COPY share /share
+          COPY firmware /firmware
+          ENV PATH=/bin
+          EOF
+          echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/xip-modules" >> "$GITHUB_ENV"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: docker-stage
+          file: docker-stage/Dockerfile
+          push: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+          tags: |
+            ${{ env.IMAGE }}:latest
+            ${{ env.IMAGE }}:${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}

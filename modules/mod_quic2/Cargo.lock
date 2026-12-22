@@ -103,9 +103,9 @@ dependencies = [
 
 [[package]]
 name = "crypto-common"
-version = "0.1.7"
+version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "78c8292055d1c1df0cce5d180393dc8cce0abec0a7102adb6c7b1eef6016d60a"
+checksum = "1bfb12502f3fc46cca1bb51ac28df9d618d813cdc3d2f25b9fe775a34af26bb3"
 dependencies = [
  "generic-array",
  "rand_core",
@@ -204,6 +204,7 @@ dependencies = [
 [[package]]
 name = "frpc"
 version = "0.1.0"
+source = "git+https://github.com/costinm/fval#126c85e0b6d823553e45b6bed307ea04f92e413a"
 dependencies = [
  "fval",
 ]
@@ -211,12 +212,13 @@ dependencies = [
 [[package]]
 name = "fval"
 version = "0.1.0"
+source = "git+https://github.com/costinm/fval#126c85e0b6d823553e45b6bed307ea04f92e413a"
 
 [[package]]
 name = "generic-array"
-version = "0.14.7"
+version = "0.14.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "85649ca51fd72272d7821adaf274ad91c288277713d9c18820d8499a7ff69e9a"
+checksum = "4bb6743198531e02858aeaea5398fcc883e71851fcbcb5a2f773e2fb6cb1edf2"
 dependencies = [
  "typenum",
  "version_check",
@@ -349,6 +351,7 @@ dependencies = [
 [[package]]
 name = "quic-base"
 version = "0.1.0"
+source = "git+https://github.com/costinm/ssh-mesh#f09045a88cd57829749f68628fb3287bb23e8905"
 dependencies = [
  "frpc",
 ]
@@ -356,6 +359,7 @@ dependencies = [
 [[package]]
 name = "quic-link"
 version = "0.1.0"
+source = "git+https://github.com/costinm/ssh-mesh#f09045a88cd57829749f68628fb3287bb23e8905"
 dependencies = [
  "frpc",
  "quic-base",
@@ -364,6 +368,7 @@ dependencies = [
 [[package]]
 name = "quic-mux"
 version = "0.1.0"
+source = "git+https://github.com/costinm/ssh-mesh#f09045a88cd57829749f68628fb3287bb23e8905"
 dependencies = [
  "quic-base",
 ]
@@ -489,39 +494,3 @@ name = "zeroize"
 version = "1.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
-
-[[patch.unused]]
-name = "mesh"
-version = "0.1.0"
-
-[[patch.unused]]
-name = "quic-relay"
-version = "0.1.0"
-
-[[patch.unused]]
-name = "quic-tools"
-version = "0.1.0"
-
-[[patch.unused]]
-name = "dmesh-discovery"
-version = "0.1.0"
-
-[[patch.unused]]
-name = "dmesh-rawnan"
-version = "0.1.0"
-
-[[patch.unused]]
-name = "mesh-uart"
-version = "0.1.0"
-
-[[patch.unused]]
-name = "uart-codec"
-version = "0.1.0"
-
-[[patch.unused]]
-name = "fval-convert"
-version = "0.1.0"
-
-[[patch.unused]]
-name = "fval-schema"
-version = "0.1.0"
