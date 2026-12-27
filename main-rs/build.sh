@@ -1,13 +1,21 @@
 #!/usr/bin/env bash
-# Build the Rust main for one chip with the ESP Rust toolchain selected by this repository's env.sh.
+# Build the Rust main for one chip with the ESP Rust toolchain (auto-sources esp-dev from ~/opt, /mnt, /opt if needed).
 #   build.sh [esp32c6|esp32|esp32s3]        default esp32c6; ELF and .bin under target/main-rs/<target>/release/
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 XIP_REPO="$(cd "$HERE/.." && pwd)"
-. "$XIP_REPO/env.sh" >/dev/null
-[ -n "${XIP_RUST_ESP_BIN:-}" ] && [ -x "$XIP_RUST_ESP_BIN/cargo" ] || {
-    echo "ESP Rust toolchain unavailable; set XIP_ESP_ROOT to an installation with rustup/toolchains/esp" >&2; exit 1;
+use_env() {
+    local env=$1 ref=$2 check=${3:-} p
+    [[ -n $check ]] && command -v "$check" >/dev/null 2>&1 && return 0
+    for p in "${HOME:-}/opt/$env/bin/activate" "/mnt/$env/bin/activate" "/opt/$env/bin/activate"; do
+        if [[ -r $p ]]; then . "$p"; return 0; fi
+    done
+    printf 'Missing %s. Setup:\n  nix build %s -o ~/opt/%s\n' "$env" "$ref" "$env" >&2
+    return 1
 }
+if [[ -z "${XIP_RUST_ESP_BIN:-}" || ! -x "$XIP_RUST_ESP_BIN/cargo" ]]; then
+    use_env esp-dev "path:devenv#esp-dev" || exit 1
+fi
 export PATH="$XIP_RUST_ESP_BIN:$PATH"
 for clang_lib in "$XIP_ESP_ROOT"/rustup/toolchains/esp/xtensa-esp32-elf-clang/*/esp-clang/lib/libclang.so; do
     if [ -e "$clang_lib" ]; then
@@ -15,10 +23,6 @@ for clang_lib in "$XIP_ESP_ROOT"/rustup/toolchains/esp/xtensa-esp32-elf-clang/*/
         break
     fi
 done
-if [ -z "${LIBCLANG_PATH:-}" ] || [ ! -e "$LIBCLANG_PATH/libclang.so" ]; then
-    echo "Espressif libclang missing under $XIP_ESP_ROOT; run scripts/esp-deps.sh" >&2
-    exit 1
-fi
 # Reuse the selected SDK tool installation; embuild must not bootstrap another
 # SDK Python environment inside the source tree.
 export ESP_IDF_TOOLS_INSTALL_DIR=fromenv

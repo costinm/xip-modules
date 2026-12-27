@@ -4,7 +4,6 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-. "$ROOT/env.sh"
 
 WASM_DEV="${WASM_DEV:-$HOME/opt/wasm-dev}"
 GPU_DEV="${GPU_DEV:-$HOME/opt/gpu-dev}"
@@ -18,13 +17,13 @@ CLSPV_BIN="$CLSPV_ROOT/bin/clspv"
 
 for req in "$RUSTC_NIGHTLY" "$CARGO_NIGHTLY" "$CLSPV_BIN" "$GPU_DEV/bin/spirv-val" "$GPU_DEV/bin/spirv-dis"; do
     if [[ ! -x "$req" ]]; then
-        echo "ERROR: missing required GPU build tool: $req (run scripts/esp-deps.sh / build-clspv.sh)" >&2
+        echo "ERROR: missing required GPU build tool: $req (activate wasm-dev/gpu-dev or run scripts/build-clspv.sh)" >&2
         exit 1
     fi
 done
 for reqf in "$LVP_ICD" "$LAYER_DIR/VkLayer_khronos_validation.json"; do
     if [[ ! -f "$reqf" ]]; then
-        echo "ERROR: missing Mesa Lavapipe or Khronos validation JSON: $reqf (run scripts/esp-deps.sh gpu)" >&2
+        echo "ERROR: missing Mesa Lavapipe or Khronos validation JSON: $reqf (nix build path:devenv#gpu-dev -o ~/opt/gpu-dev)" >&2
         exit 1
     fi
 done

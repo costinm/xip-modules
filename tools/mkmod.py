@@ -7,7 +7,7 @@ A module has a starting SLOT and optional span (modules/SLOTS, name start [span]
 The start selects its RAM cell and, on Xtensa, its link address; the span reserves consecutive 64 KiB windows.
 The slot is independent of flash placement: an image needs enough consecutive free pages for its actual size. docs/abi.md, "Versions and pages".
 
-The toolchain comes from the PATH (an ESP-IDF shell: `. ./env.sh`). Checks that a module must pass
+The toolchain comes from the PATH (activated `esp-dev`). Checks that a module must pass
 before it is worth signing: no relocations, no undefined symbols, no .data/.bss (the image is read-only
 flash), and it fits its page. docs/writing-modules.md explains why.
 
@@ -381,7 +381,7 @@ def cargo_link(cfg, cargo, window, link_script, tmp, static_addr):
         os.utime(os.path.join(srcdir, "bin", binname + ".rs"))
         env = dict(os.environ)
         env["XIP_MODULE_STATIC_ADDR"] = hex(static_addr)
-        if env.get("XIP_RUST_ESP_BIN"):   # env.sh: the esp toolchain (nightly with rust-src) shared with the ESP-IDF install
+        if env.get("XIP_RUST_ESP_BIN"):   # esp-dev activate: the esp toolchain (nightly with rust-src) shared with the ESP-IDF install
             env["PATH"] = env["XIP_RUST_ESP_BIN"] + os.pathsep + env["PATH"]
         run(["cargo", "rustc", "--manifest-path", manifest, "--bin", binname, "--features", features,
              "--target", target, "--release", "-Zbuild-std=core,alloc,compiler_builtins",

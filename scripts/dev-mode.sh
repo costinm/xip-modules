@@ -7,7 +7,7 @@
 #   scripts/dev-mode.sh status    show override, hook, sibling, and lockfile status
 #   scripts/dev-mode.sh nix-args  emit --override-input flags when dev-mode is ON
 #
-# env.sh stays passive: it only sets PATH and environment variables.
+# Activate the standalone devenv(s) (. ~/opt/rust-dev/bin/activate, etc.) before running cargo.
 set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO"

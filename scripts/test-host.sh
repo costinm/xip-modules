@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Tests that need no board. Source env.sh; device tests use tests/e2e/run.py.
+# Tests that need no board. Activate rust-dev (and esp-dev/wasm-dev as needed); device tests use tests/e2e/run.py.
 #   scripts/test-host.sh [all|abi|generated|c|rust|runtime|ci-runtime|cli|rv32|qemu|gpu-lavapipe|python] (default: all)
 # C/native regressions need gcc; Python checks need Python 3.11+. Runtime tests build native modules.
 # The abi/all group compares generated files before/after regeneration in the current tree (not Git HEAD).

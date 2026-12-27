@@ -86,22 +86,25 @@ they used .so files but WASM is closer and may also be supported on device.
 
 ## Using it
 
-With Nix installed and sibling `dmesh` and `ssh-mesh` checkouts available:
+With Nix installed, set up the standalone environments once (or let `scripts/build.sh` auto-source them from `~/opt/`):
 
 ```sh
-./scripts/setup-dev.sh                               # one-time downloads; optional SDK root: [DIR], default ~/opt
-. ./env.sh
-scripts/build.sh                              # all firmware, CLI, native host runtime and host modules
+nix build github:costinm/ssh-mesh?dir=devenv#rust-dev -o ~/opt/rust-dev
+nix build path:devenv#esp-dev -o ~/opt/esp-dev     # optional, for ESP firmware
+nix build path:devenv#wasm-dev -o ~/opt/wasm-dev   # optional, for WASM host modules
+```
+
+```sh
+scripts/build.sh                              # static Linux musl dmesh-cli and xip-host
+scripts/build.sh dist                         # stage layout under target/dist
+scripts/build.sh cfs                          # import target/dist into /nix/var/cfs/images/refs/dmesh-cli.cfs
 scripts/build.sh esp32c6                      # Main, recovery and all modules under target/out/esp32c6
-scripts/build.sh host                         # CLI, native xip-host and host modules only
-scripts/build.sh host runtime                 # or host cli / host modules for a subset
-scripts/build-host-modules.sh                 # the same modules for Linux
+scripts/build.sh wasm                         # build host WASM modules
+scripts/build.sh all                          # host CLI/runtime/modules and all firmware targets
 cargo run --manifest-path crates/xip-runtime-host/Cargo.toml --bin xip-host
 ```
 
-`scripts/build.sh all` is the same as the no-argument build. Chip and firmware
-subsets remain firmware-only. Builds use the provisioned SDKs and cached crates
-offline; install dependencies separately before building.
+Builds use the provisioned SDKs and cached crates offline; install dependencies separately before building.
 
 `xip-host` runs the console and an echo module on loopback TCP and UDP; see
 [the host runtime](crates/xip-runtime-host/README.md). `scripts/test-host.sh generated` and `scripts/test-host.sh ci-runtime` run the maintained Rust host checks. `scripts/test-host.sh c` and `scripts/test-host.sh python` run the C and Python regressions. See [device tests](tests/e2e/README.md) for discovered C Main scenarios.

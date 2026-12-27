@@ -1,4 +1,4 @@
-# Build with the ESP Rust toolchain (the one DMesh's env.sh finds): cargo build --release
+# Build with the ESP Rust toolchain (activated via esp-dev): cargo build --release
 # The chip is the target: riscv32imac-esp-espidf (ESP32-C6), xtensa-esp32-espidf, xtensa-esp32s3-espidf.
 [build]
 target = "riscv32imac-esp-espidf"

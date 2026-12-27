@@ -5,7 +5,6 @@ export CARGO_NET_OFFLINE=true
 export RUSTUP_AUTO_INSTALL=0
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
-. ./env.sh
 profile=debug
 cargo_flags=()
 case ${1:-} in
@@ -14,6 +13,16 @@ case ${1:-} in
     --help) echo "scripts/build-cli.sh [--release]"; exit 0 ;;
     *) echo "scripts/build-cli.sh [--release]" >&2; exit 2 ;;
 esac
+use_env() {
+    local env=$1 ref=$2 check=${3:-} p
+    [[ -n $check ]] && command -v "$check" >/dev/null 2>&1 && return 0
+    for p in "${HOME:-}/opt/$env/bin/activate" "/mnt/$env/bin/activate" "/opt/$env/bin/activate"; do
+        if [[ -r $p ]]; then . "$p"; return 0; fi
+    done
+    printf 'Missing %s. Setup:\n  nix build %s -o ~/opt/%s\n' "$env" "$ref" "$env" >&2
+    return 1
+}
+use_env rust-dev "github:costinm/ssh-mesh?dir=devenv#rust-dev" cargo
 _gen=$(command -v fval-gen || command -v mesh-api-gen || true)
 if [ -z "$_gen" ] || ! "$_gen" --help 2>&1 | grep -q -- --out-xip-vtable || ! "$_gen" --help 2>&1 | grep -q -- --out-proto; then
     for _cand in /ws/fval/target/release /ws/fval/target/debug /ws/rust/ssh-mesh/target/x86_64-unknown-linux-musl/release /ws/rust/ssh-mesh/target/x86_64-unknown-linux-musl/debug; do

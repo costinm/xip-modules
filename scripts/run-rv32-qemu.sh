@@ -3,7 +3,6 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-. "$ROOT/env.sh"
 
 WASM_DEV="${WASM_DEV:-$HOME/opt/wasm-dev}"
 RUSTC_NIGHTLY="$WASM_DEV/bin/rustc"
@@ -11,11 +10,11 @@ CARGO_NIGHTLY="$WASM_DEV/bin/cargo"
 VENDOR_DIR="$WASM_DEV/lib/rustlib/src/rust/library/vendor"
 
 if [[ ! -x "$RUSTC_NIGHTLY" || ! -x "$CARGO_NIGHTLY" || ! -d "$VENDOR_DIR" ]]; then
-    echo "ERROR: wasm-dev nightly rustc/cargo/rust-src not found under $WASM_DEV (run scripts/esp-deps.sh wasm)" >&2
+    echo "ERROR: wasm-dev nightly rustc/cargo/rust-src not found under $WASM_DEV (nix build path:devenv#wasm-dev -o ~/opt/wasm-dev)" >&2
     exit 1
 fi
 if ! command -v qemu-system-riscv32 >/dev/null 2>&1; then
-    echo "ERROR: qemu-system-riscv32 not found in PATH (run scripts/esp-deps.sh sim)" >&2
+    echo "ERROR: qemu-system-riscv32 not found in PATH (activate sim-dev: . ~/opt/sim-dev/bin/activate)" >&2
     exit 1
 fi
 

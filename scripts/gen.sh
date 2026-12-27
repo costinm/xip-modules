@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Generate everything that is generated in this project, in one place:  . ./env.sh && scripts/gen.sh
+# Generate everything that is generated in this project, in one place:  . ~/opt/esp-dev/bin/activate && scripts/gen.sh
 # Whether to commit what it changes (the C header, the manifests inside module images) is the decision to update the runtime or not;
-# scripts/test-host.sh is the cross-version test. The tools (cbindgen, cargo, python3) come from the environment (flake.nix);
-# fval-gen comes from fval (/ws/fval, built into $SSH_MESH_DEV/bin or put in front with XIP_DEV_BIN).
+# scripts/test-host.sh is the cross-version test. The tools (cbindgen, cargo, python3) come from the activated devenv;
+# fval-gen comes from fval (/ws/fval, put in front with XIP_DEV_BIN or PATH).
 #
 # From the Rust declarations of crates/xip-abi (the source of truth of the C ABI):
 #   include/xip.h                         the C header (cbindgen)
@@ -18,7 +18,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 
-# fval-gen comes from fval (/ws/fval, e.g. XIP_DEV_BIN=/ws/fval/target/release . ./env.sh).
+# fval-gen comes from fval (/ws/fval, e.g. PATH="/ws/fval/target/release:$PATH").
 gen=$(command -v fval-gen || command -v mesh-api-gen || true)
 [ -n "$gen" ] || { echo "fval-gen not found: build /ws/fval with 'cargo build --release -p fval-gen' or set XIP_DEV_BIN" >&2; exit 1; }
 "$gen" --help | grep -q -- --out-xip-vtable || { echo "$gen is too old (no --out-xip-vtable): build /ws/fval's crates/fval-gen and put it first with XIP_DEV_BIN" >&2; exit 1; }
@@ -28,7 +28,7 @@ if ! "$gen" --api modules/mod_ble/API.md --xip-types crates/xip-abi/src/ble.rs -
     echo "$gen is too old (pre-fval or missing --out-api-cbor/--out-proto): build /ws/fval's crates/fval-gen and update \$SSH_MESH_DEV/bin/fval-gen or set XIP_DEV_BIN" >&2
     exit 1
 fi
-python3 -c 'import sys; sys.exit(sys.version_info < (3, 12))' || { echo "python3 $(python3 --version) is too old: use the one of the flake (scripts/esp-deps.sh, then . ./env.sh)" >&2; exit 1; }
+python3 -c 'import sys; sys.exit(sys.version_info < (3, 12))' || { echo "python3 $(python3 --version) is too old: activate esp-dev (. ~/opt/esp-dev/bin/activate)" >&2; exit 1; }
 
 layout=$PWD/target/rustdoc/doc/xip_abi.json
 gen_rustdoc() {
