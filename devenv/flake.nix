@@ -57,6 +57,17 @@
             IFS="$_ifs"
             export PATH="$1''${_new:+:''${_new}}"
         }
+        _devenv_path_append() {
+            [ -d "$1" ] || return 0
+            case ":''${PATH:-}:" in
+                *":$1:"*) return 0 ;;
+            esac
+            export PATH="''${PATH:+''${PATH}:}$1"
+        }
+        case "$_devenv_root" in
+            /opt/*) _devenv_set_default OPT /opt ;;
+            *) _devenv_set_default OPT "''${HOME:-}/opt" ;;
+        esac
       '';
       deactivateFn = envName: ''
         case ":''${DEVENV_ACTIVE:-}:" in
@@ -81,7 +92,7 @@
 
         hash -r 2>/dev/null || true
         unset _devenv_self _devenv_dir _devenv_root _devenv_cache
-        unset -f _devenv_set_default _devenv_set _devenv_path_prepend
+        unset -f _devenv_set_default _devenv_set _devenv_path_prepend _devenv_path_append
       '';
     in
     {
@@ -191,11 +202,13 @@ _devenv_set_default IDF_COMPONENT_MANAGER 0
 _devenv_set_default ESP_IDF_TOOLS_INSTALL_DIR fromenv
 
 _devenv_path_prepend "$_devenv_root/bin"
+_devenv_path_append "$OPT/ssh-mesh/bin"
+_devenv_path_append "$OPT/cfs/bin"
 
 if [ -f "$_devenv_root/esp-idf/export.sh" ]; then
     _esp_root="$_devenv_root"
 else
-    _esp_root="''${XIP_ESP_ROOT:-''${HOME:-/tmp}/opt/esp-idf}"
+    _esp_root="''${XIP_ESP_ROOT:-$OPT/esp-idf}"
 fi
 _devenv_set XIP_ESP_ROOT "$_esp_root"
 

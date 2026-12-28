@@ -8,13 +8,16 @@ export RUSTUP_AUTO_INSTALL=0
 cd "$(dirname "$0")/.."
 # the wasm-dev out-link (nix build path:devenv#wasm-dev -o ~/opt/wasm-dev): nightly rustc with the wasm32 targets, first on
 # PATH for this script only (the other Rust tests use the activated rust-dev toolchain)
+if [[ -z ${OPT:-} ]]; then
+    [[ -d ${HOME:-}/opt ]] && OPT="$HOME/opt" || OPT=/opt
+fi
+
 use_env() {
-    local env=$1 ref=$2 check=${3:-} p
+    local env=$1 ref=$2 check=${3:-}
     [[ -n $check ]] && command -v "$check" >/dev/null 2>&1 && return 0
-    for p in "${WASM_DEV:+${WASM_DEV}/bin/activate}" "${HOME:-}/opt/$env/bin/activate" "/mnt/$env/bin/activate" "/opt/$env/bin/activate"; do
-        if [[ -n $p && -r $p ]]; then . "$p"; return 0; fi
-    done
-    printf 'Missing %s. Setup:\n  nix build %s -o ~/opt/%s\n' "$env" "$ref" "$env" >&2
+    [[ -n ${WASM_DEV:-} && -r "$WASM_DEV/bin/activate" ]] && { . "$WASM_DEV/bin/activate"; return 0; }
+    [[ -r "$OPT/$env/bin/activate" ]] && { . "$OPT/$env/bin/activate"; return 0; }
+    printf 'Missing %s. Setup:\n  nix build %s -o %s/%s\n' "$env" "$ref" "$OPT" "$env" >&2
     return 1
 }
 has_wasm_target() {
