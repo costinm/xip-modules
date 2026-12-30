@@ -109,14 +109,10 @@ for api in api/*.API.md modules/*/API.md crates/*/API.md; do
     esac
     dest="target/schemas/xip-$name/$version"
     mkdir -p "$dest"
-    proto_args=()
-    if [[ ${1:-} != --schemas-only ]]; then
-        mkdir -p proto
-        proto_args=(--out-proto "proto/$name.proto")
-    fi
+    # Note: proto/*.proto are now hand-authored FVal 1.0 contracts (do not overwrite
+    # them from legacy API.md; scripts/gen.sh is scheduled for Phase 3 replacement).
     "$gen" --api "$api" --rustdoc "$layout" --pointer-width 4 \
         --out-api-cbor "$dest/api.cbor" \
-        "${proto_args[@]}" \
         --out-tools "$dest/tools.json" \
         --out-schema "$dest/schema.json"
     cp "$api" "$dest/API.md"
