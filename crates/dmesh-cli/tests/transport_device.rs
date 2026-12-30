@@ -9,9 +9,10 @@
 //! Opt-in via `XIP_TRANSPORT_DEVICE=/dev/serial/by-id/...` (and optional `XIP_TRANSPORT_IP`).
 //! Never hardcodes any board name, serial path, MAC, or IP address.
 
-use dmesh_cli::{
-    run_dmesh_cli_args,
-    xip_wire::{Event, Reader, XipPort, encode_record, unwrap_answer, wrap_request},
+use uart_codec::host::UartPort;
+use uart_codec::{
+    PortEvent as Event, PortFrameReader as Reader, encode_port_record as encode_record,
+    unwrap_cbor_answer as unwrap_answer, wrap_cbor_request as wrap_request,
 };
 use mux_helper::{
     MuxClientTarget, PPP_MUX_MTU, ProbeDirection, ProbeServiceRequest, TokioMuxConfig,
@@ -19,7 +20,11 @@ use mux_helper::{
 };
 
 mod mux_helper {
-    use dmesh_cli::xip_wire::{Event, PORT_MUX, Reader, XipPort, encode_record};
+    use uart_codec::host::UartPort;
+    use uart_codec::{
+        PORT_MUX, PortEvent as Event, PortFrameReader as Reader,
+        encode_port_record as encode_record,
+    };
     pub use quic_mux::{TokioMux, TokioMuxAcceptor, TokioMuxConfig};
     pub use quic_tools::{
         PROBE_REQUEST_MAX, ProbeDirection, ProbeServiceRequest, StreamProbeResult,
@@ -85,7 +90,7 @@ mod mux_helper {
             return Ok((mux, acc, None));
         }
         if let Some(serial_path) = &target.serial {
-            let mut port = XipPort::open_baud(serial_path, target.baud).map_err(|e| e.to_string())?;
+            let mut port = UartPort::open(serial_path, target.baud).map_err(|e| e.to_string())?;
             let (to_link_tx, mut to_link_rx) = mpsc::channel::<Vec<u8>>(64);
             let (from_link_tx, from_link_rx) = mpsc::channel::<Vec<u8>>(64);
             let (mux, acc) = TokioMux::spawn(true, cfg);
@@ -97,11 +102,11 @@ mod mux_helper {
                 while !stop_flag.load(Ordering::Acquire) {
                     let mut progress = false;
                     while let Ok(frame) = to_link_rx.try_recv() {
-                        port.write_all(&encode_record(PORT_MUX, &frame))
+                        port.write_all_blocking(&encode_record(PORT_MUX, &frame))
                             .map_err(|e| e.to_string())?;
                         progress = true;
                     }
-                    let bytes = port.read().map_err(|e| e.to_string())?;
+                    let bytes = port.read_raw_nonblocking().map_err(|e| e.to_string())?;
                     if !bytes.is_empty() {
                         progress = true;
                         for ev in reader.feed(&bytes) {
@@ -261,17 +266,17 @@ fn serial_native_call(
     let env = ew.finish().ok_or("request envelope too large")?;
     let wire = encode_record(PORT_QUIC, &wrap_request(env));
 
-    let mut port = XipPort::open(serial_path.to_owned()).map_err(|e| e.to_string())?;
-    port.wake()?;
+    let mut port = UartPort::open(serial_path, None).map_err(|e| e.to_string())?;
+    port.wake_blocking().map_err(|e| e.to_string())?;
     let mut reader = Reader::default();
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut next_tx = Instant::now();
     while Instant::now() < deadline {
         if Instant::now() >= next_tx {
-            port.write_all(&wire).map_err(|e| e.to_string())?;
+            port.write_all_blocking(&wire).map_err(|e| e.to_string())?;
             next_tx = Instant::now() + Duration::from_millis(400);
         }
-        let bytes = port.read().map_err(|e| e.to_string())?;
+        let bytes = port.read_raw_nonblocking().map_err(|e| e.to_string())?;
         for ev in reader.feed(&bytes) {
             if let Event::Record(PORT_QUIC, pkt) = ev {
                 let Some(ans_env) = unwrap_answer(&pkt) else {
@@ -461,7 +466,7 @@ impl<P: LinkPoolPacket> SingleStreamCallbacks<P> for QlinkClientCollector {
 enum PacketIo {
     Udp(UdpSocket),
     Serial {
-        port: XipPort,
+        port: UartPort,
         ppp_port: u32,
         reader: Reader,
     },
@@ -476,7 +481,7 @@ impl PacketIo {
     }
 
     fn new_serial(serial_path: &str, ppp_port: u32) -> Self {
-        let port = XipPort::open(serial_path.to_owned()).expect("open serial port");
+        let port = UartPort::open(serial_path, None).expect("open serial port");
         Self::Serial {
             port,
             ppp_port,
@@ -491,7 +496,7 @@ impl PacketIo {
             }
             Self::Serial { port, ppp_port, .. } => {
                 let wire = encode_record(*ppp_port, bytes);
-                port.write_all(&wire).expect("write PPP record");
+                port.write_all_blocking(&wire).expect("write PPP record");
             }
         }
     }
@@ -512,7 +517,7 @@ impl PacketIo {
                 ppp_port,
                 reader,
             } => {
-                if let Ok(bytes) = port.read() {
+                if let Ok(bytes) = port.read_raw_nonblocking() {
                     if !bytes.is_empty() {
                         for ev in reader.feed(&bytes) {
                             if let Event::Record(p, data) = ev {

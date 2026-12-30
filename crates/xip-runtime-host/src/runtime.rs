@@ -501,7 +501,7 @@ impl Runtime {
             Kind::Native(f) => Handler::Native(*f),
             Kind::MappedXip(m) => Handler::MappedXip(m.clone()),
             #[cfg(feature = "wasm")]
-            Kind::Wasm { stem } => {
+            Kind::Wasm { path } => {
                 if state_bytes > WASM_STATE_MAX {
                     return Err(format!("state of {state_bytes} bytes: at most {WASM_STATE_MAX} for a wasm module"));
                 }
@@ -512,8 +512,7 @@ impl Runtime {
                     _ => None,
                 }).collect();
                 let slot = (1..=SLOTS).find(|s| !busy.contains(s)).ok_or_else(|| format!("at most {SLOTS} running wasm modules per runtime"))?;
-                let file = crate::slot_file(stem, slot);
-                let bytes = std::fs::read(&file).map_err(|e| format!("{}: {e} (build one file per slot)", file.display()))?;
+                let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
                 space.load(slot, &bytes)?;
                 let mut regions = sh.wasm_slots.borrow_mut();
                 if regions[slot].is_none() {
@@ -533,7 +532,7 @@ impl Runtime {
         sh.retained.borrow_mut().forget_other_versions(name, version);
         let mut state_objs = Vec::new();
         if state_bytes > 0 {
-            state_objs.push(crate::state::Obj { key: 0, ptr: state_ptr, size: state_bytes, charged: false, fixed: true });
+            state_objs.push(crate::state::Obj { key: 0, ptr: state_ptr, size: state_bytes, fixed: true });
         }
         let ctx = Box::new(Ctx { sh: Rc::as_ptr(sh), id });
         let mut table: Box<Host> = Box::new(unsafe { std::mem::zeroed() });

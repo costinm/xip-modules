@@ -5,7 +5,11 @@
 //! Opt-in via `XIP_TRANSPORT_DEVICE=/dev/serial/by-id/...` (and optional `XIP_TRANSPORT_IP`).
 //! Never hardcodes any board name, serial path, MAC, or IP address.
 
-use dmesh_cli::xip_wire::{Event, Reader, XipPort, encode_record, unwrap_answer, wrap_request};
+use uart_codec::host::UartPort;
+use uart_codec::{
+    PortEvent as Event, PortFrameReader as Reader, encode_port_record as encode_record,
+    unwrap_cbor_answer as unwrap_answer, wrap_cbor_request as wrap_request,
+};
 use quic_tools::{ProbeDirection, ProbeServiceRequest};
 use quic_base::{
     AEAD_TAG_LEN, CryptoError, CryptoProvider, CryptoRole, PUBLIC_KEY_COMPRESSED_LEN,
@@ -143,17 +147,17 @@ fn serial_native_call(
     let env = ew.finish().ok_or("request envelope too large")?;
     let wire = encode_record(PORT_QUIC, &wrap_request(env));
 
-    let mut port = XipPort::open(serial_path.to_owned()).map_err(|e| e.to_string())?;
-    port.wake()?;
+    let mut port = UartPort::open(serial_path, None).map_err(|e| e.to_string())?;
+    port.wake_blocking().map_err(|e| e.to_string())?;
     let mut reader = Reader::default();
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut next_tx = Instant::now();
     while Instant::now() < deadline {
         if Instant::now() >= next_tx {
-            port.write_all(&wire).map_err(|e| e.to_string())?;
+            port.write_all_blocking(&wire).map_err(|e| e.to_string())?;
             next_tx = Instant::now() + Duration::from_millis(400);
         }
-        let bytes = port.read().map_err(|e| e.to_string())?;
+        let bytes = port.read_raw_nonblocking().map_err(|e| e.to_string())?;
         for ev in reader.feed(&bytes) {
             if let Event::Record(PORT_QUIC, pkt) = ev {
                 let Some(ans_env) = unwrap_answer(&pkt) else {
@@ -327,7 +331,7 @@ enum PacketIo {
         rx_buf: Vec<u8>,
     },
     Serial {
-        port: XipPort,
+        port: UartPort,
         ppp_port: u32,
         reader: Reader,
     },
@@ -362,7 +366,7 @@ impl PacketIo {
     }
 
     fn new_serial(serial_path: &str, ppp_port: u32, baud: Option<u32>) -> Self {
-        let port = XipPort::open_baud(serial_path.to_owned(), baud).expect("open serial port");
+        let port = UartPort::open(serial_path, baud).expect("open serial port");
         Self::Serial {
             port,
             ppp_port,
@@ -387,7 +391,7 @@ impl PacketIo {
             }
             Self::Serial { port, ppp_port, .. } => {
                 let wire = encode_record(*ppp_port, bytes);
-                port.write_all(&wire).expect("write PPP record");
+                port.write_all_blocking(&wire).expect("write PPP record");
             }
         }
     }
@@ -436,7 +440,7 @@ impl PacketIo {
                 ppp_port,
                 reader,
             } => {
-                if let Ok(bytes) = port.read() {
+                if let Ok(bytes) = port.read_raw_nonblocking() {
                     if !bytes.is_empty() {
                         for ev in reader.feed(&bytes) {
                             if let Event::Record(p, data) = ev {
@@ -1336,8 +1340,8 @@ fn live_esp32_ppp_high_baud_crypto_bench() {
     impl Drop for RestoreBaud {
         fn drop(&mut self) {
             if self.1 != 115_200 {
-                if let Ok(mut p) = XipPort::open_baud(self.0.clone(), Some(self.1)) {
-                    let _ = p.negotiate_baud(115_200);
+                if let Ok(mut p) = UartPort::open(&self.0, Some(self.1)) {
+                    let _ = p.negotiate_baud_blocking(115_200);
                 }
             }
         }
@@ -1356,10 +1360,10 @@ fn live_esp32_ppp_high_baud_crypto_bench() {
 
     for target_baud in bauds {
         {
-            let mut p = XipPort::open_baud(serial_path.clone(), Some(cur_baud)).expect("open serial");
-            p.wake().expect("wake before baud switch");
-            p.negotiate_baud(target_baud).expect("negotiate baud");
-            assert!(p.try_wake(Duration::from_secs(2)).expect("wake after baud switch"));
+            let mut p = UartPort::open(&serial_path, Some(cur_baud)).expect("open serial");
+            p.wake_blocking().expect("wake before baud switch");
+            p.negotiate_baud_blocking(target_baud).expect("negotiate baud");
+            assert!(p.try_wake_blocking(Duration::from_secs(2)).expect("wake after baud switch"));
             cur_baud = target_baud;
             guard.1 = cur_baud;
         }
@@ -1372,13 +1376,13 @@ fn live_esp32_ppp_high_baud_crypto_bench() {
             ew.begin_tagged().uint(1).uint(component).uint(2).uint(method).uint(3).uint(id).uint(5).raw(fields).end();
             let env = ew.finish().ok_or("envelope too large")?;
             let wire = encode_record(PORT_QUIC, &wrap_request(env));
-            let mut p = XipPort::open_baud(serial_path.clone(), Some(target_baud)).map_err(|e| e.to_string())?;
-            p.wake()?;
+            let mut p = UartPort::open(&serial_path, Some(target_baud)).map_err(|e| e.to_string())?;
+            p.wake_blocking().map_err(|e| e.to_string())?;
             let mut reader = Reader::default();
             let deadline = Instant::now() + Duration::from_secs(5);
-            p.write_all(&wire).map_err(|e| e.to_string())?;
+            p.write_all_blocking(&wire).map_err(|e| e.to_string())?;
             while Instant::now() < deadline {
-                let bytes = p.read().map_err(|e| e.to_string())?;
+                let bytes = p.read_raw_nonblocking().map_err(|e| e.to_string())?;
                 for ev in reader.feed(&bytes) {
                     if let Event::Record(PORT_QUIC, pkt) = ev {
                         if let Some(ans) = unwrap_answer(&pkt) {

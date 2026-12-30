@@ -5,36 +5,29 @@
 # For S3 16 MB it also enables 8 MB octal PSRAM (XIP_PSRAM=0 opts out).
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
-export CARGO_NET_OFFLINE="${CARGO_NET_OFFLINE:-true}"
-export RUSTUP_AUTO_INSTALL=0
-export IDF_COMPONENT_MANAGER=0
 
 TARGET="${XIP_HOST_TARGET:-x86_64-unknown-linux-musl}"
 RELEASE="${CARGO_TARGET_DIR:-target/crates}/$TARGET/release"
 
-if [[ -z ${OPT:-} ]]; then
-    [[ -d ${HOME:-}/opt ]] && OPT="$HOME/opt" || OPT=/opt
-fi
-
 use_env() {
-    local env=$1 ref=$2 check=${3:-}
+    local env=$1 ref=$2 check=${3:-} p
     [[ -n $check ]] && command -v "$check" >/dev/null 2>&1 && return 0
-    [[ -r "$OPT/$env/bin/activate" ]] && { . "$OPT/$env/bin/activate"; return 0; }
-    printf 'Missing %s. Setup:\n  nix build %s -o %s/%s\n' "$env" "$ref" "$OPT" "$env" >&2
+    for p in "${OPT:-}" "${HOME:-}/opt" /opt; do
+        [[ -n $p && -r "$p/$env/bin/activate" ]] && { . "$p/$env/bin/activate"; return 0; }
+    done
+    printf 'Missing %s. Setup:\n  nix build %s -o ~/opt/%s\n' "$env" "$ref" "$env" >&2
     return 1
 }
 
 USAGE='Usage: scripts/build.sh [build|dist|cfs|wasm|host|esp32|esp32s3|esp32c6|all] [PART]'
 
 build() {
-    local locked=(--locked)
     use_env rust-dev "github:costinm/ssh-mesh?dir=devenv#rust-dev" cargo
-    [[ -f .cargo/config.toml ]] && grep -q '^# BEGIN LOCAL DEV OVERRIDE$' .cargo/config.toml 2>/dev/null && locked=()
     CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target/crates}" \
     RUSTFLAGS="${RUSTFLAGS:--C target-feature=+crt-static}" \
     CC_x86_64_unknown_linux_musl="${CC_x86_64_unknown_linux_musl:-musl-gcc}" \
     CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER="${CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER:-musl-gcc}" \
-    cargo build "${locked[@]}" --release --target "$TARGET" \
+    cargo build --release --target "$TARGET" \
         --manifest-path crates/Cargo.toml -p dmesh-cli --bin dmesh-cli -p xip-runtime-host --bin xip-host
 }
 
@@ -56,12 +49,10 @@ cfs() {
 }
 
 build_host() {
-    local locked=(--locked)
-    [[ -f .cargo/config.toml ]] && grep -q '^# BEGIN LOCAL DEV OVERRIDE$' .cargo/config.toml 2>/dev/null && locked=()
     if [[ $1 == all || $1 == cli ]]; then scripts/build-cli.sh; fi
     if [[ $1 == all || $1 == runtime ]]; then
         use_env rust-dev "github:costinm/ssh-mesh?dir=devenv#rust-dev" cargo
-        cargo build "${locked[@]}" --manifest-path crates/xip-runtime-host/Cargo.toml --bin xip-host
+        cargo build --manifest-path crates/xip-runtime-host/Cargo.toml --bin xip-host
     fi
     if [[ $1 == all || $1 == modules ]]; then scripts/build-host-modules.sh; fi
 }
@@ -199,7 +190,7 @@ for cpu in $cpus; do
                 [[ $rc == 0 ]] || exit "$rc"
             fi
             case "$mod" in mod_qlink|mod_mux) ;; *)
-                [[ $part != all ]] || echo "$mod $(python3 -c "import sys; sys.path.insert(0, 'tools'); import mkmod; print(mkmod.read_slots()['$mod'])")" >> "$out/modules.list"
+                [[ $part != all ]] || awk -v m="$mod" '$1 == m { print $1, $2 }' modules/SLOTS >> "$out/modules.list"
                 ;;
             esac
         done

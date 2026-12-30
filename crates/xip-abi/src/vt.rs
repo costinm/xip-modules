@@ -32,8 +32,9 @@ pub(crate) mod shim {
         ($name:ident, $c:expr, $m:expr, ($($a:ident : $t:ty),*)) => {
             unsafe extern "C" fn $name(_ctx: *mut c_void $(, $a: $t)*) -> c_int {
                 #[allow(unused_mut)] let mut v = [0u64; 6];
-                #[allow(unused)] let mut i = 0;
+                #[allow(unused_mut)] let mut i = 0;
                 $( v[i] = Arg::arg($a); i += 1; )*
+                let _ = i;
                 call($c.load(Ordering::Relaxed), $m, v)
             }
         };

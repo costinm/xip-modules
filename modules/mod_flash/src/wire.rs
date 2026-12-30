@@ -108,8 +108,6 @@ pub(crate) const NO_MEMORY: Reject = Reject::new(11, "no-memory");
 pub(crate) const BAD_TABLE: Reject = Reject::new(12, "bad-block-table");
 pub(crate) const BAD_BLOCK: Reject = Reject::new(13, "bad-block");
 pub(crate) const BAD_IMAGE_HASH: Reject = Reject::new(14, "bad-image-hash");
-#[cfg(test)]
-pub(crate) const EXPECTED_FIN: Reject = Reject::new(6, "expected-fin");
 pub(crate) const CRYPTO: Reject = Reject::new(5, "crypto");
 pub(crate) const STATE_WRITE: Reject = Reject::new(5, "state-write");
 pub(crate) const NO_PINNED_KEY: Reject = Reject::new(8, "no-pinned-key");

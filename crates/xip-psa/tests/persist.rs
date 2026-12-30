@@ -1,5 +1,4 @@
 //! Its own test binary: the key is created once per process, so the directory must be set before anything else uses the identity.
-use p256::elliptic_curve::sec1::ToEncodedPoint;
 use xip_psa::*;
 
 #[test]

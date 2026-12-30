@@ -1,3 +1,5 @@
+// aes-gcm 0.10 still depends on generic-array 0.14.
+#![allow(deprecated)]
 use std::hint::black_box;
 use std::time::Instant;
 

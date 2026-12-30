@@ -1,6 +1,8 @@
 //! The runtime's cryptography in pure Rust (RustCrypto), as plain byte functions. The runtimes adapt packets to it (`crypto` and `identity`
 //! tables): modules never see keys, contexts or a crypto library, and the runtime itself (QUIC protection, discovery signatures) calls it
 //! directly. Hash algorithms are the PSA numbers so a C provider (`psa_hash_*`) answers the same calls.
+// aes-gcm 0.10 / p256 0.13 still depend on generic-array 0.14.
+#![allow(deprecated)]
 use aes_gcm::{
     aead::AeadInPlace,
     aes::{

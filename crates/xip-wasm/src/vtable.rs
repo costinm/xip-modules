@@ -11,10 +11,7 @@ use xip_abi::*;
 
 type R<T> = Result<T, i32>;
 
-/// A pointer to one `T` at `addr`, or an array of `n`.
-fn p<T>(c: &Ctx, addr: u64) -> R<*mut T> {
-    pn::<T>(c, addr, 1)
-}
+/// An array of `n` `T` values at `addr`.
 fn pn<T>(c: &Ctx, addr: u64, n: usize) -> R<*mut T> {
     let len = core::mem::size_of::<T>().checked_mul(n).ok_or(ERR_ARG)?;
     let ptr = c.ptr(u32::try_from(addr).map_err(|_| ERR_ARG)?, len).ok_or(ERR_ARG)?;

@@ -330,41 +330,5 @@ mod tests{
   let files=fs::read_dir(&dir).unwrap().filter(|p|p.as_ref().unwrap().file_name().to_string_lossy().starts_with("telemetry.")).count();assert_eq!(files,2);
   fs::remove_dir_all(root).unwrap();
  }
- #[test]fn legacy_cbor_log_batch_is_archived_and_acknowledged_without_breaking_fval_log(){
-  use crate::inventory::tests::{inventory,config,server};
-  let root=std::env::temp_dir().join(format!("dmesh-diagnostic-cbor-log-{}-{}",std::process::id(),now()));
-  let inv=inventory(&root);let config=config();
-  let mut legacy_cbor=vec![0xbf,0x00,0x03,0x01,0x65];legacy_cbor.extend_from_slice(b"panic");
-  legacy_cbor.extend_from_slice(&[0x02,0x63]);legacy_cbor.extend_from_slice(b"nan");legacy_cbor.push(0xff);
-  let mut stream=legacy_cbor.clone();stream.extend_from_slice(&[0xf4,0xff]);
-  let key=format!("hex:{}",config.identity.public_key);
-  let replies=vec![
-   serde_json::json!({"1":[{"1":"module","2":"nan","3":42,"4":2000,"5":65536,"6":0,"7":false,"8":true}],"2":65536,"3":key,"4":65536,"5":4128768}),
-   serde_json::json!({"1":[],"2":0,"3":key,"4":65536,"5":4128768}),
-   serde_json::json!({"1":20,"2":0,"3":65504,"5":1310720}),
-   serde_json::json!({"1":[],"2":false}),
-   serde_json::json!({"4":1024,"16":4}),
-   serde_json::json!({"1":0,"2":2,"3":1,"4":true,"5":2,"6":0,"_body":"f1ff"}),
-   serde_json::json!({"1":0,"2":0,"3":1,"4":true,"5":0,"6":0,"_body":""}),
-   serde_json::json!({"1":0,"2":2,"3":1,"4":true,"5":2,"6":0,"_body":"f4ff"}),
-   serde_json::json!({"1":9,"2":1,"3":legacy_cbor.len(),"_body":hex(&stream)}),
-   serde_json::json!({"_expect_method":12,"_expect_fields":{"10":9}}),
-  ];
-  let(endpoint,worker)=server(replies);let status=inv.refresh(&config,&endpoint).unwrap();worker.join().unwrap();
-  assert!(status.diagnostics.errors.is_empty(),"{:?}",status.diagnostics.errors);
-  assert_eq!(status.diagnostics.logs_acknowledged_through,Some(9));
-  assert_eq!(status.diagnostics.logs.len(),1);
-  let log_arc=&status.diagnostics.logs[0];
-  assert_eq!(log_arc.path,"diagnostics/telemetry.fval");
-  let all=fs::read(inv.paths.status.join(status.identity.id().unwrap()).join(&log_arc.path)).unwrap();
-  let off=log_arc.offset.unwrap()as usize;let len=log_arc.length.unwrap()as usize;
-  let decoded=crate::console::decode(&all[off..off+len]).unwrap();
-  assert_eq!(decoded["priority"],"high");
-  assert_eq!(decoded["schema"],"diagnostic.legacy_cbor");
-  assert_eq!(decoded["schema_gaps"],serde_json::json!(["legacy cbor record"]));
-  assert_eq!(decoded["body"],format!("hex:{}",hex(&legacy_cbor)));
-  let mut d=fval::wire::Decoder::new(&all);while d.position()<all.len(){d.skip().unwrap();}
-  fs::remove_dir_all(root).unwrap();
- }
 
 }

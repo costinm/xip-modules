@@ -12,7 +12,6 @@ default = []
 [dependencies]
 anyhow = "1.0"
 dmesh-discovery = { workspace = true, features = ["tokio"] }
-dmesh-rawnan = { workspace = true }
 glob = "0.3"
 quic-base = { workspace = true }
 quic-link = { workspace = true, features = ["mux"] }
@@ -29,12 +28,13 @@ tracing = "0.1"
 serde = { version = "1.0", features = ["derive"] }
 uart-codec = { workspace = true, features = ["host"] }
 mesh = { workspace = true }
-fval = { workspace = true, features = ["alloc", "cbor"] }
+fval = { workspace = true, features = ["alloc"] }
 frpc = { workspace = true }
 serde_json = "1.0"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 
 [dev-dependencies]
+dmesh-rawnan = { workspace = true }
 quic-base = { workspace = true }
 xip-abi = { path = "../xip-abi" }
 tokio = { version = "1", features = ["time"] }

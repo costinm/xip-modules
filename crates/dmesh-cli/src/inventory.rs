@@ -1497,11 +1497,6 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
                 else {inventory.reconcile(&c,&endpoint,command=="reconcile"&&args.iter().any(|a|a=="--apply"))?}
             }
         },
-        "provision"=>{
-            let (_,c)=inventory.resolve(args.get(1).ok_or("devices provision DEVICE --serial=/dev/serial/by-id/...")?)?;
-            let serial=option(args,"serial").filter(|s|s.starts_with("/dev/")).ok_or("USB provisioning requires --serial=/dev/...")?;
-            provision_usb(&inventory,&c,serial)?;serde_json::json!({"provisioned":c.identity.vip6})
-        },
         "baud" | "set-baud" => {
             let target = args.get(1).ok_or("devices baud DEVICE RATE|default")?;
             let raw = args.get(2).ok_or("devices baud DEVICE RATE|default")?;
@@ -1517,75 +1512,12 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
                 inventory.set_uart_baud(target, baud)?;
             serde_json::json!({"config":config,"uart_baud":uart_baud,"effective_uart_baud":effective_uart_baud})
         }
-        _=>return Err("devices paths|list|adopt|show|baud|bump|refresh|sample|plan|reconcile|compact|key-init|provision (also check|sync)".into()),
+        _=>return Err("devices paths|list|adopt|show|baud|bump|refresh|sample|plan|reconcile|compact|key-init (also check|sync)".into()),
     };
     println!(
         "{}",
         serde_json::to_string_pretty(&output).map_err(|e| e.to_string())?
     );
-    Ok(())
-}
-fn provision_usb(inventory: &Inventory, c: &Intended, serial: &str) -> Result<(), String> {
-    use dmesh_discovery::provision;
-    use frpc::envelope as tagged;
-    use std::time::Duration;
-    let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
-    let mut request = [0; 256];
-    let id = now() | 1;
-    let n = announce::encode_discovery_request(id, &mut request)
-        .ok_or("encode signed identity request")?;
-    let response = rt
-        .block_on(crate::node_client::request_uart(
-            serial,
-            None,
-            &request[..n],
-            Duration::from_secs(10),
-        ))?
-        .bytes;
-    let record = tagged::decode(&response).ok_or("invalid USB discovery response")?;
-    if record.id != Some(id) {
-        return Err("USB discovery response ID mismatch".into());
-    }
-    let a = announce::decode_record(record).ok_or("invalid USB discovery response")?;
-    let observed = DeviceRecord::from_announce(&a, &response, None).ok_or("USB identity is not signed")?;
-    if Identity::from_record(&observed)?.id()? != c.identity.id()? {
-        return Err("USB device identity differs from intended device".into());
-    }
-    let key = ControlKey::load_or_create(&inventory.paths.key)?;
-    let secret = key.device_secret(&c.identity)?;
-    let root = key.public_key();
-    let name = c
-        .identity
-        .name
-        .as_deref()
-        .ok_or("intended device needs a name for provisioning")?;
-    let n = provision::encode_install(
-        id,
-        provision::Install {
-            name,
-            root_public_key: &root,
-            secret: &secret,
-        },
-        &mut request,
-    )
-    .ok_or("invalid provisioning fields")?;
-    let response = rt
-        .block_on(crate::node_client::request_uart(
-            serial,
-            None,
-            &request[..n],
-            Duration::from_secs(10),
-        ))?
-        .bytes;
-    let record = tagged::decode(&response).ok_or("invalid provisioning response")?;
-    if record.component != Some(tagged::Name::Tag(provision::COMPONENT))
-        || record.method != Some(tagged::Name::Tag(provision::INSTALL))
-        || record.id != Some(id)
-        || record.error.is_some()
-        || record.result != Some(&[0xf5])
-    {
-        return Err("device did not confirm durable provisioning".into());
-    }
     Ok(())
 }
 

@@ -237,7 +237,7 @@ fn a_short_press_is_classified_on_release() {
 fn long_and_double_presses() {
     let mut rig = Rig::new(0);
     rig.call(M_BUTTON, 0, &[], true);
-    let mut press = |rig: &mut Rig, at: u64, held: u64| {
+    let press = |rig: &mut Rig, at: u64, held: u64| {
         rig.world.borrow_mut().now = at;
         rig.call(M_BUTTON_IRQ, 0, &[], false);
         rig.world.borrow_mut().now = at + held;

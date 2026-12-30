@@ -28,6 +28,7 @@ path = "src/main.rs"
 
 [dev-dependencies]
 dmesh-cli = { path = "../dmesh-cli" }
+uart-codec = { workspace = true, features = ["host"] }
 quic-base = { workspace = true }
 quic-link = { workspace = true }
 quic-mux = { workspace = true, features = ["tokio"] }

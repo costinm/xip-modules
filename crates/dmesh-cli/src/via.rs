@@ -1,5 +1,6 @@
 //! Explicit circuit transport. This never creates forwarding rules.
-use crate::xip_wire::{encode_record, Event, Reader, XipPort};
+use uart_codec::host::UartPort;
+use uart_codec::{PortEvent as Event, PortFrameReader as Reader, encode_port_record as encode_record};
 use quic_base::{LazyPacket, LazyPool, PacketPool, PoolPacket};
 use quic_link::circuit::{ViaSpec, circuit_cid_len};
 use quic_link::{
@@ -74,8 +75,8 @@ impl Via {
                     baud.or(p.uart_baud),
                 )
             };
-            let mut port = XipPort::open_ensuring_baud(path, baud)?;
-            port.wake()?;
+            let mut port = UartPort::open_ensuring_baud(&path, baud).map_err(|e| e.to_string())?;
+            port.wake_blocking().map_err(|e| e.to_string())?;
             Ok(Io::Uart(port, Reader::default()))
         }
     }
@@ -146,7 +147,7 @@ pub(crate) fn circuit_profile(io: &Io, peer_cid: ConnectionId) -> LinkProfile {
 }
 pub(crate) enum Io {
     Udp(std::net::UdpSocket),
-    Uart(XipPort, Reader),
+    Uart(UartPort, Reader),
 }
 impl Io {
     fn send(&mut self, header: &[u8], body: &[u8]) -> std::io::Result<()> {
@@ -180,7 +181,7 @@ impl Io {
             Self::Uart(port, _) => {
                 let mut packet = header.to_vec();
                 packet.extend(body);
-                port.write_all(&encode_record(247, &packet))
+                port.write_all_blocking(&encode_record(247, &packet))
             }
         }
     }
@@ -214,7 +215,7 @@ impl Io {
                 Ok(true)
             }
             Self::Uart(port, r) => {
-                let bytes = port.read()?;
+                let bytes = port.read_raw_nonblocking()?;
                 let progress = !bytes.is_empty();
                 for event in r.feed(&bytes) {
                     if let Event::Record(247 | 244, bytes) = event
@@ -251,7 +252,7 @@ impl Io {
                 }
             }
             Self::Uart(port, r) => {
-                for event in r.feed(&port.read()?) {
+                for event in r.feed(&port.read_raw_nonblocking()?) {
                     if let Event::Record(247 | 244, b) = event {
                         return Ok(Some(b));
                     }
@@ -355,7 +356,7 @@ mod tests {
         .unwrap()
         .to_string_lossy()
         .into_owned();
-        let port = XipPort::open_baud(path, Some(115_200)).unwrap();
+        let port = UartPort::open(&path, Some(115_200)).unwrap();
         let uart_io = Io::Uart(port, Reader::default());
         let udp_socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let udp_io = Io::Udp(udp_socket);

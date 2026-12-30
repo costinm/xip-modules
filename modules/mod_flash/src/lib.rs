@@ -9,6 +9,7 @@ use core::ptr;
 #[cfg(any(target_arch = "riscv32", target_arch = "xtensa"))]
 mod rtc;
 mod state;
+#[cfg(test)]
 mod extents;
 mod store;
 mod files;
@@ -331,6 +332,7 @@ fn for_module_status(hw: Hw, mut f: impl FnMut(&[u8], u64, bool, Option<u64>, Op
 /// The explicit request of `start flash [REQUEST]` overrides NV for this activation:
 /// `strict` = signed by the pinned key; `unsigned` = signatures are not checked; 130 hex digits = a public key (uncompressed
 /// P-256 point) accepted instead of the pinned key. For development.
+#[cfg(any(test, feature = "legacy-upload"))]
 fn parse_auth(request: &[u8]) -> Auth {
     if request == b"unsigned" {
         return Auth::Unsigned;
@@ -350,6 +352,7 @@ fn parse_auth(request: &[u8]) -> Auth {
 }
 /// Read policy only at activation. Missing/unsupported/invalid NV fails closed;
 /// an explicit `strict` request can override a persistent development setting.
+#[cfg(any(test, feature = "legacy-upload"))]
 fn start_auth(hw: Hw, request: &[u8]) -> Auth {
     if !request.is_empty() {
         return parse_auth(request);

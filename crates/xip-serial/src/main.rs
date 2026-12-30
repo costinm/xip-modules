@@ -1,4 +1,4 @@
-//! Standalone out-of-band ESP32 serial utility and UDS `.sock.cbor` bridge
+//! Standalone out-of-band ESP32 serial utility and UDS `.sock.fval` bridge
 //! for `mesh`.
 
 use std::path::PathBuf;
@@ -67,12 +67,12 @@ enum Command {
         #[arg(long)]
         from: Option<u32>,
     },
-    /// Serve a `.sock.cbor` UDS bridge so `mesh <SOCKET> <METHOD>` can talk to the serial port.
+    /// Serve a `.sock.fval` UDS bridge so `mesh <SOCKET> <METHOD>` can talk to the serial port.
     Serve {
         /// Serial device path to bridge.
         port: String,
-        /// Unix socket path to bind (`.sock.cbor` for SEQPACKET, or `.sock` for STREAM).
-        #[arg(long, default_value = "/run/mesh/xip-serial/mesh.sock.cbor")]
+        /// Unix socket path to bind (`.sock.fval` for SEQPACKET, or `.sock` for STREAM).
+        #[arg(long, default_value = "/run/mesh/xip-serial/mesh.sock.fval")]
         socket: PathBuf,
         /// Optional physical UART baud rate.
         #[arg(long)]

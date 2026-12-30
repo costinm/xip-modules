@@ -5,7 +5,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-WASM_DEV="${WASM_DEV:-$HOME/opt/wasm-dev}"
+WASM_DEV="${WASM_DEV:-${OPT:-$HOME/opt}/wasm-dev}"
 RUSTC_NIGHTLY="$WASM_DEV/bin/rustc"
 CARGO_NIGHTLY="$WASM_DEV/bin/cargo"
 VENDOR_DIR="$WASM_DEV/lib/rustlib/src/rust/library/vendor"
@@ -39,8 +39,6 @@ fi
     fi
 } > "$OVERRIDE_CFG"
 
-export CARGO_NET_OFFLINE="${CARGO_NET_OFFLINE:-true}"
-export RUSTUP_AUTO_INSTALL=0
 export RUSTC="$RUSTC_NIGHTLY"
 export CARGO_TARGET_DIR="$TARGET_DIR"
 

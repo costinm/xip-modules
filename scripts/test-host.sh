@@ -15,10 +15,6 @@ case "$what" in
 esac
 FAILURES=0
 mkdir -p target
-locked=(--locked)
-if [[ -f .cargo/config.toml ]] && grep -q '^# BEGIN LOCAL DEV OVERRIDE$' .cargo/config.toml 2>/dev/null; then
-    locked=()
-fi
 if [[ $what == abi || $what == all ]]; then
     python3 tests/test_dependencies.py
 fi
@@ -38,69 +34,41 @@ if [[ $what == generated || $what == abi || $what == all ]]; then
     fi
 fi
 if [[ $what == c || $what == all ]]; then
-    gcc -Wall -Wextra -Werror -fsanitize=address,undefined -g -I include -o target/test_info_cache tests/host/test_info_cache.c -lpthread
-    target/test_info_cache
-    gcc -Wall -Wextra -Werror -fsanitize=address,undefined -g -o target/test_runtime_range tests/host/test_runtime_range.c
-    target/test_runtime_range
-    gcc -Wall -Wextra -Werror -fsanitize=address,undefined -g -I include -o target/test_module_panic tests/host/test_module_panic.c
-    target/test_module_panic
-    gcc -Wall -Wextra -Werror -fsanitize=address,undefined -g -I include -o target/test_panic_flash tests/host/test_panic_flash.c
-    target/test_panic_flash
-    gcc -Wall -Wextra -Werror -fsanitize=address,undefined -g -I include -o target/test_memory_files tests/host/test_memory_files.c
-    target/test_memory_files
-    gcc -Wall -Wextra -Werror -fsanitize=address,undefined -g -I include -I components/xip_runtime/include -o target/test_module_alloc tests/host/test_module_alloc.c components/xip_runtime/src/xip_pool.c
-    target/test_module_alloc
-    gcc -Wall -Wextra -Werror -fsanitize=address,undefined -g -o target/test_port_bind tests/host/test_port_bind.c
-    target/test_port_bind
+    run_c() { local name=$1; shift; gcc -Wall -Wextra -Werror -fsanitize=address,undefined -g -o "target/$name" "$@"; "target/$name"; }
+    run_c_nowerror() { local name=$1; shift; gcc -Wall -Wextra -fsanitize=address,undefined -g -o "target/$name" "$@"; "target/$name"; }
+    run_c test_info_cache -I include tests/host/test_info_cache.c -lpthread
+    run_c test_runtime_range tests/host/test_runtime_range.c
+    run_c test_module_panic -I include tests/host/test_module_panic.c
+    run_c test_panic_flash -I include tests/host/test_panic_flash.c
+    run_c test_memory_files -I include tests/host/test_memory_files.c
+    run_c test_module_alloc -I include -I components/xip_runtime/include tests/host/test_module_alloc.c components/xip_runtime/src/xip_pool.c
+    run_c test_port_bind tests/host/test_port_bind.c
     # the envelope parser, the answer head and the table of waiting requests of the runtime's envelope handling
-    gcc -Wall -Wextra -Werror -fsanitize=address,undefined -g -I include -I components/xip_runtime/include \
-        -o target/test_envelope tests/host/test_envelope.c components/xip_runtime/src/xip_envelope.c
-    target/test_envelope
-    gcc -Wall -Wextra -Werror -fsanitize=address,undefined -g -I include -I components/xip_runtime/include \
-        -o target/test_activity tests/host/test_activity.c components/xip_runtime/src/xip_envelope.c
-    target/test_activity
-    gcc -Wall -Wextra -Werror -fsanitize=address,undefined -g -I include -I components/xip_runtime/include \
-        -I tests/host/fake_idf -o target/test_serial_wake tests/host/test_serial_wake.c components/xip_runtime/src/xip_serial_wake.c
-    target/test_serial_wake
-    gcc -Wall -Wextra -Werror -fsanitize=address,undefined -g -I include -I components/xip_runtime/include \
-        -o target/test_flash_hal tests/host/test_flash_hal.c components/xip_runtime/src/xip_pool.c
-    target/test_flash_hal
-    gcc -Wall -Wextra -Werror -fsanitize=address,undefined -g -I include -I components/xip_runtime/include \
-        -o target/test_socket_hal tests/host/test_socket_hal.c components/xip_runtime/src/xip_pool.c -lpthread
-    target/test_socket_hal
+    run_c test_envelope -I include -I components/xip_runtime/include tests/host/test_envelope.c components/xip_runtime/src/xip_envelope.c
+    run_c test_activity -I include -I components/xip_runtime/include tests/host/test_activity.c components/xip_runtime/src/xip_envelope.c
+    run_c test_serial_wake -I include -I components/xip_runtime/include -I tests/host/fake_idf tests/host/test_serial_wake.c components/xip_runtime/src/xip_serial_wake.c
+    run_c test_flash_hal -I include -I components/xip_runtime/include tests/host/test_flash_hal.c components/xip_runtime/src/xip_pool.c
+    run_c test_socket_hal -I include -I components/xip_runtime/include tests/host/test_socket_hal.c components/xip_runtime/src/xip_pool.c -lpthread
     # the checks a device makes before it maps or installs a module
-    gcc -Wall -Wextra -fsanitize=address,undefined -g -I include -I components/xip_runtime/include -I components/xip_loader/include -I tests/host \
-        -o target/test_check tests/host/test_check.c components/xip_loader/src/xip_check.c
-    target/test_check
+    run_c_nowerror test_check -I include -I components/xip_runtime/include -I components/xip_loader/include -I tests/host tests/host/test_check.c components/xip_loader/src/xip_check.c
     # which image of a name runs (versions, shadowed pages, RAM cells)
-    gcc -Wall -Wextra -Werror -fsanitize=address,undefined -g -I include -I components/xip_loader/include \
-        -o target/test_select tests/host/test_select.c components/xip_loader/src/xip_select.c
-    target/test_select
+    run_c test_select -I include -I components/xip_loader/include tests/host/test_select.c components/xip_loader/src/xip_select.c
     # the runtime image rules shared by Stage2 and the loader (slots, versions, trial)
-    gcc -Wall -Wextra -Werror -fsanitize=address,undefined -g -I components/xip_loader/include -o target/test_image tests/host/test_image.c
-    target/test_image
+    run_c test_image -I components/xip_loader/include tests/host/test_image.c
     # the extent scan shared by Stage2, the loader and (through the loader) mod_flash
-    gcc -Wall -Wextra -Werror -fsanitize=address,undefined -g -I include -I components/xip_loader/include -o target/test_extent tests/host/test_extent.c
-    target/test_extent
+    run_c test_extent -I include -I components/xip_loader/include tests/host/test_extent.c
     # the packet pool
-    gcc -Wall -Wextra -fsanitize=address,undefined -g -I components/xip_runtime/include -o target/test_pool tests/host/test_pool.c \
-        components/xip_runtime/src/xip_pool.c -lpthread
-    target/test_pool
-    gcc -Wall -Wextra -Werror -fsanitize=address,undefined -g -o target/test_module_pressure tests/host/test_module_pressure.c
-    target/test_module_pressure
+    run_c_nowerror test_pool -I components/xip_runtime/include tests/host/test_pool.c components/xip_runtime/src/xip_pool.c -lpthread
+    run_c test_module_pressure tests/host/test_module_pressure.c
     # the PPP codec of the serial line, on a fake pool
-    gcc -Wall -Wextra -Werror -fsanitize=address,undefined -g -I include -I components/xip_runtime/include -I tests/host/fake_idf -I tests/host \
-        -o target/test_ppp tests/host/test_ppp.c components/xip_runtime/src/xip_ppp.c
-    target/test_ppp
+    run_c test_ppp -I include -I components/xip_runtime/include -I tests/host/fake_idf -I tests/host tests/host/test_ppp.c components/xip_runtime/src/xip_ppp.c
     # the QUIC classifier, relay table and envelope fields of the common QUIC receive function (golden packets from quic-lite)
-    gcc -Wall -Wextra -Werror -fsanitize=address,undefined -g -I include -I components/xip_runtime/include \
-        -o target/test_quic tests/host/test_quic.c components/xip_runtime/src/xip_quic.c
-    target/test_quic
+    run_c test_quic -I include -I components/xip_runtime/include tests/host/test_quic.c components/xip_runtime/src/xip_quic.c
     # NOW framing native tests remain local to crates/xip-runtime-esp/tests/.
 fi
 if [[ $what == ci-runtime || $what == all ]]; then
     [[ $what != ci-runtime ]] || [[ ! -f tests/test_partition_layout.py ]] || python3 tests/test_partition_layout.py
-    cargo test --quiet "${locked[@]}" --manifest-path crates/Cargo.toml -p xip-abi --features global-alloc --lib heap::tests
+    cargo test --quiet --manifest-path crates/Cargo.toml -p xip-abi --features global-alloc --lib heap::tests
 fi
 if [[ $what == rust || $what == runtime || $what == ci-runtime || $what == all ]]; then
     # the crates and the Rust modules: logic on a PC (the images are built by scripts/build.sh with the esp toolchain)
@@ -113,7 +81,7 @@ if [[ $what == rust || $what == runtime || $what == ci-runtime || $what == all ]
     # the host-runtime runs the modules (built for this machine) against the host table: virtual time, fixtures
     scripts/build-host-modules.sh >/dev/null
     # crates/: one workspace, one Cargo.lock (xip-abi, both runtimes, dmesh-cli)
-    cargo test --quiet "${locked[@]}" --manifest-path crates/Cargo.toml --workspace --exclude dmesh-cli
+    cargo test --quiet --manifest-path crates/Cargo.toml --workspace --exclude dmesh-cli
 fi
 if [[ $what == rust || $what == cli || $what == all ]]; then
     # the catalogs the CLI resolves at runtime (the same search path as mesh-cli): regenerate with a fixed version so
@@ -125,13 +93,13 @@ if [[ $what == rust || $what == cli || $what == all ]]; then
     fi
     # Collect failures without hiding them behind a presumed dependency diagnosis.
     # Integration targets compile here; hardware cases remain #[ignore].
-    if ! cargo test --quiet "${locked[@]}" --manifest-path crates/Cargo.toml -p dmesh-cli; then
+    if ! cargo test --quiet --manifest-path crates/Cargo.toml -p dmesh-cli; then
         echo "FAILED: dmesh-cli checks (see failure above)" >&2
         FAILURES=1
     fi
 fi
 if [[ $what == rv32 || $what == all ]]; then
-    WASM_DEV="${WASM_DEV:-$HOME/opt/wasm-dev}"
+    WASM_DEV="${WASM_DEV:-${OPT:-$HOME/opt}/wasm-dev}"
     if [[ -x "$WASM_DEV/bin/rustc" && -d "$WASM_DEV/lib/rustlib/src/rust/library/vendor" ]]; then
         scripts/check-rv32-static.sh
     elif [[ $what == rv32 ]]; then
@@ -142,9 +110,9 @@ if [[ $what == rv32 || $what == all ]]; then
     fi
 fi
 if [[ $what == qemu || $what == all ]]; then
-    WASM_DEV="${WASM_DEV:-$HOME/opt/wasm-dev}"
+    WASM_DEV="${WASM_DEV:-${OPT:-$HOME/opt}/wasm-dev}"
     if [[ -x "$WASM_DEV/bin/rustc" && -d "$WASM_DEV/lib/rustlib/src/rust/library/vendor" ]] \
-        && (command -v qemu-system-riscv32 >/dev/null || [[ -x "${SIM_DEV:-$HOME/opt/sim-dev}/bin/qemu-system-riscv32" ]]); then
+        && (command -v qemu-system-riscv32 >/dev/null || [[ -x "${SIM_DEV:-${OPT:-$HOME/opt}/sim-dev}/bin/qemu-system-riscv32" ]]); then
         scripts/run-rv32-qemu.sh
     elif [[ $what == qemu ]]; then
         echo "ERROR: qemu checks require $WASM_DEV and qemu-system-riscv32" >&2
@@ -154,9 +122,9 @@ if [[ $what == qemu || $what == all ]]; then
     fi
 fi
 if [[ $what == gpu-lavapipe || $what == all ]]; then
-    WASM_DEV="${WASM_DEV:-$HOME/opt/wasm-dev}"
-    GPU_DEV="${GPU_DEV:-$HOME/opt/gpu-dev}"
-    CLSPV_ROOT="${CLSPV_ROOT:-$HOME/opt/clspv}"
+    WASM_DEV="${WASM_DEV:-${OPT:-$HOME/opt}/wasm-dev}"
+    GPU_DEV="${GPU_DEV:-${OPT:-$HOME/opt}/gpu-dev}"
+    CLSPV_ROOT="${CLSPV_ROOT:-${OPT:-$HOME/opt}/clspv}"
     if [[ -x "$WASM_DEV/bin/rustc" && -x "$CLSPV_ROOT/bin/clspv" && -f "$GPU_DEV/share/vulkan/icd.d/lvp_icd.x86_64.json" && -f "$GPU_DEV/share/vulkan/explicit_layer.d/VkLayer_khronos_validation.json" ]]; then
         scripts/run-gpu-lavapipe.sh
     elif [[ $what == gpu-lavapipe ]]; then

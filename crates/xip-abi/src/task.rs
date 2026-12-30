@@ -98,12 +98,19 @@ impl<T> SharedRef<T> {
     unsafe fn increment_strong_count(p: *mut RefInner<T>) {
         // Forgotten clones consume no additional memory. Refuse the increment
         // before overflow even if panic is caught repeatedly by a host caller.
-        let incremented = (*p)
-            .refs
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |refs| {
-                (refs < isize::MAX as usize).then(|| refs + 1)
-            });
-        assert!(incremented.is_ok(), "task reference count overflow");
+        let mut refs = (*p).refs.load(Ordering::Relaxed);
+        loop {
+            assert!(refs < isize::MAX as usize, "task reference count overflow");
+            match (*p).refs.compare_exchange_weak(
+                refs,
+                refs + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return,
+                Err(cur) => refs = cur,
+            }
+        }
     }
 }
 impl<T> Clone for SharedRef<T> {

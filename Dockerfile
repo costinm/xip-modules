@@ -72,9 +72,9 @@ WORKDIR /src
 FROM build-env AS build
 COPY . /src
 RUN bash -c '. "$IDF_PATH/export.sh" >/dev/null 2>&1 && \
-    CARGO_NET_OFFLINE=false XIP_RUNTIME_VERSION=1 scripts/build.sh esp32 && \
-    CARGO_NET_OFFLINE=false XIP_RUNTIME_VERSION=1 scripts/build.sh esp32s3 && \
-    CARGO_NET_OFFLINE=false XIP_RUNTIME_VERSION=1 scripts/build.sh esp32c6'
+    XIP_RUNTIME_VERSION=1 scripts/build.sh esp32 && \
+    XIP_RUNTIME_VERSION=1 scripts/build.sh esp32s3 && \
+    XIP_RUNTIME_VERSION=1 scripts/build.sh esp32c6'
 
 FROM scratch AS bin
 COPY --from=host-build /src/target/ci-host/x86_64-unknown-linux-musl/release/dmesh-cli /bin/dmesh-cli

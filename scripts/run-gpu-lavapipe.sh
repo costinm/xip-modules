@@ -5,9 +5,9 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-WASM_DEV="${WASM_DEV:-$HOME/opt/wasm-dev}"
-GPU_DEV="${GPU_DEV:-$HOME/opt/gpu-dev}"
-CLSPV_ROOT="${CLSPV_ROOT:-$HOME/opt/clspv}"
+WASM_DEV="${WASM_DEV:-${OPT:-$HOME/opt}/wasm-dev}"
+GPU_DEV="${GPU_DEV:-${OPT:-$HOME/opt}/gpu-dev}"
+CLSPV_ROOT="${CLSPV_ROOT:-${OPT:-$HOME/opt}/clspv}"
 RUSTC_NIGHTLY="$WASM_DEV/bin/rustc"
 CARGO_NIGHTLY="$WASM_DEV/bin/cargo"
 VENDOR_DIR="$WASM_DEV/lib/rustlib/src/rust/library/vendor"
@@ -59,8 +59,6 @@ build_ir_crate() {
     local manifest="$1"
     local opt_level="$2"
     local rf="-Zunstable-options -Cpanic=immediate-abort --emit=llvm-ir -C opt-level=$opt_level -C lto=fat -C codegen-units=1 -C llvm-args=-vectorize-loops=false -C llvm-args=-vectorize-slp=false"
-    CARGO_NET_OFFLINE="${CARGO_NET_OFFLINE:-true}" \
-    RUSTUP_AUTO_INSTALL=0 \
     RUSTC="$RUSTC_NIGHTLY" \
     CARGO_TARGET_DIR="$TDIR" \
     RUSTFLAGS="$rf" \
@@ -122,12 +120,8 @@ python3 "$ROOT/tools/gpu/build_gpu_mod.py" \
     --allow-1hop-self 8encoding15map_find_scalar
 
 echo "=== Building host Vulkan harness (xip-gpu-probe) ==="
-locked=(--locked)
-if [[ -f "$ROOT/.cargo/config.toml" ]] && grep -q '^# BEGIN LOCAL DEV OVERRIDE$' "$ROOT/.cargo/config.toml" 2>/dev/null; then
-    locked=()
-fi
-cargo test --quiet "${locked[@]}" --manifest-path "$ROOT/crates/Cargo.toml" -p xip-runtime-gpu
-cargo build --quiet "${locked[@]}" --manifest-path "$ROOT/crates/Cargo.toml" -p xip-runtime-gpu --bin xip-gpu-probe --release
+cargo test --quiet --manifest-path "$ROOT/crates/Cargo.toml" -p xip-runtime-gpu
+cargo build --quiet --manifest-path "$ROOT/crates/Cargo.toml" -p xip-runtime-gpu --bin xip-gpu-probe --release
 PROBE_BIN="$ROOT/crates/target/release/xip-gpu-probe"
 
 echo "=== Running Vulkan tests under process-scoped Mesa Lavapipe + VK_LAYER_KHRONOS_validation ==="

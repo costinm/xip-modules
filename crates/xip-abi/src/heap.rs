@@ -105,6 +105,7 @@ mod context {
     static HOST: AtomicUsize = AtomicUsize::new(0);
     pub unsafe fn get() -> usize { HOST.load(Ordering::SeqCst) }
     pub unsafe fn swap(new: usize) -> usize { HOST.swap(new, Ordering::SeqCst) }
+    #[allow(dead_code)]
     pub unsafe fn native() -> usize { 0 }
 }
 

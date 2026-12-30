@@ -1,5 +1,10 @@
-//! Native module PPP control. Names are parsed on the host; only CBOR crosses UART.
-use crate::xip_wire::{Event, PORT_QUIC, PORT_NAN_REPORT, Reader, XipPort, encode_record, unwrap_answer, wrap_request};
+//! Native module PPP control. Names are parsed on the host; only FVal2 crosses UART.
+use uart_codec::host::UartPort;
+use uart_codec::{
+    PORT_NAN_REPORT, PORT_QUIC, PortEvent as Event, PortFrameReader as Reader,
+    encode_port_record as encode_record, unwrap_cbor_answer as unwrap_answer,
+    wrap_cbor_request as wrap_request,
+};
 use mesh::tagged::TaggedSchema;
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
@@ -339,11 +344,11 @@ pub(crate) fn report(bytes: &[u8]) -> Result<Value, String> {
     }
     Ok(Value::Object(out))
 }
-fn watch(owner: &mut XipPort, duration: Option<Duration>) -> Result<(),String> {
+fn watch(owner: &mut UartPort, duration: Option<Duration>) -> Result<(),String> {
     let mut reader=Reader::default();
     let until=duration.map(|d|Instant::now()+d);
     while until.is_none_or(|deadline|Instant::now()<deadline) {
-        let bytes=owner.read().map_err(|e|e.to_string())?;
+        let bytes=owner.read_raw_nonblocking().map_err(|e|e.to_string())?;
         for event in reader.feed(&bytes) {
             match event {
                 Event::Record(1,data)=>{if let Ok(value)=diagnostic(&data){println!("{value}");}},
@@ -396,12 +401,12 @@ pub(crate) fn run_native(arguments: &[String]) -> Result<(),String> {
     // Encode/validate before touching the physical port.
     let req=if waking || watching {None} else {Some(request(&words,crate::client::fresh_request_id())?)};
     let mut owner = if watching {
-        XipPort::open_baud(&path, baud).map_err(|e| e.to_string())?
+        UartPort::open(&path, baud).map_err(|e| e.to_string())?
     } else {
-        XipPort::open_ensuring_baud(&path, baud)?
+        UartPort::open_ensuring_baud(&path, baud).map_err(|e| e.to_string())?
     };
     if watching {return watch(&mut owner,None);}
-    owner.wake()?;
+    owner.wake_blocking().map_err(|e| e.to_string())?;
     let Some(req)=req else {println!("{}",json!({"awake":true}));return Ok(());};
     run_request(&mut owner,PORT_QUIC,&req,Duration::from_secs(6),&path)
 }
@@ -421,20 +426,21 @@ fn run_udp(target:&str,request:&Request)->Result<(),String>{
     }
     Err(format!("native method {}.{} did not reply",request.component,request.method))
 }
-fn run_request(owner:&mut XipPort,port:u32,request:&Request,timeout:Duration,endpoint:&str)->Result<(),String>{
+fn run_request(owner:&mut UartPort,port:u32,request:&Request,timeout:Duration,endpoint:&str)->Result<(),String>{
     let answer=request_reply(owner,port,request,timeout,endpoint)?;println!("{answer}");Ok(())
 }
 pub(crate) fn query_serial(path:&str,method:&str)->Result<Value,String>{query_serial_args(path,&[method.into()])}
 pub(crate) fn query_serial_args(path:&str,words:&[String])->Result<Value,String>{
     let req=request(words,crate::client::fresh_request_id())?;
-    let mut owner=XipPort::open_baud(path,None).map_err(|e|e.to_string())?;owner.wake()?;
+    let mut owner=UartPort::open(path,None).map_err(|e|e.to_string())?;
+    owner.wake_blocking().map_err(|e|e.to_string())?;
     request_reply(&mut owner,PORT_QUIC,&req,Duration::from_secs(6),path)
 }
-fn request_reply(owner: &mut XipPort, port: u32, request: &Request, timeout: Duration, endpoint:&str) -> Result<Value,String> {
-    owner.write_all(&encode_record(port,&wrap_request(&request.bytes))).map_err(|e|e.to_string())?;
+fn request_reply(owner: &mut UartPort, port: u32, request: &Request, timeout: Duration, endpoint:&str) -> Result<Value,String> {
+    owner.write_all_blocking(&encode_record(port,&wrap_request(&request.bytes))).map_err(|e|e.to_string())?;
     let mut reader=Reader::default();let end=Instant::now()+timeout;
     while Instant::now()<end {
-        let chunk=owner.read().map_err(|e|e.to_string())?;
+        let chunk=owner.read_raw_nonblocking().map_err(|e|e.to_string())?;
         if let Some(answer)=response(&mut reader,&chunk,port,request)? {crate::inventory::Inventory::from_env()?.observe_native(&answer,endpoint)?;return Ok(answer);}
         if chunk.is_empty() {std::thread::sleep(Duration::from_millis(5));}
     }
@@ -474,13 +480,13 @@ pub(crate) fn run(arguments: &[String]) -> Result<(), String> {
         return Err("--seconds must be greater than zero and at most 300".into());
     }
     if words.as_slice()==["watch"] {
-        let mut owner=XipPort::open(path).map_err(|e|e.to_string())?;
+        let mut owner=UartPort::open(path,None).map_err(|e|e.to_string())?;
         return watch(&mut owner,Some(Duration::from_secs_f64(seconds)));
     }
     let request = request(&words, crate::client::fresh_request_id())?;
     if path.starts_with("udp://") {return run_udp(path,&request);}
-    let mut owner = XipPort::open(path).map_err(|e| e.to_string())?;
-    owner.wake()?;
+    let mut owner = UartPort::open(path,None).map_err(|e| e.to_string())?;
+    owner.wake_blocking().map_err(|e| e.to_string())?;
     run_request(&mut owner,port,&request,Duration::from_secs_f64(seconds),path)
 }
 
@@ -649,7 +655,7 @@ mod tests {
     }
     /// What the device sends back for a request: the reply envelope in a 0x444d0002 long packet, our CIDs swapped.
     fn answer(envelope: Vec<u8>) -> Vec<u8> {
-        crate::xip_wire::long_packet(crate::xip_wire::VERSION_CBOR, &[2], &[1], &envelope)
+        uart_codec::long_packet(uart_codec::VERSION_CBOR, &[2], &[1], &envelope)
     }
     #[test]
     fn native_response_matches_port_component_method_and_full_id() {

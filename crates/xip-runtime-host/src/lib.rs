@@ -42,10 +42,9 @@ pub use xip_wasm as wasm;
 /// A module handler: what a module exports as `xip_handle`.
 pub type HandlerFn = unsafe extern "C" fn(*const xip_abi::Host, *mut u8, *const xip_abi::Call) -> i32;
 
-/// A module loaded from a WebAssembly file built for this host (see `scripts/build-host-modules.sh`), or a handler linked into this process.
+/// A module loaded from a position-independent WebAssembly file built for this host (see `scripts/build-host-modules.sh`), or a handler linked into this process.
 ///
-/// A wasm module is linked at the address of its slot (`modules/mod_wasm3/WASM.md`), so the runtime needs one file per slot: for
-/// `mod_rtest.wasm` it reads `mod_rtest.s1.wasm` for the first wasm module of the runtime, `mod_rtest.s2.wasm` for the second, and so on.
+/// One `.wasm` image is instantiated at whichever free slot the runtime assigns (`modules/mod_wasm3/WASM.md`).
 #[derive(Clone, serde::Deserialize)]
 pub struct ModuleMetadata { pub state_bytes: usize, pub manifest: Vec<u8> }
 
@@ -78,7 +77,7 @@ pub(crate) enum Kind {
     Native(HandlerFn),
     MappedXip(std::sync::Arc<MappedXip>),
     #[cfg(feature = "wasm")]
-    Wasm { stem: std::path::PathBuf },
+    Wasm { path: std::path::PathBuf },
 }
 
 pub struct Loaded {
@@ -99,16 +98,14 @@ impl Loaded {
             if path.extension().is_none_or(|e| e != "wasm") {
                 return Err(format!("{}: expected a .wasm or .xip/.dmod module", path.display()));
             }
-            let stem = path.with_extension("");
-            let first = slot_file(&stem, 1);
-            if !first.exists() {
-                return Err(format!("{}: missing, run scripts/build-host-modules.sh", first.display()));
+            if !path.exists() {
+                return Err(format!("{}: missing, run scripts/build-host-modules.sh", path.display()));
             }
             let sidecar = path.with_extension("json");
             let metadata = if sidecar.exists() {
                 Some(serde_json::from_slice(&std::fs::read(&sidecar).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?)
             } else { None };
-            Ok(Loaded { kind: Kind::Wasm { stem }, metadata })
+            Ok(Loaded { kind: Kind::Wasm { path: path.to_path_buf() }, metadata })
         }
         #[cfg(not(feature = "wasm"))]
         {
@@ -181,11 +178,4 @@ impl Loaded {
         let manifest = w.finish().unwrap().to_vec();
         Loaded { kind: Kind::Native(handler), metadata: Some(ModuleMetadata { state_bytes: 0, manifest }) }
     }
-}
-
-#[cfg(feature = "wasm")]
-pub(crate) fn slot_file(stem: &std::path::Path, slot: usize) -> std::path::PathBuf {
-    let mut name = stem.file_name().unwrap_or_default().to_os_string();
-    name.push(format!(".s{slot}.wasm"));
-    stem.with_file_name(name)
 }

@@ -1,7 +1,10 @@
 //! Binary PPP echo and burst admission through the CLI library's only UART owner.
 //! Selected by tests/e2e/run.py; see tests/e2e/scenarios/async-io.md.
-use dmesh_cli::xip_wire::{
-    Event, PORT_QUIC, Reader, XipPort, encode_record, unwrap_answer, wrap_request,
+use uart_codec::host::UartPort;
+use uart_codec::{
+    PORT_QUIC, PortEvent as Event, PortFrameReader as Reader,
+    encode_port_record as encode_record, unwrap_cbor_answer as unwrap_answer,
+    wrap_cbor_request as wrap_request,
 };
 use std::{
     collections::BTreeSet,
@@ -97,16 +100,16 @@ fn binary_echo_and_burst_busy_recover_without_losing_requests() {
     start(&device, "async-pause");
     {
         // Uses the existing CLI port/framing library, no second UART codec.
-        let mut owner = XipPort::open(device.clone()).unwrap();
-        owner.wake().unwrap();
+        let mut owner = UartPort::open(&device, None).unwrap();
+        owner.wake_blocking().unwrap();
         let burst: Vec<u8> = (1..=12).flat_map(echo_request).collect();
-        owner.write_all(&burst).unwrap();
+        owner.write_all_blocking(&burst).unwrap();
         let mut reader = Reader::default();
         let mut seen = BTreeSet::new();
         let (mut busy, mut admitted) = (0, 0);
         let deadline = Instant::now() + Duration::from_secs(8);
         while seen.len() < 12 && Instant::now() < deadline {
-            for event in reader.feed(&owner.read().unwrap()) {
+            for event in reader.feed(&owner.read_raw_nonblocking().unwrap()) {
                 if let Event::Record(PORT_QUIC, bytes) = event {
                     if let Some((id, result)) = answer(&bytes) {
                         assert!(
@@ -135,11 +138,11 @@ fn binary_echo_and_burst_busy_recover_without_losing_requests() {
             busy > 0 && admitted > 0,
             "need both refusal and admitted payload evidence"
         );
-        owner.write_all(&echo_request(100)).unwrap();
+        owner.write_all_blocking(&echo_request(100)).unwrap();
         let deadline = Instant::now() + Duration::from_secs(4);
         let mut recovered = false;
         while !recovered && Instant::now() < deadline {
-            for event in reader.feed(&owner.read().unwrap()) {
+            for event in reader.feed(&owner.read_raw_nonblocking().unwrap()) {
                 if let Event::Record(PORT_QUIC, bytes) = event {
                     if let Some((100, result)) = answer(&bytes) {
                         assert_eq!(result.unwrap(), "burst-100");
@@ -154,11 +157,11 @@ fn binary_echo_and_burst_busy_recover_without_losing_requests() {
             .into_iter()
             .chain((0..=255).cycle().take(512))
             .collect();
-        owner.write_all(&encode_record(3, &payload)).unwrap();
+        owner.write_all_blocking(&encode_record(3, &payload)).unwrap();
         let deadline = Instant::now() + Duration::from_secs(4);
         let mut echoed = false;
         while !echoed && Instant::now() < deadline {
-            for event in reader.feed(&owner.read().unwrap()) {
+            for event in reader.feed(&owner.read_raw_nonblocking().unwrap()) {
                 if let Event::Record(3, bytes) = event {
                     assert_eq!(bytes, payload);
                     echoed = true;

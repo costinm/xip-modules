@@ -450,7 +450,7 @@ mod tests {
     use super::*;
     use core::ffi::c_void;
     unsafe extern "C" fn modules(user: *mut c_void, out: *mut u8, cap: usize) -> i32 {
-        let status = *(user as *const i32);
+        let status = (*(user as *const core::cell::Cell<i32>)).get();
         if status < 0 {
             return status;
         }
@@ -472,17 +472,17 @@ mod tests {
     }
     #[test]
     fn recovery_broadcast_yields_only_to_running_discovery_and_resumes_on_stop() {
-        let mut state = 0i32;
+        let state = core::cell::Cell::new(0i32);
         let host = xip_abi::Host {
             abi_version: xip_abi::ABI_VERSION,
             size: core::mem::size_of::<xip_abi::Host>() as u32,
-            user: (&mut state as *mut i32).cast(),
+            user: (&state as *const core::cell::Cell<i32>).cast_mut().cast(),
             modules_info: Some(modules),
             ..unsafe { core::mem::zeroed() }
         };
         let hw = unsafe { Hw::new(&host) }.unwrap();
         for (status, expected) in [(0, false), (1, false), (2, true), (1, false), (-1, false)] {
-            state = status;
+            state.set(status);
             assert_eq!(normal_discovery_running(hw), expected);
         }
     }

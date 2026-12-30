@@ -149,7 +149,6 @@ jobs:
         run: |
           . "$IDF_PATH/export.sh" >/dev/null 2>&1
           export XIP_RUST_ESP_BIN="$HOME/.rustup/toolchains/esp/bin"
-          export CARGO_NET_OFFLINE=false
           export XIP_RUNTIME_VERSION=1
           scripts/build.sh ${{ matrix.cpu }}
 

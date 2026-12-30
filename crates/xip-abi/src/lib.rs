@@ -56,6 +56,7 @@
 //!   tags are skipped but not decoded.
 #![no_std]
 #![cfg_attr(feature = "allocator-api", feature(allocator_api))]
+#![cfg_attr(feature = "allocator-api", allow(stable_features))]
 
 #[cfg(test)]
 extern crate std;
@@ -114,6 +115,7 @@ mod wasm {
     });
 
     /// A host call this module needs that the wasm bridge does not have: the host names it (a porting aid), the module gets `ERR_UNSUPPORTED`.
+    #[allow(dead_code)]
     pub fn unsupported(name: &str) -> i32 {
         unsafe { note_unsupported(name.as_ptr(), name.len()) };
         crate::ERR_UNSUPPORTED
@@ -121,6 +123,7 @@ mod wasm {
 
     #[link(wasm_import_module = "xip")]
     extern "C" {
+        #[allow(dead_code)]
         fn note_unsupported(name: *const u8, len: usize);
         pub fn log(data: *const u8, len: usize) -> i32;
         pub fn now_ms() -> u64;

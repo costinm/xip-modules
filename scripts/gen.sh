@@ -12,7 +12,7 @@
 #   modules/<name>/API.manifest           the module's name, component and API catalog (tools/mkmod.py packs only keys 1 and 2 into an image)
 #   crates/<name>/API.md                  a component crate (sys, hw): its API, no manifest (a module packs its own)
 #   crates/sys/src/tables.rs              the sys component's native component layouts and functions
-# From modules/*/API.md and the C types in xip-abi (tools/gen_vtables.py), before the header: the vtable of a hosted component and its glue
+# From modules/*/API.md and the C types in xip-abi (fval-gen), before the header: the vtable of a hosted component and its glue
 #   crates/xip-abi/src/ble_vtable.rs      modules/mod_ble/src/api_gen.rs
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -21,14 +21,13 @@ tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 # fval-gen comes from fval (/ws/fval, e.g. PATH="/ws/fval/target/release:$PATH").
 gen=$(command -v fval-gen || command -v mesh-api-gen || true)
 [ -n "$gen" ] || { echo "fval-gen not found: build /ws/fval with 'cargo build --release -p fval-gen' or set XIP_DEV_BIN" >&2; exit 1; }
-"$gen" --help | grep -q -- --out-xip-vtable || { echo "$gen is too old (no --out-xip-vtable): build /ws/fval's crates/fval-gen and put it first with XIP_DEV_BIN" >&2; exit 1; }
-if ! "$gen" --api modules/mod_ble/API.md --xip-types crates/xip-abi/src/ble.rs --out-xip-module "$tmp/probe.rs" >/dev/null 2>&1 \
-   || ! grep -q 'fval::' "$tmp/probe.rs" \
-   || ! "$gen" --api crates/hw/API.md --out-api-cbor "$tmp/probe.cbor" --out-proto "$tmp/probe.proto" >/dev/null 2>&1; then
-    echo "$gen is too old (pre-fval or missing --out-api-cbor/--out-proto): build /ws/fval's crates/fval-gen and update \$SSH_MESH_DEV/bin/fval-gen or set XIP_DEV_BIN" >&2
-    exit 1
-fi
-python3 -c 'import sys; sys.exit(sys.version_info < (3, 12))' || { echo "python3 $(python3 --version) is too old: activate esp-dev (. ~/opt/esp-dev/bin/activate)" >&2; exit 1; }
+gen_help=$("$gen" --help 2>&1 || true)
+for flag in --out-xip-vtable --out-api-cbor --out-proto; do
+    grep -q -- "$flag" <<<"$gen_help" || {
+        echo "$gen is too old (missing $flag): build /ws/fval's crates/fval-gen or set XIP_DEV_BIN" >&2
+        exit 1
+    }
+done
 
 layout=$PWD/target/rustdoc/doc/xip_abi.json
 gen_rustdoc() {
@@ -57,7 +56,13 @@ if [[ ${1:-} != --schemas-only ]]; then
     --xip-dispatch-only --xip-methods powerinfo,powersleep,dump_locks --out-xip-module modules/mod_nan/src/power_gen.rs
 
 # the C header
-(cd crates/xip-abi && cbindgen --config cbindgen.toml --crate xip-abi 2>/dev/null) | sed 's/\bxip_\([A-Z]\)/XIP_\1/g' > include/xip.h
+if (cd crates/xip-abi && cbindgen --config cbindgen.toml --crate xip-abi 2>"$tmp/cbindgen.log") \
+    | sed 's/\bxip_\([A-Z]\)/XIP_\1/g' > "$tmp/xip.h"; then
+    mv "$tmp/xip.h" include/xip.h
+else
+    cat "$tmp/cbindgen.log" >&2
+    exit 1
+fi
 
 # the layout of the xip-abi types (RUSTC_BOOTSTRAP lets the stable compiler write rustdoc's JSON)
 gen_rustdoc
@@ -68,7 +73,6 @@ mkdir -p api/generated
 "$gen" --vtable-conf api/vtables.conf --rustdoc "$layout" --pointer-width 4 --out-tables-json api/generated/tables.api.json
 "$gen" --tables-json api/generated/tables.api.json --out-vtable-schema crates/xip-abi/src/schema_data.rs --out-vtable-shims crates/xip-abi/src/vt_shims.rs
 
-mkdir -p api/generated
 for src in api/*.API.md; do
     "$gen" --api "$src" --rustdoc "$layout" --pointer-width 4 --out-api-json "api/generated/$(basename "$src" .API.md).api.json"
 done

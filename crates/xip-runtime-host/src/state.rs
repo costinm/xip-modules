@@ -16,7 +16,6 @@ pub(crate) struct Obj {
     pub key: u32,
     pub ptr: *mut u8,
     pub size: usize,
-    pub charged: bool,
     pub fixed: bool,
 }
 
@@ -143,7 +142,7 @@ fn instance(st: &mut InstState, key: u32, size: usize) -> Result<*mut u8, i32> {
             st.state_objs[i].ptr = p;
             st.state_objs[i].size = size;
         }
-        None => st.state_objs.push(Obj { key, ptr: p, size, charged, fixed: false }),
+        None => st.state_objs.push(Obj { key, ptr: p, size, fixed: false }),
     }
     Ok(p)
 }

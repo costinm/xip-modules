@@ -28,12 +28,13 @@ library (the same feature `scripts/build-host-modules.sh` uses for `.so` files).
 
 ## Build for a slot
 
-All modules of a runtime share one memory and each is linked at its slot base (slot N at N * 64 KiB, data then stack). A module
-loaded twice needs a file per slot, so the host build makes eight of each:
+All modules of a runtime share one memory, but each module is compiled once as position-independent wasm (`--experimental-pic --pie`).
+The host instantiates the same `.wasm` image at whichever free slot it picks (slot N at N * 64 KiB, data then stack) by supplying
+`env.__memory_base`, `env.__table_base`, `env.__stack_pointer`, and `env.__indirect_function_table` and calling `__wasm_apply_data_relocs`:
 
 ```sh
-scripts/build-wasm.sh mod_rtest 1      # one slot -> modules/mod_rtest/target/wasm-slot1/wasm32-unknown-unknown/release/esp_mod_rtest.wasm
-scripts/build-host-modules.sh          # rtest, ble, system (mod_system: sys, hw), slots 1..8 -> target/host-modules/mod_<name>.s<N>.wasm (+ .json metadata)
+scripts/build-wasm.sh mod_rtest        # PIC module -> modules/mod_rtest/target/wasm/wasm32-unknown-unknown/release/esp_mod_rtest.wasm
+scripts/build-host-modules.sh          # rtest, ble, system (mod_system: sys, hw), mux, qlink, quic2, disc, flash -> target/host-modules/mod_<name>.wasm (+ .json metadata)
 ```
 
 ## Run it
@@ -57,7 +58,7 @@ are offsets into the one shared memory. The runtime builds its packet pool and e
 
 ## Direction
 
-- Per-slot link bases (done; later PIC with a runtime base, as a nightly feature).
+- Position-independent wasm (`--experimental-pic --pie`) with runtime slot bases (done).
 - Each module has its own slot(s), state block and heap; the only memory modules share is packets.
 - TODO (not critical, only host/Android): check that a module touches only its own slot, heap and the packets it holds.
 - Calls between modules go through the component vtables (below) or packets by `(component, method)`.

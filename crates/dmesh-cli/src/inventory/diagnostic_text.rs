@@ -1,10 +1,17 @@
 //! Schema projection for durable, host-side structured text records.
 use super::*;
-use mesh::message::TextRecord;
+pub(super) struct Record<'a> {
+    pub raw: &'a [u8],
+    pub kind: String,
+    pub fields: serde_json::Value,
+}
 
-fn host_api() -> serde_json::Value {
-    serde_json::from_str(include_str!("../../../../api/generated/host.api.json"))
-        .expect("generated host schema")
+fn host_api() -> &'static serde_json::Value {
+    static SCHEMA: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
+    SCHEMA.get_or_init(|| {
+        serde_json::from_str(include_str!("../../../../api/generated/host.api.json"))
+            .expect("generated host schema")
+    })
 }
 fn project(
     value: &serde_json::Value,
@@ -50,9 +57,6 @@ fn project(
         out.insert(name.into(), value);
     }
     serde_json::Value::Object(out)
-}
-fn named_record(method: &str, value: serde_json::Value) -> Result<String, String> {
-    Ok(TextRecord::from_json_object(method, &value).format() + "\n")
 }
 fn components(value: &serde_json::Value, gaps: &mut Vec<String>) -> serde_json::Value {
     let Some(records) = value["5"].as_object() else {
@@ -169,42 +173,25 @@ fn telemetry(
     }
     None
 }
-pub(super) fn render_legacy_cbor(
+pub(super) fn records<'a>(
     source: &str,
-    chunks: &[&[u8]],
-    observed_at: u64,
-) -> Result<(String, Vec<String>), String> {
-    let mut text = String::new();
-    for chunk in chunks {
-        text.push_str(&named_record(
-            "diagnostic.legacy_cbor",
-            serde_json::json!({
-                "source": source,
-                "observed_at": observed_at,
-                "bytes": format!("hex:{}", hex(chunk)),
-            }),
-        )?);
-    }
-    Ok((text, vec!["legacy cbor record".into()]))
-}
-pub(super) fn render(
-    source: &str,
-    body: &[u8],
+    body: &'a [u8],
     observed_at: u64,
     images: &[ImageStatus],
-) -> Result<(String, Vec<String>), String> {
+) -> Result<(Vec<Record<'a>>, Vec<String>), String> {
     if source == "partial-panic" {
         return Ok((
-            named_record(
-                "diagnostic.partial_panic",
-                serde_json::json!({"observed_at":observed_at,"bytes":format!("hex:{}",hex(body))}),
-            )?,
+            vec![Record {
+                raw: body,
+                kind: "diagnostic.partial_panic".into(),
+                fields: serde_json::json!({"observed_at":observed_at,"bytes":format!("hex:{}",hex(body))}),
+            }],
             vec!["partial panic capture".into()],
         ));
     }
     let api = host_api();
     let mut gaps = Vec::new();
-    let mut text = String::new();
+    let mut records = Vec::new();
     // A telemetry batch is a sequence of complete FVal2 values.
     let mut decoder = fval::wire::Decoder::new(body);
     while decoder.position() < body.len() {
@@ -224,14 +211,14 @@ pub(super) fn render(
                 .as_array()
                 .unwrap();
             let cached = components(&value, &mut gaps);
-            value = project(&value, fields, &api, &mut gaps, "host.device_info");
+            value = project(&value, fields, api, &mut gaps, "host.device_info");
             if !cached.is_null() {
                 value["components"] = cached;
             }
         } else if source=="power" {
             method="host.power_info".into();
             let fields=api["types"].as_array().unwrap().iter().find(|t|t["name"]=="PowerInfo").ok_or("missing power schema")?["fields"].as_array().unwrap();
-            value=project(&value,fields,&api,&mut gaps,"host.power_info");
+            value=project(&value,fields,api,&mut gaps,"host.power_info");
         } else if super::diagnostics::is_panic_record(bytes) {
             method = "host.panic".into();
             let fields = api["types"]
@@ -243,7 +230,7 @@ pub(super) fn render(
                 .as_array()
                 .unwrap();
             value.as_object_mut().unwrap().remove("0");
-            value = project(&value, fields, &api, &mut gaps, "host.panic");
+            value = project(&value, fields, api, &mut gaps, "host.panic");
             value["kind"] = 3.into();
             if let Some(hex) = value["message"]
                 .as_str()
@@ -268,11 +255,11 @@ pub(super) fn render(
             .as_object_mut()
             .ok_or("diagnostic is not a map")?
             .insert("observed_at".into(), observed_at.into());
-        text.push_str(&named_record(&method, value)?);
+        records.push(Record { raw: bytes, kind: method, fields: value });
     }
     gaps.sort();
     gaps.dedup();
-    Ok((text, gaps))
+    Ok((records, gaps))
 }
 #[cfg(test)]
 mod tests {
@@ -295,15 +282,13 @@ mod tests {
         e.end().unwrap();
         e.end().unwrap();
         let bytes = e.finish_vec();
-        let (text, gaps) = render("stats", &bytes, 123, &[]).unwrap();
-        assert!(text.contains("host.device_info"));
-        assert!(text.contains("heap="));
-        assert!(text.contains("free"));
-        assert!(text.contains("heap_used"));
+        let (batch, gaps) = records("stats", &bytes, 123, &[]).unwrap();
+        assert_eq!(batch[0].raw, bytes);
+        assert_eq!(batch[0].kind, "host.device_info");
+        assert_eq!(batch[0].fields["heap"]["free"], 32);
+        assert_eq!(batch[0].fields["modules"][0]["heap_used"], 80);
         assert_eq!(gaps, vec!["host.device_info.heap.@99"]);
-        assert!(text.ends_with("\n"));
-        assert!(TextRecord::parse(text.trim()).is_ok());
-        assert!(text.contains("@99"));
+        assert_eq!(batch[0].fields["heap"]["@99"], 7);
     }
 }
 
@@ -322,13 +307,12 @@ mod pressure_tests {
             e.u64(tag).unwrap(); e.u64(42).unwrap();
         }
         e.end().unwrap();
-        let (text, gaps) = render("rtc-panic", &e.finish_vec(), 123, &[]).unwrap();
+        let bytes = e.finish_vec();
+        let (batch, gaps) = records("rtc-panic", &bytes, 123, &[]).unwrap();
         assert!(gaps.is_empty(), "{gaps:?}");
-        assert!(text.contains("pool_cached=42"));
-        assert!(text.contains("reclaimed_bytes=42"));
-        assert!(text.contains("host.panic"));
-        let parsed = TextRecord::parse(text.trim()).unwrap();
-        assert_eq!(parsed.fields["message"], "allocation failed\nat \"test\"");
-        assert_eq!(text.lines().count(), 1);
+        assert_eq!(batch[0].fields["pool_cached"], 42);
+        assert_eq!(batch[0].fields["reclaimed_bytes"], 42);
+        assert_eq!(batch[0].kind, "host.panic");
+        assert_eq!(batch[0].fields["message"], "allocation failed\nat \"test\"");
     }
 }

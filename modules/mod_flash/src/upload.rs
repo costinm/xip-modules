@@ -11,6 +11,7 @@ use crate::wire::{
 };
 
 /// How a package is authenticated. `Strict` is the signed upload (a key pinned on first use); the others are for development.
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Auth {
     Strict,
@@ -415,10 +416,6 @@ impl Session {
             index: 0,
             bytes: &self.head,
         })
-    }
-    #[cfg(test)]
-    pub(crate) fn image_size(&self) -> Option<u32> {
-        self.header.as_ref().map(|h| h.image_size)
     }
     pub(crate) fn done(&self) -> Option<(u8, u32)> {
         (self.phase == Phase::Done).then(|| (self.header().target, self.header().image_size))

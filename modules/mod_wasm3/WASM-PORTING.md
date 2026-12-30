@@ -8,7 +8,7 @@ future mmap-based loader (XIP modules mapped from flash/files) shares. Update it
 
 | Topic | Change | C runtime |
 |---|---|---|
-| Loader | `Loaded::open` takes `NAME.wasm` (+ `NAME.json`), one file per slot (`NAME.sN.wasm`); `libloading`/`.so` removed. `Loaded::with_handler` keeps the metadata and links a native handler (tests). | A flash image is mapped at its slot: same slot arithmetic. |
+| Loader | `Loaded::open` takes one PIC `NAME.wasm` (+ `NAME.json`), instantiated into any free slot; `libloading`/`.so` removed. `Loaded::with_handler` keeps the metadata and links a native handler (tests). | A flash image is mapped at its slot: same slot arithmetic. |
 | Handler | `Inst.handler` is `Native(fn)` or `Wasm { space, slot }`; every call goes through `Inst::run`. | none |
 | Shared memory | The first wasm module creates a fixed-size `WasmSpace` (base never moves). | none |
 | Packet pool | `Pool::attach_region`: the storage of all slots is one block inside the space (idle slot allocation/trim stop); only while no packet is in use. The 16/16 handle is unchanged. | Pool storage could be a region too; not needed. |
@@ -47,9 +47,7 @@ future mmap-based loader (XIP modules mapped from flash/files) shares. Update it
 7. Private memory per module (prototype: `xip-wasm/src/arena.rs`, `tests/arena.rs`; Linux/Android only): each instance gets its own memory, anonymous
    private memory from address 0 and the pool (a `memfd`, `MAP_SHARED`) above it at the same address in every instance, handed to wasmi with
    `Memory::new_static`. Wasmi zero-fills a static buffer, so the range is given to wasmi first and the pool is mapped over its tail afterwards.
-   Shown: two instances see the same pool bytes, the private parts differ, an access past the end traps. Not integrated: it removes the slot
-   arithmetic (`slot_base`, `.sN.wasm`, one build per module linked at 0) but every host-pointer/address translation (`Ctx::ptr`, `addr`, state
-   blocks, `mem_alloc` arenas, the scratch area) becomes per instance, and a private scratch/state area per instance replaces the shared ones.
+   Shown: two instances see the same pool bytes, the private parts differ, an access past the end traps. Not integrated: `.sN.wasm` is already removed by PIC (`--experimental-pic --pie`, one build per module), so what remains is replacing the shared linear memory slots with per-instance memory isolation (`SharedPool`), where every host-pointer/address translation (`Ctx::ptr`, `addr`, state blocks, `mem_alloc` arenas, scratch area) becomes per instance.
 
 8. Nothing that crosses the boundary is larger than a packet (1500 bytes): the output of a call that can be larger goes to a `stream` (flow control, or
    dropped when nobody reads), not to a buffer of the caller. By signature (an `out` + `capacity`; sizes not measured yet), the candidates are

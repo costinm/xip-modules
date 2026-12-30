@@ -1,5 +1,6 @@
 //! Append-only per-device collector. The FVal checkpoint commits both log offsets.
 use super::*;
+#[cfg(test)]
 use mesh::message::TextRecord;
 use std::{
     io::{Seek, SeekFrom},
@@ -141,37 +142,6 @@ fn archive_legacy_cbor_pair(dir: &Path, now_secs: u64) -> Result<(), String> {
     }
     Ok(())
 }
-fn split_legacy_cbor(body: &[u8]) -> Option<Vec<&[u8]>> {
-    if body.is_empty() {
-        return None;
-    }
-    let mut d = fval::cbor::Decoder::new(body);
-    let mut chunks = Vec::new();
-    while d.position() < body.len() {
-        let start = d.position();
-        if (body[start] >> 5) != 5 {
-            return None;
-        }
-        d.skip()?;
-        chunks.push(&body[start..d.position()]);
-    }
-    (!chunks.is_empty()).then_some(chunks)
-}
-fn is_legacy_cbor_panic(body: &[u8]) -> bool {
-    let mut d = fval::cbor::Decoder::new(body);
-    let Some(&first) = body.first() else {
-        return false;
-    };
-    if first == 0xbf {
-        d.set_position(1);
-    } else if !matches!(d.head(), Some((5, _))) {
-        return false;
-    }
-    d.u64() == Some(0)
-        && d.u64() == Some(3)
-        && d.u64() == Some(1)
-        && d.bytes_or_text_ref() == Some(b"panic")
-}
 fn week(at: u64) -> u64 {
     (at / 86400 + 3) / 7
 }
@@ -301,71 +271,25 @@ impl Inventory {
         let time = u64::try_from(now.as_nanos()).map_err(|_| "telemetry timestamp overflow")?;
         let hash = hex(&Sha256::digest(body));
         let partial = source == "partial-panic";
-        let mut legacy_cbor = false;
-        let (chunks, rendered, gaps) = if partial {
-            let (rendered, gaps) =
-                super::diagnostic_text::render(source, body, status.observed_at, &status.images)?;
-            (vec![body], rendered, gaps)
-        } else {
-            let mut d = fval::wire::Decoder::new(body);
-            let mut fval_chunks = Vec::new();
-            let mut fval_err = None;
-            while d.position() < body.len() {
-                let start = d.position();
-                if let Err(e) = d.skip() {
-                    fval_err = Some(e.to_string());
-                    break;
-                }
-                fval_chunks.push(&body[start..d.position()]);
-            }
-            if let Some(err) = fval_err {
-                if let Some(cb_chunks) = split_legacy_cbor(body) {
-                    if count.is_some_and(|n| n != cb_chunks.len() as u64) {
-                        return Err("telemetry batch count mismatch".into());
-                    }
-                    legacy_cbor = true;
-                    let (rendered, gaps) = super::diagnostic_text::render_legacy_cbor(
-                        source,
-                        &cb_chunks,
-                        status.observed_at,
-                    )?;
-                    (cb_chunks, rendered, gaps)
-                } else {
-                    return Err(err);
-                }
-            } else {
-                if fval_chunks.is_empty() {
-                    return Err("empty telemetry record".into());
-                }
-                if count.is_some_and(|n| n != fval_chunks.len() as u64) {
-                    return Err("telemetry batch count mismatch".into());
-                }
-                let (rendered, gaps) =
-                    super::diagnostic_text::render(source, body, status.observed_at, &status.images)?;
-                (fval_chunks, rendered, gaps)
-            }
-        };
-        if chunks.is_empty() {
+        let (records, gaps) =
+            super::diagnostic_text::records(source, body, status.observed_at, &status.images)?;
+        if records.is_empty() {
             return Err("empty telemetry record".into());
         }
-        let lines = rendered.lines().collect::<Vec<_>>();
-        if lines.len() != chunks.len() {
-            return Err("telemetry text/FVal record mismatch".into());
+        if !partial && count.is_some_and(|n| n != records.len() as u64) {
+            return Err("telemetry batch count mismatch".into());
         }
         let mut fval_buf = fval::wire::Encoder::to_vec();
         let mut text = String::new();
-        for (index, (raw, line)) in chunks.iter().zip(lines).enumerate() {
-            let priority = if source.contains("panic")
-                || (!legacy_cbor && super::diagnostics::is_panic_record(raw))
-                || (legacy_cbor && is_legacy_cbor_panic(raw))
-            {
+        for (index, record) in records.iter().enumerate() {
+            let raw = record.raw;
+            let priority = if source.contains("panic") || super::diagnostics::is_panic_record(raw) {
                 "high"
             } else {
                 "normal"
             };
             let kind = if priority == "high" { "panic" } else { source };
             let record_id = format!("{time}-{index}-{}", &hash[..16]);
-            let record = TextRecord::parse(line).map_err(|e| e.to_string())?;
             envelope(
                 &mut fval_buf,
                 status,
@@ -374,14 +298,14 @@ impl Inventory {
                 &record_id,
                 time,
                 raw,
-                partial || legacy_cbor,
+                partial,
                 source,
                 seq.map(|n| n + index as u64),
                 &hash,
                 &record.kind,
                 &gaps,
             );
-            text.push_str(&super::telemetry_text::render(&record,time,&status.identity.id()?,priority,&status.images,&gaps)?);
+            text.push_str(&super::telemetry_text::render(record,time,&status.identity.id()?,priority,&status.images,&gaps)?);
         }
         let fval_bytes = fval_buf.finish_vec();
         let dir = self

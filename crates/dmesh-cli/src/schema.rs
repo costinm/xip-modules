@@ -86,29 +86,6 @@ fn decode_tagged_reply(schema: &TaggedSchema, payload: &[u8]) -> Result<Value> {
     if let Some(method) = wire.method {
         record.method = device_name(method)?;
     }
-    // The device-directed probe result uses a response-specific field map;
-    // its numeric tags intentionally do not mirror the request tags. The
-    // shared presentation catalog currently describes only input fields, so
-    // project these five stable result fields before generic rendering can
-    // mislabel (for example) `status` as `bytes`.
-    if wire.component == Some(frpc::envelope::Name::Tag(
-        quic_tools::PROBE_COMPONENT,
-    )) && wire.method == Some(frpc::envelope::Name::Tag(quic_tools::PROBE_START))
-    {
-        if let Some(result) = record.result.as_mut().and_then(Value::as_object_mut) {
-            for (tag, name) in [
-                ("1", "status"),
-                ("2", "peer"),
-                ("3", "requested_bytes"),
-                ("4", "received_bytes"),
-                ("5", "elapsed_us"),
-            ] {
-                if let Some(value) = result.remove(tag) {
-                    result.insert(name.to_owned(), value);
-                }
-            }
-        }
-    }
     Ok(schema.to_jsonl(&record))
 }
 
@@ -444,66 +421,6 @@ mod tests {
             Some(&Value::String("two words".to_owned()))
         );
         assert!(encode_stream_command_with_id("settings.set 99=demo", 77).is_err());
-        let command = encode_stream_command_with_id("probe.start bytes=4096 packet_size=512", 44)
-            .expect("stream probe command");
-        let record = frpc::envelope::decode(&command).expect("tagged probe request");
-        assert_eq!(
-            quic_tools::decode_probe_start_record(record),
-            Some((44, quic_tools::ProbeServiceRequest::new(4096, 512)))
-        );
-        let directed = encode_stream_command_with_id(
-            "probe.start to=mesh://fc00::a4 bytes=256 packet_size=128 peer=espnow://02:11:22:33:44:55 link=espnow via=mesh://fc00::b5",
-            45,
-        )
-        .expect("device-directed probe remains the probe method");
-        let record = frpc::envelope::decode(&directed).expect("tagged probe request");
-        assert_eq!(
-            record.to,
-            Some(frpc::envelope::Name::Text(b"mesh://fc00::a4")),
-            "wire={directed:02x?}"
-        );
-        let (id, request) =
-            quic_tools::decode_probe_start_record(record).expect("directed probe fields");
-        assert_eq!(id, 45);
-        assert_eq!(
-            request
-                .peer
-                .and_then(|destination| destination.espnow_mac()),
-            Some([0x02, 0x11, 0x22, 0x33, 0x44, 0x55])
-        );
-        assert_eq!(request.link.as_ref().map(|s| s.as_str()), Some("espnow"));
-        assert_eq!(
-            request.via.as_ref().map(|s| s.as_str()),
-            Some("mesh://fc00::b5")
-        );
-    }
-
-    #[test]
-    fn directed_probe_result_uses_response_field_names() {
-        let mut request = quic_tools::ProbeServiceRequest::new(128, 128);
-        request.peer = Some(
-            quic_tools::ProbeDestination::parse("espnow://02:11:22:33:44:55")
-                .unwrap(),
-        );
-        let mut response = [0u8; 256];
-        let used = quic_tools::encode_probe_result_response(
-            46,
-            request,
-            true,
-            128,
-            9_876,
-            &mut response,
-        )
-        .unwrap();
-        let rendered = render_device_record(&load_tagged_schema(), &response[..used]);
-        assert!(rendered.contains("result.status=ok"), "{rendered}");
-        assert!(
-            rendered.contains("result.peer=espnow://02:11:22:33:44:55"),
-            "{rendered}"
-        );
-        assert!(rendered.contains("result.requested_bytes=128"), "{rendered}");
-        assert!(rendered.contains("result.received_bytes=128"), "{rendered}");
-        assert!(rendered.contains("result.elapsed_us=9876"), "{rendered}");
     }
 
         #[test]

@@ -1,7 +1,6 @@
 //! Host client adapter over `quic-link` (`TokioAssocDriver`) and `quic-mux` (`TokioMux`).
 
 use std::{
-    future::Future,
     io::{Read, Write},
     net::SocketAddr,
     sync::{Arc, Mutex},
@@ -34,7 +33,7 @@ fn new_driver() -> TokioAssocDriver {
 async fn run_driver<T, F, Fut>(driver: TokioAssocDriver, operation: F) -> Result<T, String>
 where
     F: FnOnce(TokioMux) -> Fut,
-    Fut: Future<Output = Result<T, String>>,
+    Fut: std::future::Future<Output = Result<T, String>>,
 {
     let (tx, rx, driver_task) = driver.spawn();
     let (mux, _acceptor) = TokioMux::spawn(true, TokioMuxConfig::default());
@@ -61,7 +60,7 @@ fn attach_uart(
     path: &str,
     baud: Option<u32>,
 ) -> Result<(), String> {
-    crate::xip_wire::XipPort::ensure_baud(path, baud)?;
+    uart_codec::host::UartPort::ensure_baud(path, baud).map_err(|e| e.to_string())?;
     let mut port = uart_codec::host::UartPort::open(path, baud).map_err(|error| error.to_string())?;
     port.wake_blocking().map_err(|error| error.to_string())?;
     let _ = port.discard_input_blocking(Duration::ZERO);
@@ -75,7 +74,7 @@ fn attach_uart(
         for bytes in received.log_records {
             // Native NAN reports are a separate PPP channel, consumed by an
             // explicit watch. They are not malformed CBOR or stream diagnostics.
-            if bytes.first() == Some(&(crate::xip_wire::PORT_NAN_REPORT as u8)) {
+            if bytes.first() == Some(&(uart_codec::PORT_NAN_REPORT as u8)) {
                 continue;
             }
             eprintln!("{}", uart_codec::host::render_sideband_record(&bytes));
@@ -239,83 +238,6 @@ where
         }
     })
     .await
-}
-
-/// Upload on one native module stream, optionally through an explicit circuit.
-pub(crate) async fn upload(
-    target: &str,
-    baud: Option<u32>,
-    package: &[u8],
-    via: Option<crate::via::Via>,
-    timeout: Duration,
-) -> Result<Vec<u8>, String> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let operation = async {
-        let mut driver = new_driver();
-        let peer_cid = ConnectionId::new(1).unwrap();
-        if let Some(via) = &via {
-            via.attach(&mut driver, LinkId(1), peer_cid, baud)?;
-        } else if target.starts_with("udp://") {
-            let peer = crate::client::parse_udp_peer(target)?;
-            attach_udp(&mut driver, LinkId(1), peer_cid, wildcard_bind(peer, 0), peer)?;
-        } else {
-            attach_uart(&mut driver, LinkId(1), peer_cid, target, baud)?;
-        }
-        run_driver(driver, |mux| async move {
-            let stream = mux
-                .open_bidi()
-                .await
-                .map_err(|e| format!("upload stream: {e}"))?;
-            let (mut rx, mut tx) = tokio::io::split(stream);
-            // One self-delimiting envelope followed by the unchanged WLU1 body.
-            let mut e = fval::wire::Encoder::to_vec();
-            e.begin_tagged().unwrap();
-            e.u64(1).unwrap();
-            e.u64(44).unwrap();
-            e.u64(2).unwrap();
-            e.u64(1).unwrap();
-            e.u64(3).unwrap();
-            e.u64(crate::client::fresh_request_id() & i64::MAX as u64).unwrap();
-            e.u64(5).unwrap();
-            e.begin_tagged().unwrap();
-            e.end().unwrap();
-            e.end().unwrap();
-            let header = e.finish_vec();
-            let sending = async {
-                tx.write_all(&header).await?;
-                tx.write_all(package).await?;
-                tx.shutdown().await
-            };
-            let receiving = async {
-                let mut bytes = Vec::new();
-                (&mut rx)
-                    .take(513)
-                    .read_to_end(&mut bytes)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                if bytes.len() > 512 {
-                    return Err("upload response exceeds 512 bytes".to_string());
-                }
-                Ok(bytes)
-            };
-            tokio::pin!(sending, receiving);
-            let response = tokio::select! {
-                reply = &mut receiving => reply?,
-                sent = &mut sending => {
-                    let reply = receiving.await?;
-                    if reply.is_empty() {
-                        sent.map_err(|e| e.to_string())?;
-                    }
-                    reply
-                }
-            };
-            Ok(response)
-        })
-        .await
-    };
-    tokio::time::timeout(timeout, operation)
-        .await
-        .map_err(|_| format!("QUIC upload timed out after {timeout:?}"))?
 }
 
 struct CachedQuicSession {

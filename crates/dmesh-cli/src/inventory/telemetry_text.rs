@@ -2,9 +2,7 @@
 use super::*;
 use mesh::message::TextRecord;
 use serde_json::{Map, Value};
-fn value(text: &str) -> Value {
-    serde_json::from_str(text).unwrap_or_else(|_| text.into())
-}
+use super::diagnostic_text::Record;
 fn flat(prefix: &str, v: &Value, out: &mut Map<String, Value>) {
     match v {
         Value::Object(o) => {
@@ -87,6 +85,9 @@ fn emit_power(out: &mut String, time: &str, dev: &str, power: &Value) {
         let (mut sleep, mut policy, mut cpu, mut radio, mut heap) =
             (Map::new(), Map::new(), Map::new(), Map::new(), Map::new());
         for (k, v) in p {
+            if k == "observed_at" {
+                continue;
+            }
             let target = match k.as_str() {
                 "pm_configured" | "auto_light_sleep" | "tickless_idle" | "active_window"
                 | "ip_sockets" | "usb_sleep_blocked" | "usb_sleep_allowed"
@@ -120,7 +121,7 @@ fn emit_power(out: &mut String, time: &str, dev: &str, power: &Value) {
     }
 }
 pub(super) fn render(
-    record: &TextRecord,
+    record: &Record<'_>,
     time_ns: u64,
     dev: &str,
     priority: &str,
@@ -140,17 +141,12 @@ pub(super) fn render(
             ("packets", "packets"),
         ] {
             if let Some(v) = record.fields.get(name) {
-                group(&mut out, &time, dev, kind, &value(v));
+                group(&mut out, &time, dev, kind, v);
             }
         }
-        let power = record
-            .fields
-            .get("power")
-            .map(|s| value(s))
-            .unwrap_or(Value::Null);
-        emit_power(&mut out, &time, dev, &power);
+        emit_power(&mut out, &time, dev, &record.fields["power"]);
         if let Some(v) = record.fields.get("modules") {
-            array(&mut out, &time, dev, "module", &value(v));
+            array(&mut out, &time, dev, "module", v);
         }
         for image in images {
             group(
@@ -161,7 +157,7 @@ pub(super) fn render(
                 &serde_json::to_value(image).map_err(|e| e.to_string())?,
             );
         }
-        if let Some(v) = record.fields.get("components").map(|s| value(s)) {
+        if let Some(v) = record.fields.get("components") {
             if let Some(components) = v.as_object() {
                 for (name, methods) in components {
                     if let Some(methods) = methods.as_object() {
@@ -178,26 +174,14 @@ pub(super) fn render(
             }
         }
     } else if record.kind == "host.power_info" {
-        let power = Value::Object(
-            record
-                .fields
-                .iter()
-                .filter(|(k, _)| k.as_str() != "observed_at")
-                .map(|(k, v)| (k.clone(), value(v)))
-                .collect(),
-        );
-        emit_power(&mut out, &time, dev, &power);
+        emit_power(&mut out, &time, dev, &record.fields);
     } else {
         let mut fields = Map::new();
-        for (k, v) in &record.fields {
+        for (k, v) in record.fields.as_object().ok_or("diagnostic is not a map")? {
             if k == "observed_at" {
                 continue;
             }
-            if k == "message" {
-                fields.insert(k.clone(), v.clone().into());
-            } else {
-                flat(k, &value(v), &mut fields);
-            }
+            flat(k, v, &mut fields);
         }
         if priority == "high" {
             fields.insert("priority".into(), "high".into());
@@ -239,10 +223,11 @@ mod tests {
     use super::*;
     #[test]
     fn split_flat_fields_and_utc_timestamps() {
-        let record = TextRecord::from_json_object(
-            "host.device_info",
-            &serde_json::json!({"heap":{"free":1234},"power":{"sleep_entries":7,"cpu_mhz":80,"usb_sleep_blocked":false},"modules":[{"name":"nan","heap_used":80,"running":true}]}),
-        );
+        let record = Record {
+            raw: &[],
+            kind: "host.device_info".into(),
+            fields: serde_json::json!({"heap":{"free":1234},"power":{"sleep_entries":7,"cpu_mhz":80,"usb_sleep_blocked":false},"modules":[{"name":"nan","heap_used":80,"running":true}]}),
+        };
         let text = render(
             &record,
             1_000_000_000,
@@ -266,13 +251,15 @@ mod tests {
     }
     #[test]
     fn panic_message_remains_quoted_on_one_line() {
-        let record = TextRecord::from_json_object(
-            "host.panic",
-            &serde_json::json!({"module":"nan","message":"failed\nat foo"}),
-        );
+        let record = Record {
+            raw: &[],
+            kind: "host.panic".into(),
+            fields: serde_json::json!({"module":"nan","message":"failed\nat foo","label":"[1,2]"}),
+        };
         let text = render(&record, 0, "0123456789abcdef", "high", &[], &[]).unwrap();
         assert_eq!(text.lines().count(), 1);
         let parsed = TextRecord::parse(text.split_once(' ').unwrap().1.trim()).unwrap();
         assert_eq!(parsed.fields["message"], "failed\nat foo");
+        assert_eq!(parsed.fields["label"], "[1,2]");
     }
 }

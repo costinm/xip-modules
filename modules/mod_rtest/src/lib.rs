@@ -11,6 +11,7 @@
 //! Async mode intentionally retains owned calls/future allocations between handlers.
 #![no_std]
 #![feature(allocator_api)]
+#![allow(stable_features)]
 
 extern crate alloc;
 mod probe;

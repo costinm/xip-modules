@@ -1254,7 +1254,7 @@ impl Transfer {
         Ok(n)
     }
     #[inline(never)]
-    fn commit(&mut self, hw: Hw) -> Result<(), i32> {
+    fn commit(&mut self, _hw: Hw) -> Result<(), i32> {
         if self.committing {
             return Ok(());
         }

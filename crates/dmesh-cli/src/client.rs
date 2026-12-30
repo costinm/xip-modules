@@ -16,9 +16,7 @@ use crate::{
 use dmesh_discovery::announce;
 use std::{
     env,
-    io::{ErrorKind, Read},
     net::{Ipv6Addr, SocketAddr, SocketAddrV6},
-    os::fd::AsRawFd,
     sync::atomic::{AtomicU64, Ordering},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -42,7 +40,7 @@ pub(crate) fn is_fatal_diagnostic(line: &str) -> bool {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: dmesh-cli SERIAL|DEVICE --reset\n       dmesh-cli SERIAL|DEVICE --wake [--baud PHYSICAL_UART_BAUD]\n       dmesh-cli SERIAL|DEVICE baud RATE [--from OLD_BAUD]\n       dmesh-cli SERIAL|DEVICE --watch [--reset] [--interactive] [--baud PHYSICAL_UART_BAUD] [--timeout-secs N]\n       dmesh-cli DEVICE METHOD [--field=value ...] [--bearer udp[,uart]]\n       dmesh-cli SERIAL METHOD [--baud PHYSICAL_UART_BAUD] [--timeout-secs N] [--linger-secs N] [--repeat-secs N] [--field=value ...]\n       dmesh-cli devices check|sync [--dry-run]\n       dmesh-cli discover\n       dmesh-cli tcp://HOST:5227 flash.METHOD [--input=PATH] [--output=PATH] [--field=value ...]\n       dmesh-cli SERIAL flash.wifi.join --ssid=NAME [--psk=PASSPHRASE] [-- flash.module.write|flash.runtime.write ...]\n       dmesh-cli SERIAL flash.wifi.info [-- flash.module.write|flash.runtime.write ...]\n       dmesh-cli flash-discover INTERFACE|HOST:PORT|SERIAL\n       dmesh-cli flash-listen INTERFACE\n       dmesh-cli DEVICE wake|sleep|nv KEY[=VALUE]\n       dmesh-cli DEVICE nan.METHOD|power.METHOD [--field=value ...]\n       dmesh-cli NODE check\n       dmesh-cli udp://HOST:PORT --socket PATH"
+        "usage: dmesh-cli SERIAL|DEVICE --reset\n       dmesh-cli SERIAL|DEVICE --wake [--baud PHYSICAL_UART_BAUD]\n       dmesh-cli SERIAL|DEVICE baud RATE [--from OLD_BAUD]\n       dmesh-cli SERIAL|DEVICE --watch [--reset] [--baud PHYSICAL_UART_BAUD] [--timeout-secs N]\n       dmesh-cli DEVICE METHOD [--field=value ...] [--bearer udp[,uart]]\n       dmesh-cli SERIAL METHOD [--baud PHYSICAL_UART_BAUD] [--timeout-secs N] [--linger-secs N] [--repeat-secs N] [--field=value ...]\n       dmesh-cli devices check|sync [--dry-run]\n       dmesh-cli discover\n       dmesh-cli tcp://HOST:5227 flash.METHOD [--input=PATH] [--output=PATH] [--field=value ...]\n       dmesh-cli SERIAL flash.wifi.join --ssid=NAME [--psk=PASSPHRASE] [-- flash.module.write|flash.runtime.write ...]\n       dmesh-cli SERIAL flash.wifi.info [-- flash.module.write|flash.runtime.write ...]\n       dmesh-cli flash-discover INTERFACE|HOST:PORT|SERIAL\n       dmesh-cli flash-listen INTERFACE\n       dmesh-cli DEVICE wake|sleep|nv KEY[=VALUE]\n       dmesh-cli DEVICE nan.METHOD [--field=value ...]\n       dmesh-cli NODE check"
     );
     std::process::exit(2)
 }
@@ -61,7 +59,7 @@ pub(crate) fn mac_encode(value: &[u8]) -> String {
 }
 
 fn native_control_command(arguments: &[String]) -> bool {
-    arguments.first().is_some_and(|target|(!target.contains("://") || target.starts_with("udp://")) && retired_lmesh_error(target).is_none())
+    arguments.first().is_some_and(|target| !target.contains("://") || target.starts_with("udp://"))
         && arguments.get(1).is_some_and(|method|crate::console::is_native(method) || (method.contains('.') && arguments.iter().any(|a|a=="--via" || a.starts_with("--via="))))
 }
 
@@ -75,23 +73,6 @@ pub fn run_dmesh_cli() -> Result<(), String> {
 /// gateway keep one L2/session implementation.
 pub fn run_dmesh_cli_args(args: impl IntoIterator<Item = String>) -> Result<(), String> {
     let mut arguments: Vec<String> = args.into_iter().collect();
-    if arguments
-        .first()
-        .is_some_and(|s| matches!(s.as_str(), "mux-listen" | "mux-serve"))
-    {
-        return Err(
-            "`dmesh-cli mux-listen`/`mux-serve` moved to `ssh-mesh` (configure `SSH_MESH_QMUX_PORT=5229` or `SSH_MESH_QMUX_SOCKET`)"
-                .into(),
-        );
-    }
-    if arguments.first().is_some_and(|s| {
-        s.starts_with("mux://") || s.starts_with("mux+unix://") || s.starts_with("mux+serial://")
-    }) {
-        return Err(format!(
-            "direct `mux` client moved from `dmesh-cli` to `mesh`; use `mesh {} ...` (`qmux://` or `mux+unix://`) via `ssh-mesh`",
-            arguments[0]
-        ));
-    }
     if arguments.get(1).is_some_and(|s| matches!(s.as_str(), "flash.wifi.join" | "flash.wifi.info")) {
         return crate::tcp::wifi(&arguments);
     }
@@ -105,35 +86,11 @@ pub fn run_dmesh_cli_args(args: impl IntoIterator<Item = String>) -> Result<(), 
     }
     if arguments.first().is_some_and(|s|s=="flash-listen") {return crate::tcp::listen(arguments.get(1).ok_or("flash-listen INTERFACE [MAC]")?,arguments.get(2).map(String::as_str));}
     if arguments.first().is_some_and(|s|s=="flash-discover") {return crate::tcp::discover(arguments.get(1).ok_or("flash-discover INTERFACE|HOST:PORT|SERIAL")?);}
-    if arguments.iter().any(|a|a=="--via-now" || a.starts_with("--via-now=")) {return Err("--via-now was removed; install explicit disc relay routes and use --via FIRST_HOP:DCID".into());}
-    if arguments
-        .first()
-        .is_some_and(|target| target.starts_with("http://") || target.starts_with("https://"))
-    {
-        return Err(
-            "http:// gateway calls moved to `mesh`; use e.g. `mesh http://HOST:PORT/_m/mesh/rpc SERVICE.METHOD`"
-                .into(),
-        );
-    }
     if arguments
         .first()
         .is_some_and(|target| target == "console")
     {
         return crate::console::run(&arguments);
-    }
-    if arguments.first().is_some_and(|a| a == "nan-stream") {
-        return Err(
-            "`dmesh-cli nan-stream` moved; stream diagnostics are served via `ssh-mesh` (`mesh`)"
-                .into(),
-        );
-    }
-    if arguments.first().is_some_and(|a| a == "probe")
-        || arguments.get(1).is_some_and(|a| a == "probe.start")
-    {
-        return Err(
-            "`dmesh-cli probe` moved to `mesh` via `ssh-mesh` (use `mesh <target> probe.start bytes=...`)"
-                .into(),
-        );
     }
     if native_control_command(&arguments) {
         return crate::console::run_native(&arguments);
@@ -155,19 +112,8 @@ pub fn run_dmesh_cli_args(args: impl IntoIterator<Item = String>) -> Result<(), 
     if arguments.as_slice() == ["discover"] {
         return run_hosts_discovery();
     }
-    if arguments
-        .first()
-        .is_some_and(|argument| argument == "flash")
-    {
-        return crate::flash::run(&arguments);
-    }
     if arguments.get(1).is_some_and(|argument| argument == "check") {
         return run_check_command(&arguments);
-    }
-    if let Some(target) = arguments.first()
-        && let Some(err) = retired_lmesh_error(target)
-    {
-        return Err(err);
     }
     if arguments
         .get(1)
@@ -214,8 +160,9 @@ pub fn run_dmesh_cli_args(args: impl IntoIterator<Item = String>) -> Result<(), 
                 return Err("--wake accepts only --baud PHYSICAL_UART_BAUD".into());
             }
         }
-        let mut session=crate::xip_wire::XipPort::open_ensuring_baud(arguments[0].clone(),baud)?;
-        session.wake()?;
+        let mut session = uart_codec::host::UartPort::open_ensuring_baud(&arguments[0], baud)
+            .map_err(|e| e.to_string())?;
+        session.wake_blocking().map_err(|e| e.to_string())?;
         println!("{}",serde_json::json!({"awake":true}));
         return Ok(());
     }
@@ -246,9 +193,6 @@ pub fn run_dmesh_cli_args(args: impl IntoIterator<Item = String>) -> Result<(), 
             append_catalog_uart_baud(&mut arguments, &profile);
         }
         return run_serial_watch(&arguments);
-    }
-    if arguments.first().is_some_and(|target| target.starts_with("tcp://")) {
-        return run_tcp_service_client(&arguments);
     }
     if let Some(target) = arguments
         .first()
@@ -411,19 +355,6 @@ fn run_check_command(arguments: &[String]) -> Result<(), String> {
     run_serial_direct_discovery(&target, explicit_baud)
 }
 
-fn retired_lmesh_error(target: &str) -> Option<String> {
-    match target {
-        "lmesh" | "lmesh://lmesh" => Some(
-            "lmesh control moved to `mesh`; use e.g. `mesh lmesh <METHOD>`".to_owned(),
-        ),
-        _ => target.strip_prefix("uds://").map(|path| {
-            format!(
-                "UDS control moved to `mesh`; use e.g. `mesh unix://{path} <METHOD>`"
-            )
-        }),
-    }
-}
-
 /// Direct physical reset for the client that owns the serial port.  This is
 /// intentionally outside any retired forwarding service.
 fn reset_serial(path: &str) -> Result<(), String> {
@@ -464,16 +395,7 @@ fn run_serial_stream_command(arguments: &[String]) -> Result<(), String> {
     let body = encode_stream_argv_with_id(&service_arguments, fresh_request_id())
         .map_err(|error| error.to_string())?;
     let path = arguments.first().ok_or("missing serial path")?;
-    let probe_request = frpc::envelope::decode(&body)
-        .and_then(quic_tools::decode_probe_start_record)
-        .filter(|(_, request)| request.peer.is_none());
     let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
-    if probe_request.is_some() {
-        return Err(
-            "`dmesh-cli` client stream probe moved to `mesh` via `ssh-mesh` (use `mesh <target> probe.start bytes=...`)"
-                .into(),
-        );
-    }
     if !timeout_explicit { timeout = stream_request_timeout(&body)?; }
     let repeat_arguments = service_arguments.clone();
     let _last_response = runtime.block_on(crate::node_client::request_uart_monitor(
@@ -643,12 +565,10 @@ fn run_serial_watch(arguments: &[String]) -> Result<(), String> {
     }
     let mut baud = None;
     let mut timeout = Duration::from_secs(90);
-    let mut interactive = false;
     let mut reset_after_open = false;
     let mut index = 2;
     while index < arguments.len() {
         match arguments[index].as_str() {
-            "--interactive" => interactive = true,
             // Keep the serial file open while resetting so the following
             // watch captures ROM, Stage2, and Main output. This is a
             // troubleshooting-only opt-in; a normal watch never toggles a
@@ -692,58 +612,11 @@ fn run_serial_watch(arguments: &[String]) -> Result<(), String> {
         session.reset()?;
         println!("dmesh_uart_watch_reset target={path} line=RTS pulse_ms=120");
     }
-    if interactive {
-        unsafe {
-            let flags = libc::fcntl(std::io::stdin().as_raw_fd(), libc::F_GETFL);
-            if flags < 0
-                || libc::fcntl(
-                    std::io::stdin().as_raw_fd(),
-                    libc::F_SETFL,
-                    flags | libc::O_NONBLOCK,
-                ) != 0
-            {
-                return Err(std::io::Error::last_os_error().to_string());
-            }
-        }
-        eprintln!("dmesh_uart_interactive commands=SERVICE [field=value ...]|quit");
-    }
     let mut text_filter = WatchTextFilter::default();
     let mut transport_packets = 0u64;
     let mut observations = 0u64;
-    let mut stdin_buffer = String::new();
-    let mut stdin_bytes = [0u8; 256];
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
-        if interactive {
-            match std::io::stdin().read(&mut stdin_bytes) {
-                Ok(used) if used != 0 => {
-                    stdin_buffer.push_str(&String::from_utf8_lossy(&stdin_bytes[..used]));
-                    while let Some(newline) = stdin_buffer.find('\n') {
-                        let line = stdin_buffer[..newline].trim().to_owned();
-                        stdin_buffer.drain(..=newline);
-                        if line.is_empty() {
-                            continue;
-                        }
-                        if line == "quit" || line == "exit" {
-                            println!("dmesh_uart_interactive exit");
-                            return Ok(());
-                        }
-                        match parse_interactive_service_command(&line).and_then(|_| {
-                            Err(
-                                "interactive service requests require a one-shot UART session"
-                                    .into(),
-                            )
-                        }) {
-                            Ok(()) => {}
-                            Err(error) => eprintln!("dmesh_uart_interactive error={error}"),
-                        }
-                    }
-                }
-                Ok(_) => {}
-                Err(error) if error.kind() == ErrorKind::WouldBlock => {}
-                Err(error) => return Err(error.to_string()),
-            }
-        }
         session.poll_diagnostics(Duration::from_millis(2))?;
         for event in session.drain_events() {
             observations = observations.saturating_add(1);
@@ -786,110 +659,6 @@ fn run_serial_watch(arguments: &[String]) -> Result<(), String> {
     session.assert_healthy()
 }
 
-/// Line-oriented command vocabulary for a serial watch pane.  It intentionally
-/// uses the same schema-driven tagged request as one-shot UART and UDP calls.
-fn parse_interactive_service_command(line: &str) -> Result<Vec<u8>, String> {
-    let command = line.split_whitespace().next().ok_or("empty command")?;
-    if !is_stream_command_name(command) {
-        return Err(format!("unknown schema service {command}"));
-    }
-    let record = encode_stream_command_with_id(line, fresh_request_id())
-        .map_err(|error| error.to_string())?;
-    Ok(record)
-}
-
-/// Execute one service operation directly over the UDP QUIC-lite bearer.
-/// The node owns association setup, packet processing, and stream flow control;
-/// the CLI only opens a byte stream and renders the returned tagged record.
-fn run_tcp_service_client(arguments: &[String]) -> Result<(), String> {
-    let (arguments, timeout_override) = split_udp_timeout(arguments)?;
-    let peer = parse_udp_peer(arguments.first().and_then(|s| s.strip_prefix("tcp://"))
-        .ok_or("missing tcp:// endpoint")?)?;
-    arguments.get(1).filter(|s| is_stream_command_name(s))
-        .ok_or("missing schema service")?;
-    let request = encode_stream_argv_with_id(&arguments[1..], fresh_request_id())
-        .map_err(|e| e.to_string())?;
-    let timeout = timeout_override.unwrap_or(stream_request_timeout(&request)?);
-    let probe = frpc::envelope::decode(&request)
-        .and_then(quic_tools::decode_probe_start_record);
-    let runtime = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
-    runtime.block_on(async {
-        tokio::time::timeout(timeout, async {
-            let mut stream = tokio::net::TcpStream::connect(peer).await.map_err(|e| e.to_string())?;
-            stream.set_nodelay(true).map_err(|e| e.to_string())?;
-            if let Some((id, probe)) = probe {
-                if probe.peer.is_some() { return Err("TCP probe peer forwarding is not supported".into()); }
-                let mut header = [0; quic_tools::PROBE_REQUEST_MAX];
-                let used = quic_tools::encode_probe_handler_request(probe, id, &mut header)
-                    .ok_or("probe header does not fit")?;
-                let result = if probe.direction == quic_tools::ProbeDirection::Both {
-                    let mut down = tokio::net::TcpStream::connect(peer).await.map_err(|e| e.to_string())?;
-                    down.set_nodelay(true).map_err(|e| e.to_string())?;
-                    quic_tools::stream_client::probe_duplex(&mut stream, &mut down, probe, id).await
-                } else {
-                    quic_tools::stream_client::probe(&mut stream, &header[..used], probe).await
-                }.map_err(|e| e.to_string())?;
-                println!("dmesh_cli_probe bearer=tcp target={peer} direction={} bytes={} elapsed_us={} upload_mbps={:.3} download_mbps={:.3} upload_elapsed_us={} download_elapsed_us={} callback_errors={:?}",
-                    probe.direction.as_str(), result.bytes, result.elapsed_us,
-                    result.upload_mbps(), result.download_mbps(), result.upload_elapsed_us,
-                    result.download_elapsed_us, result.callback_errors);
-            } else {
-                let started = Instant::now();
-                let response = quic_tools::stream_client::exchange(&mut stream, &[&request]).await
-                    .map_err(|e| e.to_string())?;
-                println!("dmesh_cli_stream_command target={peer} fin=true bytes={} elapsed_us={} {}",
-                    response.len(), started.elapsed().as_micros(), render_stream_response(&request, &response));
-            }
-            Ok(())
-        }).await.map_err(|_| format!("TCP stream timed out after {timeout:?}"))?
-    })
-}
-
-#[cfg(test)]
-mod tcp_stream_tests {
-    #[test]
-    fn cli_tcp_probe_uses_registered_handler_for_all_directions() {
-        for direction in ["upload", "download", "both"] {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let address = listener.local_addr().unwrap();
-            listener.set_nonblocking(true).unwrap();
-            let server = std::thread::spawn(move || {
-                tokio::runtime::Runtime::new().unwrap().block_on(async {
-                    async fn serve_probe_tcp(stream: tokio::net::TcpStream) -> std::io::Result<()> {
-                        let (env, mut framed) = mesh::read_envelope_prefix(stream).await?;
-                        let id = env.id.unwrap_or(1);
-                        let fields = env.record().and_then(|rec| rec.fields).map(|f| f.to_vec());
-                        quic_tools::stream_client::serve_framed_probe_stream(
-                            id,
-                            fields.as_deref(),
-                            &mut framed,
-                        )
-                        .await
-                    }
-                    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
-                    tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                        let first = listener.accept().await.unwrap().0;
-                        if direction == "both" {
-                            let second = listener.accept().await.unwrap().0;
-                            tokio::try_join!(serve_probe_tcp(first), serve_probe_tcp(second))
-                                .unwrap();
-                        } else {
-                            serve_probe_tcp(first).await.unwrap();
-                        }
-                    })
-                    .await
-                    .unwrap();
-                });
-            });
-            let arguments = vec![format!("tcp://{address}"), "probe.start".into(),
-                "bytes=65537".into(), "packet_size=1024".into(), format!("direction={direction}"),
-                "verify=true".into(), "--timeout-secs".into(), "10".into()];
-            super::run_tcp_service_client(&arguments).unwrap();
-            server.join().unwrap();
-        }
-    }
-}
-
 pub(crate) fn run_udp_service_client(arguments: &[String]) -> Result<(), String> {
     run_udp_service_client_inner(arguments)
 }
@@ -909,32 +678,18 @@ fn run_udp_service_client_inner(arguments: &[String]) -> Result<(), String> {
     let request = encode_stream_argv_with_id(&arguments[1..], fresh_request_id())
         .map_err(|error| error.to_string())?;
     let timeout = timeout_override.unwrap_or(stream_request_timeout(&request)?);
-    let probe_request = quic_tools::decode_probe_start_record(
-        frpc::envelope::decode(&request).ok_or("invalid tagged request")?,
-    );
     let started = Instant::now();
     let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
-    let response = {
-        if probe_request
-            .as_ref()
-            .is_some_and(|(_, request)| request.peer.is_none())
-        {
-            return Err(
-                "`dmesh-cli` client stream probe moved to `mesh` via `ssh-mesh` (use `mesh <target> probe.start bytes=...`)"
-                    .into(),
-            );
-        }
-        runtime
-            .block_on(crate::node_client::request_udp_with_uart(
-                udp_bind_for_peer(peer),
-                peer,
-                uart_path.as_deref(),
-                uart_baud,
-                &request,
-                timeout,
-            ))?
-            .bytes
-    };
+    let response = runtime
+        .block_on(crate::node_client::request_udp_with_uart(
+            udp_bind_for_peer(peer),
+            peer,
+            uart_path.as_deref(),
+            uart_baud,
+            &request,
+            timeout,
+        ))?
+        .bytes;
     println!(
         "dmesh_cli_stream_command target={peer} fin=true bytes={} elapsed_us={} {}",
         response.len(),
@@ -1043,21 +798,7 @@ fn stream_request_timeout(request: &[u8]) -> Result<Duration, String> {
         let options=dmesh_discovery::discovery_nodes::Options::decode(record.fields).ok_or("invalid discovery.nodes options")?;
         return Ok(Duration::from_millis(options.duration_ms as u64+3000));
     }
-    Ok(quic_tools::decode_probe_start_record(record)
-        .map(|(_, request)| probe_request_timeout(request.total_bytes()))
-        .unwrap_or_else(|| Duration::from_secs(3)))
-}
-
-/// Allow a full-rate UART probe at 115200 baud, with headroom for QUIC
-/// framing, retransmission, and device scheduling. The caller can override
-/// this per request with `--timeout-secs`.
-fn probe_request_timeout(bytes: u64) -> Duration {
-    Duration::from_secs(
-        bytes
-            .saturating_add(8 * 1024 - 1)
-            .div_euclid(8 * 1024)
-            .max(45),
-    )
+    Ok(Duration::from_secs(3))
 }
 
 /// Remove the CLI-only object source selector before schema encoding.  A
@@ -1146,7 +887,8 @@ fn run_catalog_target_service(arguments: &[String], profile: &DeviceProfile) -> 
                 // Extend Main's CPU-awake lease without replacing its radio
                 // profile or persistent policy. Use the shared UART record,
                 // not a probe-specific transport.set workaround.
-                crate::xip_wire::XipPort::ensure_baud(&path.display().to_string(), profile.uart_baud)?;
+                uart_codec::host::UartPort::ensure_baud(&path.display().to_string(), profile.uart_baud)
+                    .map_err(|e| e.to_string())?;
                 let mut session =
                     DeviceSession::open(&path.display().to_string(), profile.uart_baud)?;
                 session.send_wake()
@@ -1891,7 +1633,7 @@ mod tests {
     #[test]
     fn udp_timeout_is_host_only_and_accepts_both_spellings() {
         for suffix in [vec!["--timeout-secs", "120"], vec!["--timeout-secs=120"]] {
-            let mut args = vec!["udp://[::1]:3339".to_string(), "probe.start".to_string()];
+            let mut args = vec!["udp://[::1]:3339".to_string(), "status".to_string()];
             args.extend(suffix.into_iter().map(str::to_string));
             let (retained, timeout) = super::split_udp_timeout(&args).unwrap();
             assert_eq!(retained, args[..2]);
@@ -1904,7 +1646,7 @@ mod tests {
     }
     use super::{
         DeviceTarget, device_target_matches_announce, parse_serial_stream_arguments,
-        probe_request_timeout, split_catalog_bearers,
+        split_catalog_bearers,
     };
     use std::time::Duration;
 
@@ -2035,16 +1777,6 @@ mod tests {
     }
 
     #[test]
-    fn probe_timeout_scales_for_large_uart_workloads() {
-        assert_eq!(probe_request_timeout(64 * 1024), Duration::from_secs(45));
-        assert_eq!(probe_request_timeout(1024 * 1024), Duration::from_secs(128));
-        assert_eq!(
-            probe_request_timeout(64 * 1024 * 1024),
-            Duration::from_secs(8192)
-        );
-    }
-
-    #[test]
     fn mac_only_catalog_target_matches_its_discovered_link_local_address() {
         let mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
         let mut announce = dmesh_discovery::announce::Announce::discovery([1; 16], 16, 1);
@@ -2073,7 +1805,7 @@ mod tests {
 mod native_uart_routing_tests {
     #[test]
     fn native_controls_use_udp_and_uart_while_preserving_other_backends() {
-        for (target,expected) in [("lora1",true),("/dev/ttyUSB0",true),("lmesh",false),
+        for (target,expected) in [("lora1",true),("/dev/ttyUSB0",true),
             ("udp://[::1]:3339",true),("tcp://host:5226",false),("mux://host:5229",false),("http://host:18480",false)] {
             assert_eq!(super::native_control_command(&[target.into(),"wifi.status".into()]),expected,"{target}");
         }
@@ -2154,39 +1886,5 @@ mod live_observation_tests {
             assert_eq!(parse_supported_baud(&rate.to_string(), "target"), Ok(rate));
         }
         assert!(parse_supported_baud("123456", "target").is_err());
-    }
-
-    #[test]
-    fn retired_http_and_lmesh_commands_direct_callers_to_mesh() {
-        let http_err = run_dmesh_cli_args([
-            "http://127.0.0.1:18480".to_owned(),
-            "status.text".to_owned(),
-        ])
-        .unwrap_err();
-        assert!(http_err.contains("mesh"));
-
-        let lmesh_err = run_dmesh_cli_args(["lmesh".to_owned(), "status".to_owned()]).unwrap_err();
-        assert!(lmesh_err.contains("mesh"));
-
-        for args in [
-            vec!["mux-listen".to_owned()],
-            vec!["mux-serve".to_owned()],
-            vec!["mux://127.0.0.1:5229".to_owned()],
-            vec!["mux+unix:///tmp/demo.mux.sock".to_owned()],
-            vec!["mux+serial:///dev/ttyUSB0".to_owned()],
-            vec!["nan-stream".to_owned()],
-            vec!["probe".to_owned(), "udp://127.0.0.1:3339".to_owned()],
-            vec![
-                "/dev/ttyUSB0".to_owned(),
-                "probe.start".to_owned(),
-                "bytes=1024".to_owned(),
-            ],
-        ] {
-            let err = run_dmesh_cli_args(args.clone()).unwrap_err();
-            assert!(
-                err.contains("mesh") || err.contains("ssh-mesh"),
-                "expected mesh redirect for {args:?}, got: {err}"
-            );
-        }
     }
 }

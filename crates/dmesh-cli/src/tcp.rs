@@ -22,16 +22,6 @@ fn tool(name: &str) -> Result<serde_json::Value, String> {
         .ok_or_else(|| format!("unknown flash stream method {name}"))
 }
 fn recovery_announcement(data: &[u8]) -> Option<serde_json::Value> {
-    // Receive compatibility for boards not migrated yet; new firmware emits CBOR only.
-    if let Ok(text)=std::str::from_utf8(data) {
-        if text.starts_with("esp-wifi-loader v=1 ") {
-            let mut value=serde_json::Map::new();
-            for field in text.split_whitespace() {
-                if let Some((k,v))=field.split_once('=') { value.insert(k.into(),v.into()); }
-            }
-            return Some(value.into());
-        }
-    }
     let mut d = fval::wire::Decoder::new(data);
     match d.next().ok()? {
         fval::wire::Token::BeginMap
@@ -89,19 +79,20 @@ fn recovery_announcement(data: &[u8]) -> Option<serde_json::Value> {
 }
 pub(crate) fn discover(target: &str) -> Result<(), String> {
     if target.starts_with("/dev/") {
-        use crate::xip_wire::{encode_record, Event, Reader, XipPort};
-        let mut port = XipPort::open(target.to_owned()).map_err(|e| e.to_string())?;
-        port.wake()?;
+        use uart_codec::host::UartPort;
+        use uart_codec::{PortEvent as Event, PortFrameReader as Reader, encode_port_record as encode_record};
+        let mut port = UartPort::open(target, None).map_err(|e| e.to_string())?;
+        port.wake_blocking().map_err(|e| e.to_string())?;
         let mut next = std::time::Instant::now();
         let until = std::time::Instant::now() + Duration::from_secs(6);
         let mut reader = Reader::default();
         while std::time::Instant::now() < until {
             if std::time::Instant::now() >= next {
-                port.write_all(&encode_record(250, b"discover"))
+                port.write_all_blocking(&encode_record(250, b"discover"))
                     .map_err(|e| e.to_string())?;
                 next = std::time::Instant::now() + Duration::from_millis(250);
             }
-            let bytes = port.read().map_err(|e| e.to_string())?;
+            let bytes = port.read_raw_nonblocking().map_err(|e| e.to_string())?;
             for event in reader.feed(&bytes) {
                 if let Event::Record(250, data) = event {
                     if let Some(record) = recovery_announcement(&data) {
@@ -630,9 +621,13 @@ mod discovery_tests {
                 let (n, source) = socket.recv_from(&mut buf).unwrap();
                 assert_eq!(&buf[..n], b"discover");
                 if attempt == 2 {
-                    socket
-                        .send_to(b"esp-wifi-loader v=1 mac=02:00:00:00:00:01", source)
-                        .unwrap();
+                    let mut e = fval::wire::Encoder::to_vec();
+                    e.begin_map().unwrap();
+                    e.u64(0).unwrap(); e.u64(44).unwrap();
+                    e.u64(1).unwrap(); e.u64(1).unwrap();
+                    e.u64(3).unwrap(); e.bytes(&[2, 0, 0, 0, 0, 1]).unwrap();
+                    e.end().unwrap();
+                    socket.send_to(&e.finish_vec(), source).unwrap();
                 }
             }
         });
@@ -652,7 +647,8 @@ mod discovery_tests {
 /// One serial owner watches logs, waits for the recovery response, then optionally
 /// uploads over TCP while continuing to drain the same console.
 pub(crate) fn wifi(args: &[String]) -> Result<(), String> {
-    use crate::xip_wire::{encode_record, Event, Reader, XipPort};
+    use uart_codec::host::UartPort;
+    use uart_codec::{PortEvent as Event, PortFrameReader as Reader, encode_port_record as encode_record};
     use std::sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -688,8 +684,8 @@ pub(crate) fn wifi(args: &[String]) -> Result<(), String> {
             profile.uart_baud,
         )
     };
-    let mut port = XipPort::open_ensuring_baud(serial, baud)?;
-    port.wake()?;
+    let mut port = UartPort::open_ensuring_baud(&serial, baud).map_err(|e| e.to_string())?;
+    port.wake_blocking().map_err(|e| e.to_string())?;
     let mut reader = Reader::default();
     let deadline = std::time::Instant::now() + Duration::from_secs(75);
     let mut next = std::time::Instant::now();
@@ -703,13 +699,13 @@ pub(crate) fn wifi(args: &[String]) -> Result<(), String> {
             return Err("no recovery Wi-Fi reply within 75 seconds".into());
         }
         if std::time::Instant::now() >= next {
-            port.write_all(&encode_record(248, &[]))
+            port.write_all_blocking(&encode_record(248, &[]))
                 .map_err(|e| e.to_string())?;
-            port.write_all(&encode_record(250, &request))
+            port.write_all_blocking(&encode_record(250, &request))
                 .map_err(|e| e.to_string())?;
             next = std::time::Instant::now() + Duration::from_secs(1);
         }
-        let bytes = port.read().map_err(|e| e.to_string())?;
+        let bytes = port.read_raw_nonblocking().map_err(|e| e.to_string())?;
         let mut answer = None;
         for event in reader.feed(&bytes) {
             if let Event::Record(250, data) = event {
@@ -750,12 +746,12 @@ pub(crate) fn wifi(args: &[String]) -> Result<(), String> {
         let mut next = std::time::Instant::now();
         while !stop.load(Ordering::Relaxed) {
             if std::time::Instant::now() >= next {
-                if port.write_all(&encode_record(248, &[])).is_err() {
+                if port.write_all_blocking(&encode_record(248, &[])).is_err() {
                     break;
                 }
                 next = std::time::Instant::now() + Duration::from_secs(1);
             }
-            match port.read() {
+            match port.read_raw_nonblocking() {
                 Ok(bytes) => {
                     reader.feed(&bytes);
                     let text = reader.take_text();

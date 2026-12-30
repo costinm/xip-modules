@@ -6,7 +6,7 @@
 //!
 //! **One linear memory.** Every module of a runtime imports the same memory (`--import-memory`), created here with a fixed
 //! size, so that its base address never changes. Layout, low to high: page 0 (reserved: 0 is never a valid pointer), the
-//! module slots (module N is linked at `N * 64 KiB`, data then stack), then *regions* the runtime asks for with
+//! module slots (each PIC module is instantiated at `N * 64 KiB` via `__memory_base` and `__stack_pointer`, data then stack), then *regions* the runtime asks for with
 //! [`WasmSpace::region`]: the packet pool storage, a heap per module for `mem_alloc`, state blocks, and the host's scratch area
 //! (the `Call`). A pointer the runtime gives a module (`pkt_buf`, `mem_alloc`) has to lie in a region: the runtime builds its
 //! pool and heaps over them. A module sees a pointer as an offset into the memory.
@@ -17,20 +17,59 @@ mod vtable;
 pub mod arena;
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
-use wasmi::{AsContextMut, Caller, Engine, Linker, Memory, MemoryType, Module, Store, Table, TypedFunc, Val};
+use wasmi::{AsContextMut, Caller, Engine, ExternType, Global, Linker, Memory, MemoryType, Module, Mutability, Ref, Store, Table, TableType, TypedFunc, Val};
 use xip_abi::{Call, Host, Hw, ERR_ARG, ERR_UNSUPPORTED};
 
 pub const PAGE: usize = 65536;
 /// Module `i` (1-based) is linked at `i * SLOT_BYTES`.
 pub const SLOT_BYTES: usize = PAGE;
 pub const SLOTS: usize = 8;
+const MIN_STACK: usize = 16 * 1024;
 const CALL_BYTES: usize = 88;
 const SCRATCH: usize = 256 * 1024;
 
-/// The link base of a module slot, for `--global-base`.
+/// The base offset of a module slot, passed as `env.__memory_base`.
 pub fn slot_base(slot: usize) -> usize {
     assert!((1..=SLOTS).contains(&slot));
     slot * SLOT_BYTES
+}
+
+fn read_uleb128(data: &mut &[u8]) -> Option<usize> {
+    let mut result = 0usize;
+    let mut shift = 0u32;
+    loop {
+        let (&byte, rest) = data.split_first()?;
+        *data = rest;
+        let low = (byte & 0x7f) as usize;
+        if shift >= usize::BITS || (low.checked_shl(shift)? >> shift) != low {
+            return None;
+        }
+        result |= low << shift;
+        if byte & 0x80 == 0 {
+            return Some(result);
+        }
+        shift += 7;
+    }
+}
+
+fn dylink_memory_size(module: &Module) -> Option<usize> {
+    for section in module.custom_sections() {
+        if section.name() != "dylink.0" {
+            continue;
+        }
+        let mut data = section.data();
+        while let Some((&kind, rest)) = data.split_first() {
+            data = rest;
+            let len = read_uleb128(&mut data)?;
+            let (body, next) = data.split_at_checked(len)?;
+            data = next;
+            if kind == 1 {
+                let mut body = body;
+                return read_uleb128(&mut body);
+            }
+        }
+    }
+    None
 }
 
 /// Memory the runtime builds a pool or a heap over: `ptr` is native, `addr` is what modules see.
@@ -141,7 +180,6 @@ pub struct WasmSpace {
     engine: Engine,
     linker: Linker<Ctx>,
     store: RefCell<Store<Ctx>>,
-    memory: Memory,
     base: usize,
     size: usize,
     next: Cell<usize>,
@@ -352,7 +390,6 @@ impl WasmSpace {
             engine,
             linker,
             store: RefCell::new(store),
-            memory,
             base,
             size: total,
             next: Cell::new(first),
@@ -398,17 +435,47 @@ impl WasmSpace {
         p > self.base && p < self.base + self.size
     }
 
-    /// Instantiate `bytes`, a module linked for `slot` (see [`slot_base`]), replacing what the slot held: its memory is cleared first, so
-    /// a module that is loaded again starts like a new one.
+    /// Instantiate `bytes`, a position-independent wasm module, into `slot` (see [`slot_base`]), replacing what the slot held: its memory is cleared first, so
+    /// a module that is loaded again starts like a new one. Non-PIC modules that export `__indirect_function_table` remain supported.
     pub fn load(&self, slot: usize, bytes: &[u8]) -> Result<(), String> {
         assert!((1..=SLOTS).contains(&slot));
         let module = Module::new(&self.engine, bytes).map_err(|e| e.to_string())?;
+        if let Some(mem_size) = dylink_memory_size(&module) {
+            if mem_size.saturating_add(MIN_STACK) > SLOT_BYTES {
+                return Err(format!("wasm module static data ({mem_size} B) exceeds slot ({SLOT_BYTES} B)"));
+            }
+        }
+        let base = slot_base(slot);
         // SAFETY: the slot is inside the memory
-        unsafe { std::ptr::write_bytes((self.base + slot_base(slot)) as *mut u8, 0, SLOT_BYTES) };
+        unsafe { std::ptr::write_bytes((self.base + base) as *mut u8, 0, SLOT_BYTES) };
         let mut store = self.store.try_borrow_mut().map_err(|_| "cannot load a module inside a call".to_string())?;
-        let instance = self.linker.instantiate_and_start(&mut *store, &module).map_err(|e| e.to_string())?;
+        let mut linker = self.linker.clone();
+        let memory_base = Global::new(&mut *store, Val::I32(base as i32), Mutability::Const);
+        let table_base = Global::new(&mut *store, Val::I32(1), Mutability::Const);
+        let stack_pointer = Global::new(&mut *store, Val::I32((base + SLOT_BYTES) as i32), Mutability::Var);
+        linker.define("env", "__memory_base", memory_base).map_err(|e| e.to_string())?;
+        linker.define("env", "__table_base", table_base).map_err(|e| e.to_string())?;
+        linker.define("env", "__stack_pointer", stack_pointer).map_err(|e| e.to_string())?;
+        let mut imported_table = None;
+        for imp in module.imports() {
+            if imp.module() == "env" && imp.name() == "__indirect_function_table" {
+                if let ExternType::Table(tt) = imp.ty() {
+                    let min = u32::try_from(tt.minimum()).map_err(|_| "wasm function table too large".to_string())?;
+                    let size = min.checked_add(1).ok_or_else(|| "wasm function table too large".to_string())?;
+                    let max = tt.maximum().map(|m| u32::try_from(m).unwrap_or(u32::MAX).max(size));
+                    let table = Table::new(&mut *store, TableType::new(tt.element(), size, max), Ref::null(tt.element()))
+                        .map_err(|e| e.to_string())?;
+                    linker.define("env", "__indirect_function_table", table).map_err(|e| e.to_string())?;
+                    imported_table = Some(table);
+                }
+            }
+        }
+        let instance = linker.instantiate_and_start(&mut *store, &module).map_err(|e| e.to_string())?;
+        if let Ok(relocs) = instance.get_typed_func::<(), ()>(&*store, "__wasm_apply_data_relocs") {
+            relocs.call(&mut *store, ()).map_err(|e| format!("__wasm_apply_data_relocs: {e}"))?;
+        }
         let handle = instance.get_typed_func(&*store, "xip_handle").map_err(|e| format!("xip_handle: {e}"))?;
-        let table = instance.get_export(&*store, "__indirect_function_table").and_then(|e| e.into_table());
+        let table = imported_table.or_else(|| instance.get_export(&*store, "__indirect_function_table").and_then(|e| e.into_table()));
         self.modules.borrow_mut()[slot] = Some(Mod { handle, table });
         Ok(())
     }

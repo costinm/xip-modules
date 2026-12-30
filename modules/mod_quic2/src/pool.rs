@@ -95,6 +95,7 @@ impl XipPacket {
     }
 
     /// Return the underlying runtime packet handle.
+    #[allow(dead_code)]
     #[inline]
     pub fn handle(&self) -> u32 {
         self.handle

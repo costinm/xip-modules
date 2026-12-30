@@ -2897,6 +2897,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "uart-codec",
  "wasm3-c",
  "wat",
  "xip-abi",

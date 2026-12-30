@@ -11,7 +11,6 @@ pub mod inventory;
 mod node_client;
 mod schema;
 pub mod uart;
-pub mod xip_wire;
 
 pub use client::{run_dmesh_cli, run_dmesh_cli_args};
 pub use uart::{DeviceSession, DeviceSessionEvent};
@@ -41,8 +40,6 @@ pub async fn request_uart_record_with_linger(
 }
 
 mod console;
-
-mod flash;
 
 mod via;
 

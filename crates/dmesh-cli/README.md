@@ -1,10 +1,11 @@
 # dmesh-cli
 
-dmesh-cli sends tagged CBOR service requests over Wi-Fi/UDP or a local serial
-port. Most remote communication should use the faster Wi-Fi path. In the
-examples, DEVICE is the name of a device record, OBSERVER is a reachable
-device that can observe NAN, and SERIAL is a local /dev/serial/by-id/... path.
-Use your own names and addresses; the examples are syntax, not lab targets.
+dmesh-cli sends FVal2 (`fval::wire`) service requests over Wi-Fi/UDP or a local serial
+port. Generic mesh RPC (`dgram://`, `quic://`, `via://`, `lmesh`, `http://`, `probe.start`)
+lives in `mesh` (`ssh-mesh`). In the examples, DEVICE is the name of a device record,
+OBSERVER is a reachable device that can observe NAN, and SERIAL is a local
+`/dev/serial/by-id/...` path. Use your own names and addresses; the examples are
+syntax, not lab targets.
 
 Firmware and module updates normally use mod_flash over TCP 5227. Recovery needs
 only Main + mod_flash. `dmesh-cli SERIAL flash.wifi.join --ssid=NETWORK
@@ -27,22 +28,9 @@ an optimized build.
 UART and BLE are intended for companion devices that add radios or protocols
 to a Linux host or Android device. UART also provides local boot logs and
 repair diagnostics. UART remains a normal QUIC-lite packet transport for
-service requests, checks, probes, and log streams, but firmware object upload
+service requests, checks, and log streams, but firmware object upload
 is Wi-Fi-only. dmesh-cli opens a serial port or UDP to send commands; lmesh
 owns the Linux Wi-Fi radio.
-
-For Android's local HTTP gateway, forward the app's HTTP port and use the same
-service method names. The gateway converts JSON records to the registered
-tagged-CBOR handlers; adb carries only the TCP forward, not a control command.
-If the HTTP service requires an API key, set `DMESH_HTTP_API_KEY` for the call.
-HTTP fields infer booleans and unsigned integers; prefix a numeric-looking
-text value with `text:` (for example `--ssid=text:1234`).
-
-~~~sh
-adb -s SERIAL forward tcp:18480 tcp:18480
-dmesh-cli http://127.0.0.1:18480 radio.history --limit=32
-dmesh-cli http://127.0.0.1:18480 transport.set --mode=6
-~~~
 
 ~~~sh
 . ./env.sh
@@ -127,14 +115,12 @@ separate. See [device configuration and files](../../notes/docs/devices.md).
 `dmesh-cli devices key-init` creates `~/.ssh/dmesh.key`, a private P-256 PKCS#8
 PEM key. Keep it backed up and excluded from Git. Device credentials are derived
 from this key and the public device identity; inventory metadata contains none.
-Status snapshots contain actual device file contents. `dmesh-cli devices provision NAME --serial=/dev/serial/by-id/DEVICE`
-checks the device's signed identity and provisions the derived credential over
-USB, replacing previous credentials. It needs runtime provisioning support.
+Status snapshots contain actual device file contents.
 
 ## Native module console
 
 For generic C/Rust Main, use `dmesh-cli console SERIAL sys.status`.
-This sends a correlated CBOR envelope over native module PPP, using embedded
+This sends a correlated FVal2 envelope over native module PPP, using embedded
 component catalogs. It is separate from FW's QUIC-backed `dmesh-cli SERIAL
 sys.status`. Names and argument parsing stay on the host:
 
@@ -148,8 +134,8 @@ dmesh-cli console SERIAL wifi.scan
 ~~~
 
 `console` defaults to `sys.status` when no method is given. `--port N`
-selects the PPP port (default 247, 0xf7, the QUIC port: every request is an envelope in a 0x444d0002 long packet, `xip_wire::wrap_request`, and the answer comes back as one, `xip_wire::unwrap_answer`), and `--seconds N` bounds the response wait
-(default 6). Results are JSON with numeric CBOR keys preserved and bytes rendered
+selects the PPP port (default 247, 0xf7, the QUIC port: every request is an envelope in a 0x444d0002 long packet via `uart_codec::wrap_cbor_request`, and the answer comes back as one via `uart_codec::unwrap_cbor_answer`), and `--seconds N` bounds the response wait
+(default 6). Results are JSON with numeric FVal2 keys preserved and bytes rendered
 as `hex:`; the sys status module list is `.result["4"]`. A scan returning -5 is still
 busy: poll again about a second later. Use `--watch` for boot/platform logs.
 The old text console command path is removed.
@@ -195,7 +181,6 @@ then signed discovery and NAN wake when needed:
 ~~~sh
 dmesh-cli DEVICE status
 dmesh-cli DEVICE telemetry.nan_status
-dmesh-cli DEVICE probe.start --bytes=4096 --packet_size=256
 ~~~
 
 For step-by-step diagnosis, ask a reachable observer:
@@ -225,8 +210,7 @@ dmesh-cli DEVICE --reset                            # Pulse the local serial RTS
 
 log.watch is a service request and can use Wi-Fi. --watch and
 --reset require a local serial path or a catalog entry with serial_id; they
-cannot reset a remote device through lmesh. --watch --interactive also accepts
-terminal input. A physical UART bridge starts at 115200; RISC-V devices (`esp32c2`/`c3`/`c5`/`c6`/`h2`/`p4`)
+cannot reset a remote device through lmesh. A physical UART bridge starts at 115200; RISC-V devices (`esp32c2`/`c3`/`c5`/`c6`/`h2`/`p4`)
 default to `uart_baud = 2000000` in device config (`device.toml`, configurable via
 `dmesh-cli devices baud DEVICE RATE|default` so slower bridges or classic `esp32`
 boards can keep `115200` or pick an intermediate rate). Opening a configured serial
@@ -260,26 +244,17 @@ dmesh-cli DEVICE telemetry.memory        # Packet pool and memory observations (
 dmesh-cli DEVICE telemetry.bearers       # Per-bearer submit/receive counters (firmware).
 dmesh-cli DEVICE radio.snapshot                  # Raw radio state and counters.
 dmesh-cli DEVICE wifi.scan --last_results=true     # Retained Wi-Fi scan results.
-dmesh-cli DEVICE probe.start --bytes=4096 --packet_size=256 # CLI probes DEVICE (calls its probe.handler).
-dmesh-cli DEVICE probe.start --bytes=65536 --packet_size=1024 --parallel_streams=2
-dmesh-cli DEVICE probe.start --peer=udp://HOST:3339 --bytes=65536 # DEVICE probes HOST.
 ~~~
 
-Host-initiated probes work over ESP STA UDP6/QUIC in both transfer directions.
-A device-originated `probe.start --peer=...` needs that device's client resolver:
-current ESP firmware accepts `espnow://MAC` peers only. The UDP `--peer` example
-above applies to runtimes implementing UDP peer initiation; it currently returns
-an error result on ESP even when host-to-ESP UDP probes succeed.
-
-probe reports bytes and timing; it does not prove that a separate application
-request was admitted. wifi.scan --fresh=true starts a scan and may wake a
+Throughput probing lives in `mesh` (`mesh <target> probe.start bytes=...`).
+wifi.scan --fresh=true starts a scan and may wake a
 radio. Radio metrics help separate TX submission, raw reception, semantic
 admission, and an application response.
 
 ## Settings and controls
 
 The [single lmesh tools catalog](../lmesh/resources/tools.json) carries local and
-device methods with their CBOR tags and field types. dmesh-cli resolves every
+device methods with their FVal2 tags and field types. dmesh-cli resolves every
 catalog at runtime through the same `mesh::catalog` search path as mesh-cli:
 `MESH_SCHEMA_DIR/<service>/`, then the same root's highest numeric
 `<VERSION>/` subdirectory, then `$HOME/.cache/schemas/<service>/` (same),
@@ -322,22 +297,14 @@ only for controlled radio diagnostics. Firmware updates are described in `docs/f
 
 ## Firmware updates
 
-Use `dmesh-cli flash TARGET PACKAGE` for module uploads over QUIC, with UART/USB,
-STA UDP, or an explicitly installed relay circuit selected by
-`--via FIRST_HOP:DCID`. The same option works for native
-commands, probes and NAN streams. Create/edit/list/remove routes with
-`disc.relay_create`, `disc.relay_add`, `disc.relay_remove_hop`,
+Firmware/recovery and module updates use the `mod_flash` stream API over TCP 5227
+or QUIC (`dmesh-cli tcp://HOST:5227 flash.module.write|flash.runtime.write ...`).
+Use `--via FIRST_HOP:DCID` for explicitly installed relay circuits. Create/edit/list/remove
+routes with `disc.relay_create`, `disc.relay_add`, `disc.relay_remove_hop`,
 `disc.relay_list` and `disc.relay_remove`. Create takes one destination and
 returns its incoming DCID. Commands activate their module automatically; routes
-expire after 60 seconds of inactivity by default.
-Firmware/recovery updates use the existing TCP `mod_flash` protocol; initial
-USB install follows `notes/docs/flash-new-devices.md`.
-
-The C runtime's `mod_rtest` probe supports `dmesh-cli probe TARGET --bytes=65536
---direction=both --verify=true`. Targets can be UART/USB, `udp://IP:3339` for
-QUIC, or `tcp://IP:5228`. Start `test` in `probe` mode first; start `quic` for
-QUIC targets. Device-initiated probes and parallel-stream tuning in the legacy
-examples above are not supported by this module.
+expire after 60 seconds of inactivity by default. Initial USB install follows
+`notes/docs/flash-new-devices.md`.
 
 ## Companion BLE and lmesh radio requests
 
@@ -352,23 +319,13 @@ dmesh-cli DEVICE ble.stop                          # Stop BLE service activity.
 dmesh-cli DEVICE ble.connect --addr=aa:bb:cc:dd:ee:ff --psm=128
 ~~~
 
-lmesh is a regular mesh service, like mesh-init or ssh-mesh. Use the generic
-mesh client for Linux Wi-Fi controls. Its socket uses upstream ssh-mesh tagged
-CBOR; HTTP admin requests remain JSON at the HTTP edge and are translated by
-ssh-mesh:
+lmesh is a regular mesh service, like mesh-init or ssh-mesh. Use `mesh` for
+Linux Wi-Fi controls and other gateway/mesh RPC:
 
 ~~~sh
 mesh lmesh wifi.interface.list                # List interfaces owned by lmesh.
 mesh lmesh telemetry.nan_status               # Read NAN state.
 mesh lmesh wifi.interface.channel --iface=wlan0 --channel=6 # Change the owned radio channel.
-~~~
-
-dmesh-cli also accepts the same method and --field=value form when a CLI
-workflow needs to call lmesh directly: dmesh-cli lmesh wifi.interface.list.
-
-For a direct bootstrap diagnostic while owning a local serial port:
-
-~~~sh
 ~~~
 
 Normal API calls use tagged service streams over QUIC, including relay paths.
@@ -393,7 +350,7 @@ before closing the association. Optional ESP recording is controlled through
 `quic.stats --enabled=true`, read with `quic.stats`, and freed with
 `quic.stats --enabled=false`.
 
-`discovery.nodes` on C Main/NAN collects a five-second live CBOR observation
+`discovery.nodes` on C Main/NAN collects a five-second live FVal2 observation
 sequence, with an eight-second default client timeout. The stream triggers
 active discovery after registering and retains no device inventory. Host
 inventory/wake discovery decodes each original announcement and checks its
