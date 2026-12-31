@@ -1,22 +1,83 @@
 //! Schema projection for durable, host-side structured text records.
 use super::*;
+use fval::schema::{FieldType, SchemaView, TypeDefView};
+
 pub(super) struct Record<'a> {
     pub raw: &'a [u8],
     pub kind: String,
     pub fields: serde_json::Value,
 }
 
-fn host_api() -> &'static serde_json::Value {
-    static SCHEMA: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
-    SCHEMA.get_or_init(|| {
-        serde_json::from_str(include_str!("../../../../api/generated/host.api.json"))
-            .expect("generated host schema")
-    })
+const HOST_SCHEMA_BYTES: &[u8] = include_bytes!("../../schemas/host/host.schema.fval");
+
+fn host_schema() -> SchemaView<'static> {
+    SchemaView::from_bytes_validated(HOST_SCHEMA_BYTES).expect("embedded host.schema.fval")
 }
-fn project(
+
+fn find_type<'a>(schema: SchemaView<'a>, name: &str) -> Option<TypeDefView<'a>> {
+    schema.type_by_name(name.as_bytes()).ok()?.map(|(_, t)| t)
+}
+
+fn project_type(
+    value: &serde_json::Value,
+    ty: TypeDefView<'_>,
+    schema: SchemaView<'_>,
+    gaps: &mut Vec<String>,
+    path: &str,
+) -> serde_json::Value {
+    let Some(object) = value.as_object() else {
+        return value.clone();
+    };
+    let mut out = serde_json::Map::new();
+    let count = ty.field_count().unwrap_or(0);
+    for (tag, value) in object {
+        let mut matched = None;
+        for idx in 0..count {
+            let Ok(f) = ty.field_at(idx) else { continue };
+            let fname = f.name_str().unwrap_or("");
+            let ftag = f.tag().unwrap_or(0);
+            if fname == tag.as_str() || ftag.to_string() == *tag {
+                matched = Some(f);
+                break;
+            }
+        }
+        let Some(field) = matched else {
+            gaps.push(format!("{path}.@{tag}"));
+            out.insert(format!("@{tag}"), value.clone());
+            continue;
+        };
+        let name = field.name_str().unwrap_or(tag);
+        let nested = if field.ftype().ok() == Some(FieldType::Tagged) {
+            field
+                .target()
+                .ok()
+                .flatten()
+                .and_then(|idx| schema.type_at(idx as usize).ok())
+        } else {
+            None
+        };
+        let value = if let Some(nested) = nested {
+            if let Some(array) = value.as_array() {
+                serde_json::Value::Array(
+                    array
+                        .iter()
+                        .map(|v| project_type(v, nested, schema, gaps, &format!("{path}.{name}")))
+                        .collect(),
+                )
+            } else {
+                project_type(value, nested, schema, gaps, &format!("{path}.{name}"))
+            }
+        } else {
+            value.clone()
+        };
+        out.insert(name.into(), value);
+    }
+    serde_json::Value::Object(out)
+}
+
+fn project_fields(
     value: &serde_json::Value,
     fields: &[serde_json::Value],
-    api: &serde_json::Value,
     gaps: &mut Vec<String>,
     path: &str,
 ) -> serde_json::Value {
@@ -34,30 +95,12 @@ fn project(
             out.insert(format!("@{tag}"), value.clone());
             continue;
         };
-        let name = field["name"].as_str().unwrap();
-        let ty = field["type"].as_str().unwrap_or("");
-        let types = api["types"].as_array();
-        let nested = types
-            .and_then(|t| t.iter().find(|t| t["name"] == ty.trim_end_matches("[]")))
-            .and_then(|t| t["fields"].as_array());
-        let value = if let Some(nested) = nested {
-            if let Some(array) = value.as_array() {
-                serde_json::Value::Array(
-                    array
-                        .iter()
-                        .map(|v| project(v, nested, api, gaps, &format!("{path}.{name}")))
-                        .collect(),
-                )
-            } else {
-                project(value, nested, api, gaps, &format!("{path}.{name}"))
-            }
-        } else {
-            value.clone()
-        };
-        out.insert(name.into(), value);
+        let name = field["name"].as_str().unwrap_or(tag);
+        out.insert(name.into(), value.clone());
     }
     serde_json::Value::Object(out)
 }
+
 fn components(value: &serde_json::Value, gaps: &mut Vec<String>) -> serde_json::Value {
     let Some(records) = value["5"].as_object() else {
         return value["5"].clone();
@@ -90,19 +133,27 @@ fn components(value: &serde_json::Value, gaps: &mut Vec<String>) -> serde_json::
                         })
                     });
                 let (method_name, fields) = if let Some(tool) = tool {
-                    let fields=tool["outputSchema"]["properties"].as_object().map(|p|p.iter().map(|(name,s)|serde_json::json!({"name":name,"tag":s["x-protobuf-index"],"type":s["x-protobuf-type"]})).collect::<Vec<_>>()).unwrap_or_default();
+                    let fields = tool["outputSchema"]["properties"]
+                        .as_object()
+                        .map(|p| {
+                            p.iter()
+                                .map(|(name, s)| {
+                                    let idx = s
+                                        .get("x-fval-tag")
+                                        .or_else(|| s.get("x-protobuf-index"))
+                                        .cloned()
+                                        .unwrap_or(serde_json::Value::Null);
+                                    serde_json::json!({"name":name,"tag":idx,"type":s["x-protobuf-type"]})
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
                     (tool["name"].as_str().unwrap_or(method).to_owned(), fields)
                 } else {
                     gaps.push(format!("component @{tag} method @{method}"));
                     (format!("@{method}"), Vec::new())
                 };
-                let status = project(
-                    &snapshot["2"],
-                    &fields,
-                    &serde_json::json!({}),
-                    gaps,
-                    &method_name,
-                );
+                let status = project_fields(&snapshot["2"], &fields, gaps, &method_name);
                 result.insert(
                     method_name,
                     serde_json::json!({"updated_ms":snapshot["1"],"status":status}),
@@ -116,6 +167,7 @@ fn components(value: &serde_json::Value, gaps: &mut Vec<String>) -> serde_json::
     }
     output.into()
 }
+
 fn telemetry(
     bytes: &[u8],
     images: &[ImageStatus],
@@ -141,9 +193,23 @@ fn telemetry(
         } else {
             "inputSchema"
         };
-        let fields=tool[shape]["properties"].as_object().map(|p|p.iter().map(|(name,s)|serde_json::json!({"name":name,"tag":s["x-protobuf-index"],"type":s["x-protobuf-type"]})).collect::<Vec<_>>()).unwrap_or_default();
+        let fields = tool[shape]["properties"]
+            .as_object()
+            .map(|p| {
+                p.iter()
+                    .map(|(name, s)| {
+                        let idx = s
+                            .get("x-fval-tag")
+                            .or_else(|| s.get("x-protobuf-index"))
+                            .cloned()
+                            .unwrap_or(serde_json::Value::Null);
+                        serde_json::json!({"name":name,"tag":idx,"type":s["x-protobuf-type"]})
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
         let mut value = if let Some(result) = record.result {
-            serde_json::json!({"result":project(&result,&fields,&serde_json::json!({}),gaps,name)})
+            serde_json::json!({"result":project_fields(&result,&fields,gaps,name)})
         } else {
             let env = record
                 .env
@@ -158,7 +224,7 @@ fn telemetry(
                     )
                 })
                 .collect::<serde_json::Map<_, _>>();
-            project(&env.into(), &fields, &serde_json::json!({}), gaps, name)
+            project_fields(&env.into(), &fields, gaps, name)
         };
         if let Some(id) = record.id {
             value["request_id"] = id;
@@ -173,6 +239,7 @@ fn telemetry(
     }
     None
 }
+
 pub(super) fn records<'a>(
     source: &str,
     body: &'a [u8],
@@ -189,10 +256,10 @@ pub(super) fn records<'a>(
             vec!["partial panic capture".into()],
         ));
     }
-    let api = host_api();
+    let schema = host_schema();
     let mut gaps = Vec::new();
     let mut records = Vec::new();
-    // A telemetry batch is a sequence of complete FVal2 values.
+    // A telemetry batch is a sequence of complete FVal values.
     let mut decoder = fval::wire::Decoder::new(body);
     while decoder.position() < body.len() {
         let start = decoder.position();
@@ -202,35 +269,22 @@ pub(super) fn records<'a>(
         let method: String;
         if source == "stats" {
             method = "host.device_info".into();
-            let fields = api["methods"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|m| m["name"] == method)
-                .unwrap()["response"]["fields"]
-                .as_array()
-                .unwrap();
+            let ty = find_type(schema, "HostDeviceInfo")
+                .ok_or("missing HostDeviceInfo schema")?;
             let cached = components(&value, &mut gaps);
-            value = project(&value, fields, api, &mut gaps, "host.device_info");
+            value = project_type(&value, ty, schema, &mut gaps, "host.device_info");
             if !cached.is_null() {
                 value["components"] = cached;
             }
-        } else if source=="power" {
-            method="host.power_info".into();
-            let fields=api["types"].as_array().unwrap().iter().find(|t|t["name"]=="PowerInfo").ok_or("missing power schema")?["fields"].as_array().unwrap();
-            value=project(&value,fields,api,&mut gaps,"host.power_info");
+        } else if source == "power" {
+            method = "host.power_info".into();
+            let ty = find_type(schema, "PowerInfo").ok_or("missing power schema")?;
+            value = project_type(&value, ty, schema, &mut gaps, "host.power_info");
         } else if super::diagnostics::is_panic_record(bytes) {
             method = "host.panic".into();
-            let fields = api["types"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|t| t["name"] == "Panic")
-                .ok_or("missing Panic schema")?["fields"]
-                .as_array()
-                .unwrap();
+            let ty = find_type(schema, "Panic").ok_or("missing Panic schema")?;
             value.as_object_mut().unwrap().remove("0");
-            value = project(&value, fields, api, &mut gaps, "host.panic");
+            value = project_type(&value, ty, schema, &mut gaps, "host.panic");
             value["kind"] = 3.into();
             if let Some(hex) = value["message"]
                 .as_str()
@@ -255,12 +309,17 @@ pub(super) fn records<'a>(
             .as_object_mut()
             .ok_or("diagnostic is not a map")?
             .insert("observed_at".into(), observed_at.into());
-        records.push(Record { raw: bytes, kind: method, fields: value });
+        records.push(Record {
+            raw: bytes,
+            kind: method,
+            fields: value,
+        });
     }
     gaps.sort();
     gaps.dedup();
     Ok((records, gaps))
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -270,14 +329,18 @@ mod tests {
         e.begin_tagged().unwrap();
         e.u64(3).unwrap();
         e.begin_tagged().unwrap();
-        e.u64(1).unwrap(); e.u64(0x20).unwrap();
-        e.u64(99).unwrap(); e.u64(7).unwrap();
+        e.u64(1).unwrap();
+        e.u64(0x20).unwrap();
+        e.u64(99).unwrap();
+        e.u64(7).unwrap();
         e.end().unwrap();
         e.u64(4).unwrap();
         e.begin_list().unwrap();
         e.begin_tagged().unwrap();
-        e.u64(1).unwrap(); e.bytes(b"nan").unwrap();
-        e.u64(15).unwrap(); e.u64(0x50).unwrap();
+        e.u64(1).unwrap();
+        e.bytes(b"nan").unwrap();
+        e.u64(15).unwrap();
+        e.u64(0x50).unwrap();
         e.end().unwrap();
         e.end().unwrap();
         e.end().unwrap();
@@ -299,12 +362,17 @@ mod pressure_tests {
     fn pressure_panic_uses_schema_names() {
         let mut e = fval::wire::Encoder::to_vec();
         e.begin_map().unwrap();
-        e.u64(0).unwrap(); e.u64(3).unwrap();
-        e.u64(1).unwrap(); e.bytes(b"panic").unwrap();
-        e.u64(2).unwrap(); e.bytes(b"nan").unwrap();
-        e.u64(3).unwrap(); e.bytes(b"allocation failed\nat \"test\"").unwrap();
+        e.u64(0).unwrap();
+        e.u64(3).unwrap();
+        e.u64(1).unwrap();
+        e.bytes(b"panic").unwrap();
+        e.u64(2).unwrap();
+        e.bytes(b"nan").unwrap();
+        e.u64(3).unwrap();
+        e.bytes(b"allocation failed\nat \"test\"").unwrap();
         for tag in 4..=18u64 {
-            e.u64(tag).unwrap(); e.u64(42).unwrap();
+            e.u64(tag).unwrap();
+            e.u64(42).unwrap();
         }
         e.end().unwrap();
         let bytes = e.finish_vec();

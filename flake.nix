@@ -62,6 +62,7 @@
               (ssh-mesh.packages.${system}.fval-gen or ssh-mesh.packages.${system}.mesh-api-gen)
             ];
             XIP_RUNTIME_VERSION = "1";
+            DMESH_PROTO_DIR = "${dmesh}/proto";
             buildPhase = ''
               runHook preBuild
               scripts/gen.sh --schemas-only

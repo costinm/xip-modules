@@ -1,6 +1,6 @@
 //! Canonical DMesh probe service over either native TCP or module streams.
 use super::*;
-use frpc::envelope::{self as tagged, Name, Record};
+use xip_abi::envelope::{self as tagged, Record};
 use quic_tools::{self as service, DEFAULT_PROBE_MAX_STREAM_PAYLOAD, ProbePayload};
 const TICK: i32 = 90;
 const MAX_HEADER: usize = service::PROBE_REQUEST_MAX;
@@ -97,8 +97,6 @@ impl Connection {
         }
         w.end();
         self.response_len = tagged::encode_numeric_response(
-            service::PROBE_COMPONENT,
-            service::PROBE_HANDLER,
             id,
             w.finish().ok_or(ERR_SIZE)?,
             &mut self.response,
@@ -123,8 +121,8 @@ impl Connection {
                     } => {
                         at += body_offset;
                         let record = Record {
-                            component: Some(Name::Tag(envelope.component as u64)),
-                            method: Some(Name::Tag(envelope.method as u64)),
+                            cid: Some(envelope.cid),
+                            method: Some(envelope.method),
                             id: envelope.id,
                             fields: Some(envelope.fields),
                             ..Record::default()
@@ -152,8 +150,8 @@ impl Connection {
             match tagged::decode_device_request_prefix(&header, MAX_HEADER) {
                 tagged::DevicePrefix::Complete { envelope, .. } => {
                     let record = Record {
-                        component: Some(Name::Tag(envelope.component as u64)),
-                        method: Some(Name::Tag(envelope.method as u64)),
+                        cid: Some(envelope.cid),
+                        method: Some(envelope.method),
                         id: envelope.id,
                         fields: Some(envelope.fields),
                         ..Record::default()
@@ -364,8 +362,8 @@ impl Driver {
             let mut c = Connection::new(call.id as u32, quic, hw.now_ms());
             if quic {
                 let record = Record {
-                    component: Some(Name::Tag(8)),
-                    method: Some(Name::Tag(2)),
+                    cid: Some(8),
+                    method: Some(2),
                     id: call.request_id,
                     fields: Some(call.data),
                     ..Record::default()
@@ -534,11 +532,9 @@ mod tests {
                         // CBOR integer widths may differ between encoders; compare
                         // decoded envelope/results and require identical body bytes.
                         let actual = &embedded.response[..embedded.response_len];
-                        for tag in [1, 2, 3] {
-                            assert_eq!(cbor::get_int(actual, tag), cbor::get_int(ref_header, tag));
-                        }
-                        let a = tagged::decode(actual).unwrap();
-                        let b = tagged::decode(ref_header).unwrap();
+                        assert_eq!(cbor::get_int(actual, 3), cbor::get_int(ref_header, 3));
+                        let a = tagged::decode_any(actual).unwrap();
+                        let b = tagged::decode_any(ref_header).unwrap();
                         for tag in [1, 2, 3] {
                             assert_eq!(
                                 cbor::get_int(a.result.unwrap(), tag),
@@ -586,7 +582,7 @@ mod tests {
         quic.end().unwrap();
         assert_eq!(tcp.response, quic.response);
         assert_eq!(tcp.response_len, quic.response_len);
-        let response = tagged::decode(&tcp.response[..tcp.response_len]).unwrap();
+        let response = tagged::decode_any(&tcp.response[..tcp.response_len]).unwrap();
         assert_eq!(response.id, Some(17));
         assert_eq!(
             cbor::get_int(response.result.unwrap(), 3).unwrap(),

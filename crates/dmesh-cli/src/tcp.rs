@@ -5,21 +5,24 @@ use std::{
     net::{TcpStream, ToSocketAddrs, UdpSocket},
     time::Duration,
 };
-fn tool(name: &str) -> Result<serde_json::Value, String> {
+fn flash_method(name: &str) -> Result<mesh::tagged::MethodSchema, String> {
     let resolved = crate::schema::resolve_service_catalog("xip-flash").map_err(|e| e.to_string())?;
-    let tools = resolved
-        .tools
-        .get("tools")
-        .and_then(serde_json::Value::as_array)
-        .or_else(|| resolved.tools.as_array());
-    tools
-        .and_then(|tools| {
-            tools
-                .iter()
-                .find(|t| t["name"] == name && t["x-method-index"].as_u64().is_some_and(|m| m >= 2))
+    let entry = resolved
+        .catalog
+        .method(name)
+        .or_else(|| {
+            let norm = name
+                .split_once('.')
+                .filter(|(_, rest)| rest.contains('.'))
+                .map(|(svc, rest)| format!("{svc}.{}", rest.replace('.', "_")))?;
+            resolved.catalog.method(&norm)
         })
         .cloned()
-        .ok_or_else(|| format!("unknown flash stream method {name}"))
+        .ok_or_else(|| format!("unknown flash stream method {name}"))?;
+    match entry.method {
+        mesh::tagged::NameOrTag::Tag(m) if m >= 2 => Ok(entry),
+        _ => Err(format!("unknown flash stream method {name}")),
+    }
 }
 fn recovery_announcement(data: &[u8]) -> Option<serde_json::Value> {
     let mut d = fval::wire::Decoder::new(data);
@@ -309,13 +312,12 @@ fn run_wait(args: &[String], wait: Duration, report: bool) -> Result<(), String>
     let [target, operation, rest @ ..] = args else {
         return Err("usage: dmesh-cli tcp://HOST:5227 flash.METHOD [--name=NAME] [--input=PATH] [--output=PATH] [--size=N] [--operation_id=N] [--version=N]".into());
     };
-    let tool = tool(operation)?;
-    let method = tool["x-method-index"]
-        .as_u64()
-        .ok_or("invalid method catalog")? as u32;
-    let properties = tool["inputSchema"]["properties"]
-        .as_object()
-        .ok_or("invalid field catalog")?;
+    let entry = flash_method(operation)?;
+    let method = match entry.method {
+        mesh::tagged::NameOrTag::Tag(m) => m,
+        _ => return Err("invalid method catalog".into()),
+    };
+    let properties = &entry.fields;
     let mut input = None;
     let mut output = None;
     let mut via = None;
@@ -380,11 +382,9 @@ fn run_wait(args: &[String], wait: Duration, report: bool) -> Result<(), String>
         let field = properties
             .get(k)
             .ok_or_else(|| format!("unknown field {k} for {operation}"))?;
-        let tag = field["x-protobuf-index"]
-            .as_u64()
-            .ok_or("invalid field tag")?;
-        let val = match field["x-protobuf-type"].as_str() {
-            Some("bytes") => {
+        let tag = u64::from(field.tag);
+        let val = match field.kind.as_deref() {
+            Some("bytes" | "hex" | "mac") => {
                 let bytes = if let Some(hex) = v.strip_prefix("hex:") {
                     if hex.len() % 2 != 0 {
                         return Err("odd hex byte string".into());
@@ -402,12 +402,13 @@ fn run_wait(args: &[String], wait: Duration, report: bool) -> Result<(), String>
                 };
                 EncVal::Bytes(bytes)
             }
+            Some("text" | "string") => EncVal::Bytes(v.as_bytes().to_vec()),
             Some("bool") => EncVal::Bool(match v {
                 "true" => true,
                 "false" => false,
                 _ => return Err(format!("{k} needs true or false")),
             }),
-            Some("u32" | "u64" | "u16" | "u8") => EncVal::U64(
+            Some("u32" | "u64" | "u16" | "u8" | "uint32" | "uint64" | "fixed32" | "fixed64" | "i32" | "i64" | "int32" | "int64") => EncVal::U64(
                 v.parse()
                     .map_err(|_| format!("{k} needs an unsigned integer"))?,
             ),
@@ -416,13 +417,15 @@ fn run_wait(args: &[String], wait: Duration, report: bool) -> Result<(), String>
         encoded_fields.push((tag, val));
     }
     if add_size {
-        encoded_fields.push((2, EncVal::U64(auto_size.unwrap())));
+        let size_tag = properties
+            .get("size")
+            .map(|f| u64::from(f.tag))
+            .unwrap_or(2);
+        encoded_fields.push((size_tag, EncVal::U64(auto_size.unwrap())));
     }
     encoded_fields.sort_by_key(|(tag, _)| *tag);
     let mut e = fval::wire::Encoder::to_vec();
     e.begin_tagged().unwrap();
-    e.u64(1).unwrap();
-    e.u64(44).unwrap();
     e.u64(2).unwrap();
     e.u64(u64::from(method)).unwrap();
     e.u64(3).unwrap();
@@ -438,6 +441,8 @@ fn run_wait(args: &[String], wait: Duration, report: bool) -> Result<(), String>
         }
     }
     e.end().unwrap();
+    e.u64(13).unwrap();
+    e.u64(44).unwrap();
     e.end().unwrap();
     let endpoint = via
         .map(|v| format!("via://{v}"))
@@ -803,8 +808,6 @@ fn wifi_request(operation: &str, args: &[String], id: u64) -> Result<Vec<u8>, St
     }
     let mut e = fval::wire::Encoder::to_vec();
     e.begin_tagged().unwrap();
-    e.u64(1).unwrap();
-    e.u64(44).unwrap();
     e.u64(2).unwrap();
     e.u64(method as u64).unwrap();
     e.u64(3).unwrap();
@@ -818,6 +821,8 @@ fn wifi_request(operation: &str, args: &[String], id: u64) -> Result<Vec<u8>, St
         e.bytes(psk.unwrap_or("").as_bytes()).unwrap();
     }
     e.end().unwrap();
+    e.u64(13).unwrap();
+    e.u64(44).unwrap();
     e.end().unwrap();
     Ok(e.finish_vec())
 }

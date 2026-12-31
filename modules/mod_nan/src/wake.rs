@@ -36,7 +36,7 @@ pub fn request<'a>(
     record: &'a [u8],
     local: [u8; 6],
 ) -> Result<Option<(TransportKind, TransportConfig<'a>)>, i32> {
-    if frpc::envelope::decode(record).is_some_and(|r| r.result.is_some() || r.error.is_some())
+    if frpc::envelope::decode_any(record).is_some_and(|r| r.result.is_some() || r.error.is_some())
     {
         return Ok(None);
     }
@@ -83,10 +83,10 @@ pub fn selection(kind: TransportKind, config: TransportConfig<'_>) -> Result<Nan
 /// Outbound wake transactions encode the shared control request without allocation.
 pub fn encode_activation(out: &mut [u8], target: [u8;6], nan: bool, id: u64) -> Option<usize> {
     let mut w=fval::compat::Writer::new(out);
-    w.begin_tagged().uint(1).uint(control::CONTROL_COMPONENT).uint(2).uint(control::TRANSPORT_SET)
+    w.begin_tagged().uint(2).uint(control::TRANSPORT_SET)
         .uint(3).uint(id).uint(5).begin_tagged().uint(1).uint(if nan {6}else{1});
     if nan {w.uint(16).uint(1);}
-    w.uint(25).bytes(&target).end().end();
+    w.uint(25).bytes(&target).end().uint(13).uint(control::CONTROL_COMPONENT).end();
     w.finish().map(|b|b.len())
 }
 #[cfg(test)]

@@ -561,7 +561,7 @@ mod tests {
                 let (env, mut framed) = mesh::read_envelope_prefix(stream).await.unwrap();
                 assert_eq!(env.id, Some(0x1234));
                 let err_resp = [
-                    0xf4, 0x01, 0x08, 0x02, 0x01, 0x03, 0xe1, 0x34, 0x12, 0x07, 0x8b,
+                    0xf4, 0x03, 0xe1, 0x34, 0x12, 0x07, 0x8b,
                     b'u', b'n', b's', b'u', b'p', b'p', b'o', b'r', b't', b'e', b'd', 0xff,
                 ];
                 tokio::io::AsyncWriteExt::write_all(&mut framed, &err_resp)
@@ -591,9 +591,9 @@ mod tests {
             .expect("UDP QUIC probe request did not complete");
         server.join().unwrap();
 
-        let record = frpc::envelope::decode(&response.bytes).unwrap();
-        assert_eq!(record.component, Some(frpc::envelope::Name::Tag(8)));
-        assert_eq!(record.method, Some(frpc::envelope::Name::Tag(1)));
+        let record = frpc::envelope::decode_any(&response.bytes).unwrap();
+        assert_eq!(record.cid, None);
+        assert_eq!(record.method, None);
         assert_eq!(record.id, Some(0x1234));
         assert!(record.error.is_some());
     }

@@ -236,7 +236,7 @@ fn over_datagrams() -> (Requests, Instance) {
     (q, c)
 }
 fn envelope(q: &Requests, method: u64, id: u64, fields: &[u8]) -> Vec<u8> {
-    let request = enc(|w| { w.begin_tagged().uint(1).uint(104).uint(2).uint(method).uint(3).uint(id).uint(5).raw(fields).end(); });
+    let request = enc(|w| { w.begin_tagged().uint(2).uint(method).uint(3).uint(id).uint(5).raw(fields).uint(13).uint(104).end(); });
     let mut frames = q.send(&request);
     assert_eq!(frames.len(), 1, "one answer");
     frames.remove(0)
@@ -246,7 +246,8 @@ fn envelope(q: &Requests, method: u64, id: u64, fields: &[u8]) -> Vec<u8> {
 fn envelopes_get_the_runtimes_answer_and_error_shape() {
     let (q, _c) = over_datagrams();
     let ok = envelope(&q, 83, 0x1_0000_0007, &[0xf4, 0xff]);
-    assert_eq!((cbor::get_int(&ok, 1).unwrap(), cbor::get_int(&ok, 2).unwrap(), cbor::get_int(&ok, 3).unwrap()), (Some(104), Some(83), Some(0x1_0000_0007)));
+    assert_eq!(cbor::get_int(&ok, 3).unwrap(), Some(0x1_0000_0007));
+    assert!(cbor::get(&ok, 1).unwrap().is_none() && cbor::get(&ok, 2).unwrap().is_none() && cbor::get(&ok, 13).unwrap().is_none());
     assert!(cbor::get(&ok, 7).unwrap().is_none());
     let status = {
         let mut r = cbor::get(&ok, 6).unwrap().unwrap();
@@ -267,7 +268,7 @@ fn envelopes_get_the_runtimes_answer_and_error_shape() {
     let busy = envelope(&q, 82, 11, &enc(|w| { w.begin_tagged().uint(2).uint(1000).end(); }));
     assert_eq!(cbor::get_int(&busy, 7).unwrap(), Some(ERR_BUSY as i64));
     // A missing owner is reported by shared dispatch; BLE must not receive it.
-    let other = enc(|w| { w.begin_tagged().uint(1).uint(105).uint(2).uint(83).uint(3).uint(10).uint(5).begin_tagged().end().end(); });
+    let other = enc(|w| { w.begin_tagged().uint(2).uint(83).uint(3).uint(10).uint(5).begin_tagged().end().uint(13).uint(105).end(); });
     let missing=q.send(&other);assert_eq!(missing.len(),1);
     assert_eq!(cbor::get_int(&missing[0],7).unwrap(),Some(ERR_NOTFOUND as i64));
     assert_eq!(cbor::get_int(&missing[0],3).unwrap(),Some(10));

@@ -22,8 +22,14 @@ if [[ $what == generated || $what == abi || $what == all ]]; then
     python3 scripts/check-module-memory.py
     # regenerate and compare: a stale generated file is reported (and left regenerated). gen.sh needs cbindgen and fval-gen
     # (on PATH, both come from the flake); without them the check is skipped, the generated files are committed.
-    if command -v cbindgen >/dev/null && (command -v fval-gen >/dev/null || command -v mesh-api-gen >/dev/null); then
-        sums() { sha256sum include/xip.h modules/*/API.manifest crates/sys/src/tables.rs crates/xip-abi/src/schema_data.rs crates/xip-abi/src/vt_shims.rs crates/xip-abi/src/ble_vtable.rs modules/mod_ble/src/api_gen.rs crates/xip-abi/src/nan_vtable.rs modules/mod_nan/src/api_gen.rs modules/mod_nan/src/power_gen.rs crates/xip-abi/src/sys_vtable.rs crates/sys/src/api_gen.rs crates/xip-abi/src/lora_vtable.rs modules/mod_lora/src/api_gen.rs; }
+    fval_gen_ok() {
+        [[ -n "${FVAL_GEN:-}" && -x "$FVAL_GEN" ]] && return 0
+        [[ -x /ws/fval/target/release/fval-gen || -x /ws/fval/target/debug/fval-gen ]] && return 0
+        local p; p=$(command -v fval-gen || true)
+        [[ -n "$p" ]] && "$p" --help 2>&1 | grep -q -- --out-schema-dir
+    }
+    if command -v cbindgen >/dev/null && fval_gen_ok; then
+        sums() { sha256sum include/xip.h crates/dmesh-cli/schemas/host/host.schema.fval; }
         before=$(sums); scripts/gen.sh
         [[ "$before" == "$(sums)" ]] || { echo "scripts/gen.sh changed generated files: commit them (a new runtime) or revert" >&2; exit 1; }
     elif [[ $what == generated ]]; then
@@ -86,14 +92,14 @@ fi
 if [[ $what == rust || $what == cli || $what == all ]]; then
     # the catalogs the CLI resolves at runtime (the same search path as mesh-cli): regenerate with a fixed version so
     # the tests read target/schemas deterministically; without the generators the catalogs must already be there.
-    if command -v cbindgen >/dev/null && (command -v fval-gen >/dev/null || command -v mesh-api-gen >/dev/null); then
-        XIP_RUNTIME_VERSION=1 scripts/gen.sh
+    if [[ -n "${FVAL_GEN:-}" && -x "$FVAL_GEN" ]] || [[ -x /ws/fval/target/release/fval-gen || -x /ws/fval/target/debug/fval-gen ]] || (command -v fval-gen >/dev/null && fval-gen --help 2>&1 | grep -q -- --out-schema-dir); then
+        XIP_RUNTIME_VERSION=1 scripts/gen.sh --schemas-only
     else
-        echo "SKIPPED: catalogs not regenerated (no cbindgen or fval-gen); dmesh-cli tests need target/schemas" >&2
+        echo "SKIPPED: catalogs not regenerated (no FVal 1.0 fval-gen); dmesh-cli tests need target/schemas" >&2
     fi
     # Collect failures without hiding them behind a presumed dependency diagnosis.
     # Integration targets compile here; hardware cases remain #[ignore].
-    if ! cargo test --quiet --manifest-path crates/Cargo.toml -p dmesh-cli; then
+    if ! MESH_SCHEMA_DIR="$ROOT/target/schemas" cargo test --quiet --manifest-path crates/Cargo.toml -p dmesh-cli; then
         echo "FAILED: dmesh-cli checks (see failure above)" >&2
         FAILURES=1
     fi

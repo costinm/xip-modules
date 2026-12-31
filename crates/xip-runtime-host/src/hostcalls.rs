@@ -573,7 +573,7 @@ unsafe extern "C" fn h_send(user: *mut c_void, pkt: u32, len: usize, dst: u32, c
         if let Some(p) = pending {
             let at = sl(sh.pool.slot(slot).add(e.start as usize), len);
             let failed = crate::envelope::is_error(at);
-            let head = crate::envelope::head(p.component, p.method, p.id, failed.unwrap_or(0));
+            let head = crate::envelope::head(p.id, failed.unwrap_or(0));
             let tail = usize::from(failed.is_none());
             if len + head.len() + tail <= PKT_MAX as usize && e.start as usize + len + head.len() + tail <= sh.pool.slot_size() as usize {
                 let base = sh.pool.slot(slot).add(e.start as usize);

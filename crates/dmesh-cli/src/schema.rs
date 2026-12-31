@@ -71,43 +71,69 @@ pub fn is_stream_command_name(name: &str) -> bool {
             .and_then(Value::as_array)
             .or_else(|| resolved.tools.as_array())
             .is_some_and(|tools| {
-                tools
-                    .iter()
-                    .any(|tool| tool["name"] == name && tool["x-dmesh-device"] == true)
+                tools.iter().any(|tool| {
+                    tool["name"] == name
+                        && (tool["x-dmesh-device"] == true
+                            || tool["x-tags"]
+                                .as_array()
+                                .is_some_and(|tags| tags.iter().any(|t| t == "dmesh-device")))
+                })
             })
 }
 
-fn decode_tagged_reply(schema: &TaggedSchema, payload: &[u8]) -> Result<Value> {
-    let wire = frpc::envelope::decode(payload).context("not a tagged record")?;
+fn decode_tagged_reply(
+    schema: &TaggedSchema,
+    request: Option<&[u8]>,
+    payload: &[u8],
+) -> Result<Value> {
+    let wire = frpc::envelope::decode_any(payload).context("not a tagged record")?;
     let mut record = mesh::cbor::decode_record(payload)?;
-    if let Some(component) = wire.component {
-        record.component = device_name(component)?;
+    if let Some(cid) = wire.cid {
+        record.component = NameOrTag::Tag(cid);
+    } else if let Some(component) = wire.component {
+        record.component = NameOrTag::Name(component.to_owned());
     }
     if let Some(method) = wire.method {
-        record.method = device_name(method)?;
+        record.method = NameOrTag::Tag(method);
+    }
+    // FVal 1.0 replies omit component/cid/method; inherit them from the matching request when available.
+    if let Some(req_bytes) = request {
+        if let Some(req) = frpc::envelope::decode(req_bytes) {
+            if matches!(record.component, NameOrTag::Tag(0)) || matches!(&record.component, NameOrTag::Name(s) if s.is_empty()) {
+                if let Some(cid) = req.cid {
+                    record.component = NameOrTag::Tag(cid);
+                } else if let Some(comp) = req.component {
+                    record.component = NameOrTag::Name(comp.to_owned());
+                }
+            }
+            if matches!(record.method, NameOrTag::Tag(0)) || matches!(&record.method, NameOrTag::Name(s) if s.is_empty()) {
+                if let Some(method) = req.method {
+                    record.method = NameOrTag::Tag(method);
+                }
+            }
+        }
     }
     Ok(schema.to_jsonl(&record))
 }
 
-fn device_name(name: frpc::envelope::Name<'_>) -> Result<NameOrTag> {
-    match name {
-        frpc::envelope::Name::Tag(tag) => Ok(NameOrTag::Tag(u32::try_from(tag)?)),
-        frpc::envelope::Name::Text(text) => {
-            Ok(NameOrTag::Name(String::from_utf8(text.to_vec())?))
-        }
-        frpc::envelope::Name::Bytes(_) => {
-            anyhow::bail!("binary method identity is unsupported")
-        }
-    }
-}
-
 /// Render text diagnostics and tagged service records from a device bearer.
 /// Unknown packet formats remain visible as hex.
+#[allow(dead_code)]
 pub fn render_device_record(schema: &TaggedSchema, payload: &[u8]) -> String {
+    render_device_record_for(schema, None, payload)
+}
+
+/// Like [`render_device_record`], using the originating request envelope to
+/// restore component/method names omitted by FVal 1.0 replies.
+pub fn render_device_record_for(
+    schema: &TaggedSchema,
+    request: Option<&[u8]>,
+    payload: &[u8],
+) -> String {
     if payload.is_empty() {
         return "kind=empty".to_owned();
     }
-    match decode_tagged_reply(schema, payload) {
+    match decode_tagged_reply(schema, request, payload) {
         Ok(decoded) if decoded.get("error").is_none() => cbor_log_fields(&decoded),
         Ok(decoded) => format!("kind=cbor_error value={decoded}"),
         Err(_) if bytes_are_text(payload) => format!(
@@ -247,21 +273,21 @@ mod tests {
 
         let mut wire = [0u8; 400];
         let used = frpc::envelope::encode_numeric_response(
-            208,
-            2,
             8,
             &result[..result_len],
             &mut wire,
         )
         .unwrap();
-        let rendered = render_device_record(&schema, &wire[..used]);
+        let req = encode_stream_command_with_id("telemetry.device", 8).unwrap();
+        let rendered = render_device_record_for(&schema, Some(&req), &wire[..used]);
         assert!(!rendered.contains("kind=text"), "{rendered}");
-        assert!(rendered.contains("log.watch"), "{rendered}");
+        assert!(rendered.contains("telemetry.device"), "{rendered}");
         assert!(rendered.contains("remote diagnostic line"), "{rendered}");
     }
     use super::{
         encode_stream_argv_with_id,
         encode_stream_command_with_id, load_tagged_schema, render_device_record,
+        render_device_record_for,
     };
     use mesh::tagged::NameOrTag;
     use serde_json::Value;
@@ -312,8 +338,8 @@ mod tests {
         // The generic encoder produces exactly the bytes of the dedicated constructor it replaced.
         let mut dedicated = [0u8; 32];
         let used = frpc::envelope::encode_numeric_empty_request(
-            dmesh_discovery::announce::ANNOUNCE_COMPONENT,
-            dmesh_discovery::announce::ANNOUNCE_DEVICES_OBSERVED,
+            dmesh_discovery::announce::ANNOUNCE_COMPONENT as u32,
+            dmesh_discovery::announce::ANNOUNCE_DEVICES_OBSERVED as u32,
             22,
             &mut dedicated,
         )
@@ -325,8 +351,8 @@ mod tests {
     fn discovery_active_uses_the_common_correlated_action() {
         let wire = encode_stream_command_with_id("discovery.active", 23).unwrap();
         let record = frpc::envelope::decode(&wire).unwrap();
-        assert_eq!(record.component, Some(frpc::envelope::Name::Tag(6)));
-        assert_eq!(record.method, Some(frpc::envelope::Name::Tag(10)));
+        assert_eq!(record.cid, Some(6));
+        assert_eq!(record.method, Some(10));
         assert_eq!(record.id, Some(23));
         assert!(record.fields.is_none());
     }
@@ -345,14 +371,12 @@ mod tests {
     #[test]
     fn the_catalog_encodes_log_watch_and_the_firmware_telemetry_snapshots() {
         let command =
-            encode_stream_command_with_id("log.watch since_seq=5 limit=2 level=2 source=nan", 3).unwrap();
+            encode_stream_command_with_id("settings.set key=foo value=bar", 3).unwrap();
         let decoded = mesh::cbor::decode_record(&command).unwrap();
-        assert_eq!(decoded.component, NameOrTag::Tag(208));
+        assert_eq!(decoded.component, NameOrTag::Tag(1));
         assert_eq!(decoded.method, NameOrTag::Tag(2));
-        assert_eq!(decoded.env.get(&NameOrTag::Tag(1)), Some(&Value::from(5)));
-        assert_eq!(decoded.env.get(&NameOrTag::Tag(2)), Some(&Value::from(2)));
-        assert_eq!(decoded.env.get(&NameOrTag::Tag(3)), Some(&Value::from(2)));
-        assert_eq!(decoded.env.get(&NameOrTag::Tag(4)), Some(&Value::from("nan")));
+        assert_eq!(decoded.env.get(&NameOrTag::Tag(1)), Some(&Value::from("foo")));
+        assert_eq!(decoded.env.get(&NameOrTag::Tag(2)), Some(&Value::from("bar")));
         for (name, method) in [
             ("telemetry.memory", 10),
             ("telemetry.power", 11),
@@ -361,8 +385,8 @@ mod tests {
         ] {
             let command = encode_stream_command_with_id(name, 4).unwrap();
             let envelope = frpc::envelope::decode(&command).unwrap();
-            assert_eq!(envelope.component, Some(frpc::envelope::Name::Tag(7)), "{name}");
-            assert_eq!(envelope.method, Some(frpc::envelope::Name::Tag(method)), "{name}");
+            assert_eq!(envelope.cid, Some(7), "{name}");
+            assert_eq!(envelope.method, Some(method), "{name}");
         }
     }
 
@@ -381,8 +405,8 @@ mod tests {
         let command = encode_stream_command_with_id("settings.set key=sta_ssid value=costin", 41)
             .expect("stream settings command");
         let record = frpc::envelope::decode(&command).expect("tagged stream command");
-        assert_eq!(record.component, Some(frpc::envelope::Name::Tag(1)));
-        assert_eq!(record.method, Some(frpc::envelope::Name::Tag(2)));
+        assert_eq!(record.cid, Some(1));
+        assert_eq!(record.method, Some(2));
         assert_eq!(record.id, Some(41));
     }
 
@@ -428,11 +452,8 @@ mod tests {
         let command =
             encode_stream_command_with_id("module.stop", 48).expect("module stop stream request");
         let record = frpc::envelope::decode(&command).expect("tagged module stop");
-        assert_eq!(
-            record.component,
-            Some(frpc::envelope::Name::Tag(1000))
-        );
-        assert_eq!(record.method, Some(frpc::envelope::Name::Tag(3)));
+        assert_eq!(record.cid, Some(1000));
+        assert_eq!(record.method, Some(3));
         assert_eq!(record.id, Some(48));
     }
 
@@ -442,8 +463,8 @@ mod tests {
             assert!(super::is_stream_command_name(name));
             let command = encode_stream_command_with_id(name, 48).unwrap();
             let record = frpc::envelope::decode(&command).unwrap();
-            assert_eq!(record.component, Some(frpc::envelope::Name::Tag(1000)));
-            assert_eq!(record.method, Some(frpc::envelope::Name::Tag(method)));
+            assert_eq!(record.cid, Some(1000));
+            assert_eq!(record.method, Some(method));
             assert_eq!(record.id, Some(48));
         }
     }
@@ -453,16 +474,8 @@ mod tests {
         let command =
             encode_stream_command_with_id("boot.recovery", 46).expect("stream boot request");
         let record = frpc::envelope::decode(&command).expect("tagged boot request");
-        assert_eq!(
-            record.component,
-            Some(frpc::envelope::Name::Tag(11))
-        );
-        assert_eq!(
-            record.method,
-            Some(frpc::envelope::Name::Tag(
-                1,
-            ))
-        );
+        assert_eq!(record.cid, Some(11));
+        assert_eq!(record.method, Some(1));
         assert_eq!(record.id, Some(46));
         assert!(record.to.is_none());
         assert!(record.params.is_none());
@@ -477,18 +490,8 @@ mod tests {
         let command = encode_stream_command_with_id("telemetry.device", 47)
             .expect("stream device telemetry request");
         let record = frpc::envelope::decode(&command).expect("tagged identity request");
-        assert_eq!(
-            record.component,
-            Some(frpc::envelope::Name::Tag(
-                7,
-            ))
-        );
-        assert_eq!(
-            record.method,
-            Some(frpc::envelope::Name::Tag(
-                13,
-            ))
-        );
+        assert_eq!(record.cid, Some(7));
+        assert_eq!(record.method, Some(13));
         assert_eq!(record.id, Some(47));
         assert!(record.fields.is_none());
     }
@@ -498,16 +501,16 @@ mod tests {
         let command =
             encode_stream_command_with_id("ble.start", 48).expect("stream BLE start request");
         let record = frpc::envelope::decode(&command).expect("tagged BLE start request");
-        assert_eq!(record.component, Some(frpc::envelope::Name::Tag(104)));
-        assert_eq!(record.method, Some(frpc::envelope::Name::Tag(80)));
+        assert_eq!(record.cid, Some(104));
+        assert_eq!(record.method, Some(80));
         assert_eq!(record.id, Some(48));
         assert!(record.fields.is_none());
 
         let command = encode_stream_command_with_id("ble.scan duration_ms=2500", 49)
             .expect("stream BLE scan request");
         let record = frpc::envelope::decode(&command).expect("tagged BLE scan request");
-        assert_eq!(record.component, Some(frpc::envelope::Name::Tag(104)));
-        assert_eq!(record.method, Some(frpc::envelope::Name::Tag(82)));
+        assert_eq!(record.cid, Some(104));
+        assert_eq!(record.method, Some(82));
         let mut decoder =
             fval::wire::Decoder::new(record.fields.expect("scan duration field"));
         assert!(decoder.begin_tagged().is_ok());
@@ -519,8 +522,8 @@ mod tests {
             encode_stream_command_with_id("ble.connect addr=88664b020b6d addr_type=1 psm=129", 51)
                 .expect("stream BLE connect request");
         let record = frpc::envelope::decode(&command).expect("tagged BLE connect request");
-        assert_eq!(record.component, Some(frpc::envelope::Name::Tag(104)));
-        assert_eq!(record.method, Some(frpc::envelope::Name::Tag(85)));
+        assert_eq!(record.cid, Some(104));
+        assert_eq!(record.method, Some(85));
         let mut decoder =
             fval::wire::Decoder::new(record.fields.expect("BLE connect field"));
         assert!(decoder.begin_tagged().is_ok());
@@ -549,8 +552,8 @@ mod tests {
         .expect("stream BLE colon address connect request");
         let record = frpc::envelope::decode(&command)
             .expect("tagged BLE colon address connect request");
-        assert_eq!(record.component, Some(frpc::envelope::Name::Tag(104)));
-        assert_eq!(record.method, Some(frpc::envelope::Name::Tag(85)));
+        assert_eq!(record.cid, Some(104));
+        assert_eq!(record.method, Some(85));
         let mut decoder =
             fval::wire::Decoder::new(record.fields.expect("BLE colon connect field"));
         assert!(decoder.begin_tagged().is_ok());
@@ -572,11 +575,11 @@ mod tests {
         }
         assert!(seen[2] && seen[3] && seen[4]);
 
-        let command = encode_stream_command_with_id("ble.coc.send data=deadbeef", 52)
+        let command = encode_stream_command_with_id("ble.coc_send data=deadbeef", 52)
             .expect("stream BLE CoC send request");
         let record = frpc::envelope::decode(&command).expect("tagged BLE CoC send request");
-        assert_eq!(record.component, Some(frpc::envelope::Name::Tag(104)));
-        assert_eq!(record.method, Some(frpc::envelope::Name::Tag(86)));
+        assert_eq!(record.cid, Some(104));
+        assert_eq!(record.method, Some(86));
         let mut decoder =
             fval::wire::Decoder::new(record.fields.expect("BLE CoC send field"));
         assert!(decoder.begin_tagged().is_ok());
@@ -602,14 +605,14 @@ mod tests {
         let result_len = encoder.len();
         let mut wire = [0u8; 64];
         let used = frpc::envelope::encode_numeric_response(
-            104,
-            83,
             50,
             &result[..result_len],
             &mut wire,
         )
         .expect("bounded BLE status response");
-        let rendered = render_device_record(&schema, &wire[..used]);
+        let mut req = [0u8; 32];
+        let req_len = frpc::envelope::encode_numeric_empty_request(104, 83, 50, &mut req).unwrap();
+        let rendered = render_device_record_for(&schema, Some(&req[..req_len]), &wire[..used]);
         assert!(rendered.contains("method=ble.status"), "{rendered}");
         assert!(rendered.contains("result.ready=true"), "{rendered}");
         assert!(rendered.contains("result.scanning=false"), "{rendered}");
@@ -618,16 +621,13 @@ mod tests {
     #[test]
     fn connection_diagnostics_are_schema_driven_tagged_streams() {
         for (name, method) in [
-            ("status", 1),
-            ("services", 2),
+            ("diagnostic.status", 1),
+            ("diagnostic.services", 2),
         ] {
             let wire = encode_stream_command_with_id(name, 91).unwrap();
             let record = frpc::envelope::decode(&wire).unwrap();
-            assert_eq!(
-                record.component,
-                Some(frpc::envelope::Name::Tag(9))
-            );
-            assert_eq!(record.method, Some(frpc::envelope::Name::Tag(method)));
+            assert_eq!(record.cid, Some(9));
+            assert_eq!(record.method, Some(method));
             assert_eq!(record.id, Some(91));
         }
     }
@@ -637,8 +637,8 @@ mod tests {
         let telemetry = encode_stream_command_with_id("telemetry.nan", 43)
             .expect("stream telemetry command");
         let record = frpc::envelope::decode(&telemetry).unwrap();
-        assert_eq!(record.component, Some(frpc::envelope::Name::Tag(7)));
-        assert_eq!(record.method, Some(frpc::envelope::Name::Tag(3)));
+        assert_eq!(record.cid, Some(7));
+        assert_eq!(record.method, Some(3));
         assert_eq!(record.id, Some(43));
     }
 
@@ -685,12 +685,14 @@ mod tests {
         let schema = load_tagged_schema();
         let result = [0xf4, 1, 0xf1, 0xff, 2, 4, 3, 0, 4, 0, 5, 0xfa, 0xff];
         let mut wire = [0u8; 64];
-        let used = frpc::envelope::encode_numeric_response(4, 77, 91, &result, &mut wire)
+        let used = frpc::envelope::encode_numeric_response(91, &result, &mut wire)
             .expect("bounded scan response");
-        let rendered = render_device_record(&schema, &wire[..used]);
-        assert!(rendered.contains("method=wifi.scan"), "{rendered}");
+        let mut req = [0u8; 32];
+        let req_len = frpc::envelope::encode_numeric_empty_request(4, 77, 91, &mut req).unwrap();
+        let rendered = render_device_record_for(&schema, Some(&req[..req_len]), &wire[..used]);
+        assert!(rendered.contains("method=device_wifi.scan"), "{rendered}");
         assert!(rendered.contains("id=91"), "{rendered}");
-        assert!(rendered.contains("result.2=4"), "{rendered}");
+        assert!(rendered.contains("result.total_aps=4"), "{rendered}");
     }
 
     #[test]
@@ -698,9 +700,11 @@ mod tests {
         let schema = load_tagged_schema();
         let mut wire = [0u8; 64];
         let used =
-            frpc::envelope::encode_numeric_error(1, 4, 92, b"invalid_setting", &mut wire)
+            frpc::envelope::encode_numeric_error(92, b"invalid_setting", &mut wire)
                 .expect("bounded transport error");
-        let rendered = render_device_record(&schema, &wire[..used]);
+        let mut req = [0u8; 32];
+        let req_len = frpc::envelope::encode_numeric_empty_request(1, 4, 92, &mut req).unwrap();
+        let rendered = render_device_record_for(&schema, Some(&req[..req_len]), &wire[..used]);
         assert!(
             rendered.contains("\"method\":\"transport.set\""),
             "{rendered}"

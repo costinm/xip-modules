@@ -222,9 +222,7 @@ def build_c(chip, out, directory, name, tag, state, slot, version=0, autostart=N
             if "Entry point address" in line:
                 entry = int(line.split()[-1], 16)
         code = open(raw, "rb").read()
-        api_manifest = os.path.join(ROOT, "modules", directory, "API.manifest")
-        base_manifest = open(api_manifest, "rb").read() if os.path.exists(api_manifest) else b""
-        manifest = mkmod.manifest_with(mkmod.catalog_free(base_manifest) if base_manifest else b"", autostart, name=name, tag=tag, version=version)
+        manifest = mkmod.manifest_with(b"", autostart, name=name, tag=tag, version=version)
         image = dmod.pack(code, entry - window, tag, code_vma=window, data_vma=data_window, stack_bytes=stack,
                           fixed_vma=cfg["fixed"], state_bytes=state, manifest=manifest, static_addr=static_addr)
     if len(image) > capacity:

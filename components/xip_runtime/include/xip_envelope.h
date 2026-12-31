@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-/* The CBOR envelope {1: component, 2: method, 3: id, 5: fields} (answer: {1, 2, 3, 6: result} or {1, 2, 3, 7: error}), parsed and
+/* The CBOR envelope {2: method, 3: id, 5: fields, 13: cid} (answer: {3: id, 6: result} or {3: id, 7: error}), parsed and
  * built by the runtime so that no module does: components/xip_runtime/src/xip_envelope.c, a pure part with no ESP-IDF that
  * tests/host/test_envelope.c runs on a PC. xip_runtime.c uses it for every packet that arrives on a module's port or as a 0x444d0002
  * datagram: the module receives an ordinary request (component, method, the fields map as `data`, the link and token to answer on)
@@ -36,13 +36,13 @@ typedef struct {
  * could be read: component and method are 0 otherwise). */
 xip_envelope_kind xip_envelope_parse(const uint8_t *cbor, size_t len, xip_envelope *e);
 
-/* The head of an answer: `a4 01 <component> 02 <method> 03 <id> 06` (the result map follows) when `error` is 0, else the whole answer
- * `a4 01 .. 02 .. 03 .. 07 <error>` (`error` negative). Returns the length, or 0 when it does not fit `cap`. */
+/* The head of an answer: `f4 03 <id> 06` (the result map follows) when `error` is 0, else the whole answer
+ * `f4 03 <id> 07 <error> ff` (`error` negative). Returns the length, or 0 when it does not fit `cap`. */
 /* A complete directed CBOR envelope may vote for activity; broadcasts and
  * malformed/trailing data never do. Local target checks belong to the caller. */
 bool xip_envelope_activity(const uint8_t *data, size_t len, bool directed);
 
-size_t xip_envelope_head(uint8_t *out, size_t cap, int32_t component, int32_t method, uint64_t id, int32_t error);
+size_t xip_envelope_head(uint8_t *out, size_t cap, uint64_t id, int32_t error);
 
 /* Is `p[0..len)` exactly one negative integer (an error code in place of a result map)? */
 bool xip_envelope_is_error(const uint8_t *p, size_t len, int32_t *error);

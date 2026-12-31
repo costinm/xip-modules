@@ -51,7 +51,21 @@ fn request(words: &[String], id: u64) -> Result<Request, String> {
     } else {
         format!("sys.{method}")
     };
-    let schema = schema_for_method(&method)?;
+    let (method, schema) = match schema_for_method(&method) {
+        Ok(schema) => (method, schema),
+        Err(err) => {
+            let normalized = method
+                .split_once('.')
+                .filter(|(_, rest)| rest.contains('.'))
+                .map(|(svc, rest)| format!("{svc}.{}", rest.replace('.', "_")));
+            if let Some(norm) = normalized {
+                let schema = schema_for_method(&norm)?;
+                (norm, schema)
+            } else {
+                return Err(err);
+            }
+        }
+    };
     if method.starts_with("disc.relay_") {
         validate_relay_args(&method, words.get(1..).unwrap_or_default(), &schema)?;
     }
@@ -81,7 +95,7 @@ fn request(words: &[String], id: u64) -> Result<Request, String> {
     let bytes = schema.encode_request(&record).map_err(|e| e.to_string())?;
     let decoded = decode(&bytes)?;
     Ok(Request {
-        component: decoded["1"].as_u64().ok_or("missing component")?,
+        component: decoded["13"].as_u64().ok_or("missing component")?,
         method: decoded["2"].as_u64().ok_or("missing method")?,
         bytes,
         id,
@@ -268,9 +282,11 @@ fn response(
         // the device answers with a 0x444d0002 long packet around the envelope
         let Some(envelope) = unwrap_answer(&bytes) else { continue };
         let Ok(v) = decode(envelope) else { continue };
-        if v["1"].as_u64() != Some(request.component)
-            || v["2"].as_u64() != Some(request.method)
-            || v["3"].as_u64() != Some(request.id)
+        // FVal 1.0 replies omit component/cid/method; match correlation id and reject request-shaped frames.
+        if v["3"].as_u64() != Some(request.id)
+            || v.get("2").is_some()
+            || v.get("13").is_some()
+            || (v.get("6").is_none() && v.get("7").is_none())
         {
             continue;
         }
@@ -524,7 +540,7 @@ mod tests {
         let req=request(&["nan.tune".into(),"--power=2".into()],9).unwrap();
         let v=decode(&req.bytes).unwrap();
         println!("nan.tune wire: {}", serde_json::to_string(&v).unwrap());
-        assert_eq!(v["1"], 46);
+        assert_eq!(v["13"], 46);
         assert_eq!(v["2"], 16);
     }
     #[test]
@@ -541,10 +557,10 @@ mod tests {
     #[test]
     fn direct_files_and_stored_programs_use_runtime_component_ids() {
         let req=request(&["files.file.put".into(),"--name=hex:636667".into(),"--data=hex:0001".into()],11).unwrap();
-        let v=decode(&req.bytes).unwrap();assert_eq!(v["1"],15);assert_eq!(v["2"],18);assert_eq!(v["5"]["13"],"hex:0001");
+        let v=decode(&req.bytes).unwrap();assert_eq!(v["13"],15);assert_eq!(v["2"],18);assert_eq!(v["5"]["13"],"hex:0001");
         for (name,component) in [("berry.eval_file",50),("wasm3.run_file",51)] {
             assert!(is_native(name));let req=request(&[name.into(),"--name=hex:70726f67".into()],12).unwrap();
-            let v=decode(&req.bytes).unwrap();assert_eq!(v["1"],component);assert_eq!(v["2"],2);
+            let v=decode(&req.bytes).unwrap();assert_eq!(v["13"],component);assert_eq!(v["2"],2);
         }
     }
     #[test]
@@ -612,27 +628,30 @@ mod tests {
         .unwrap();
         let v = decode(&req.bytes).unwrap();
         assert_eq!(
-            (v["1"].as_u64(), v["2"].as_u64(), v["3"].as_u64()),
+            (v["13"].as_u64(), v["2"].as_u64(), v["3"].as_u64()),
             (Some(49), Some(6), Some(0x1_0000_0042))
         );
         assert_eq!(v["5"]["1"], "flash");
         assert_eq!(decode_bytes_field(&v["5"]["2"]).unwrap(), b"unsigned");
         let v = decode(&request(&["nan.set_announce".into(), "--record=hex:007e7d".into()], 9).unwrap().bytes).unwrap();
-        assert_eq!((v["1"].as_u64(), v["2"].as_u64()), (Some(46),Some(11)));
+        assert_eq!((v["13"].as_u64(), v["2"].as_u64()), (Some(46),Some(11)));
         assert_eq!(v["5"]["1"], "hex:007e7d");
         let v = decode(&request(&["disc.publish".into(), "--refresh=true".into()], 10).unwrap().bytes).unwrap();
-        assert_eq!((v["1"].as_u64(), v["2"].as_u64()), (Some(47),Some(2)));
+        assert_eq!((v["13"].as_u64(), v["2"].as_u64()), (Some(47),Some(2)));
         assert_eq!(v["5"]["1"], true);
         assert_eq!(request(&[], 1).unwrap().method, 5);
         assert!(request(&["parse".into()], 1).is_err());
         assert!(request(&["render".into()], 1).is_err());
-        assert!(request(&["start".into(), "flash".into()], 1).is_err());
+        let pos = decode(&request(&["start".into(), "flash".into()], 1).unwrap().bytes).unwrap();
+        assert_eq!(
+            (pos["13"].as_u64(), pos["2"].as_u64(), pos["5"]["1"].as_str()),
+            (Some(49), Some(6), Some("flash"))
+        );
+        assert!(request(&["start".into(), "flash".into(), "extra".into()], 1).is_err());
     }
-    fn reply(component: u64, method: u64, id: u64, error: bool) -> Vec<u8> {
+    fn reply(id: u64, error: bool) -> Vec<u8> {
         let mut e = fval::wire::Encoder::to_vec();
         e.begin_tagged().unwrap();
-        e.u64(1).unwrap(); e.u64(component).unwrap();
-        e.u64(2).unwrap(); e.u64(method).unwrap();
         e.u64(3).unwrap(); e.u64(id).unwrap();
         if error {
             e.u64(7).unwrap(); e.i64(-2).unwrap();
@@ -661,16 +680,12 @@ mod tests {
     fn native_response_matches_port_component_method_and_full_id() {
         let req = request(&[], 0x1_0000_0042).unwrap();
         let mut r = Reader::default();
-        for (port, c, m, id) in [
-            (2, 49, 5, req.id),
-            (1, 49, 6, req.id),
-            (1, 10, 5, req.id),
-            (1, 49, 5, 0x42),
-        ] {
+        // Wrong port and wrong correlation id are ignored.
+        for (port, id) in [(2, req.id), (1, 0x42)] {
             assert!(
                 response(
                     &mut r,
-                    &encode_record(port, &answer(reply(c, m, id, false))),
+                    &encode_record(port, &answer(reply(id, false))),
                     1,
                     &req
                 )
@@ -678,8 +693,21 @@ mod tests {
                 .is_none()
             );
         }
+        // A request-shaped packet carrying method/cid is never accepted as a reply.
+        let mut req_shaped = fval::wire::Encoder::to_vec();
+        req_shaped.begin_tagged().unwrap();
+        req_shaped.u64(2).unwrap(); req_shaped.u64(req.method).unwrap();
+        req_shaped.u64(3).unwrap(); req_shaped.u64(req.id).unwrap();
+        req_shaped.u64(6).unwrap(); req_shaped.begin_tagged().unwrap(); req_shaped.end().unwrap();
+        req_shaped.u64(13).unwrap(); req_shaped.u64(req.component).unwrap();
+        req_shaped.end().unwrap();
+        assert!(
+            response(&mut r, &encode_record(1, &answer(req_shaped.finish_vec())), 1, &req)
+                .unwrap()
+                .is_none()
+        );
         assert!(response(&mut r, b"status\n", 1, &req).unwrap().is_none());
-        let wire = encode_record(1, &answer(reply(49, 5, req.id, false)));
+        let wire = encode_record(1, &answer(reply(req.id, false)));
         let middle = wire.len() / 2;
         assert!(
             response(&mut r, &wire[..middle], 1, &req)
@@ -694,7 +722,7 @@ mod tests {
         assert!(
             response(
                 &mut r,
-                &encode_record(1, &answer(reply(49, 5, req.id, true))),
+                &encode_record(1, &answer(reply(req.id, true))),
                 1,
                 &req
             )
@@ -719,7 +747,7 @@ mod tests {
         assert_eq!(req.component, 47);
         assert_eq!(req.method, 3);
         let v = decode(&req.bytes).unwrap();
-        assert_eq!(v["1"], 47);
+        assert_eq!(v["13"], 47);
         assert_eq!(v["2"], 3);
         assert_eq!(v["5"]["2"], "espnow");
         assert_eq!(v["5"]["3"], "hex:840d8e074170");

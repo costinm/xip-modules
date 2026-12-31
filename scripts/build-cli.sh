@@ -21,22 +21,29 @@ use_env() {
     return 1
 }
 use_env rust-dev "github:costinm/ssh-mesh?dir=devenv#rust-dev" cargo
-_gen=$(command -v fval-gen || command -v mesh-api-gen || true)
-if [ -z "$_gen" ] || ! "$_gen" --help 2>&1 | grep -q -- --out-xip-vtable || ! "$_gen" --help 2>&1 | grep -q -- --out-proto; then
-    for _cand in /ws/fval/target/release /ws/fval/target/debug; do
-        if [ -x "$_cand/fval-gen" ]; then
-            export PATH="$_cand:$PATH"
-            _gen="$_cand/fval-gen"
+_gen=""
+if [ -n "${FVAL_GEN:-}" ] && [ -x "$FVAL_GEN" ]; then
+    _gen="$FVAL_GEN"
+else
+    for _cand in \
+        /ws/rust/ssh-mesh/target/release/fval-gen \
+        /ws/rust/ssh-mesh/target/debug/fval-gen \
+        /ws/fval/target/release/fval-gen \
+        /ws/fval/target/debug/fval-gen; do
+        if [ -x "$_cand" ]; then
+            _gen="$_cand"
             break
         fi
     done
-fi
-if command -v cbindgen >/dev/null && [ -n "$_gen" ]; then
-    if [ -f "$ROOT/api/generated/host.api.json" ]; then
-        XIP_RUNTIME_VERSION="${XIP_RUNTIME_VERSION:-1}" scripts/gen.sh --schemas-only
-    else
-        XIP_RUNTIME_VERSION="${XIP_RUNTIME_VERSION:-1}" scripts/gen.sh
+    if [ -z "$_gen" ]; then
+        _cand=$(command -v fval-gen || true)
+        if [ -n "$_cand" ] && "$_cand" --help 2>&1 | grep -q -- --out-schema-dir; then
+            _gen="$_cand"
+        fi
     fi
+fi
+if [ -n "$_gen" ]; then
+    FVAL_GEN="$_gen" XIP_RUNTIME_VERSION="${XIP_RUNTIME_VERSION:-1}" scripts/gen.sh --schemas-only
 fi
 cargo build --manifest-path crates/dmesh-cli/Cargo.toml "${cargo_flags[@]}"
 cargo_target="${CARGO_TARGET_DIR:-$ROOT/crates/target}"
@@ -49,6 +56,9 @@ rm -rf "$package/etc/schemas" "$schemas"
 mkdir -p "$schemas/lmesh/1"
 if [ -d target/schemas ]; then
     cp -r target/schemas/. "$schemas/"
+fi
+if [ -f "$ROOT/crates/dmesh-cli/schemas/lmesh/schema.fval" ]; then
+    cp "$ROOT/crates/dmesh-cli/schemas/lmesh/schema.fval" "$schemas/lmesh/1/schema.fval"
 fi
 cp "$ROOT/crates/dmesh-cli/schemas/lmesh/tools.json" "$schemas/lmesh/1/tools.json"
 cat > "$package/bin/dmesh-cli.new" <<'WRAPPER'

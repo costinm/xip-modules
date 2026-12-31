@@ -74,19 +74,19 @@ static void test_build_and_envelope(void)
     xip_quic_hdr h;
     uint8_t pkt[80];
     memcpy(pkt, want, n);
-    /* {1: 49, 2: 5, 3: 987, 5: {}} in FVal2 TAGGED */
-    const uint8_t env[] = {0xf4, 0x01, 0x31, 0x02, 0x05, 0x03, 0xe1, 0xdb, 0x03, 0x05, 0xf4, 0xff, 0xff};
+    /* {2: 5, 3: 987, 5: {}, 13: 49} in FVal TAGGED */
+    const uint8_t env[] = {0xf4, 0x02, 0x05, 0x03, 0xe1, 0xdb, 0x03, 0x05, 0xf4, 0xff, 0x0d, 0x31, 0xff};
     memcpy(pkt + n, env, sizeof env);
     assert(xip_quic_classify(pkt, n + sizeof env, 0, &h) == XIP_QUIC_LONG && h.version == XIP_QUIC_VERSION_CBOR && h.body == n);
     xip_quic_env e;
     assert(xip_quic_envelope(pkt + h.body, sizeof env, &e) == 0 && e.component == 49 && e.method == 5 && e.has_id && e.id == 987);
-    const uint8_t noid[] = {0xf4, 0x01, 0x14, 0x02, 0x05, 0xff};
+    const uint8_t noid[] = {0xf4, 0x02, 0x05, 0x0d, 0x14, 0xff};
     assert(xip_quic_envelope(noid, sizeof noid, &e) == 0 && !e.has_id && e.id == 0);
-    const uint8_t answer[] = {0xf4, 0x01, 0x14, 0x02, 0x05, 0x03, 0x01, 0x06, 0xf4, 0xff, 0xff};
-    const uint8_t failure[] = {0xf4, 0x01, 0x14, 0x02, 0x05, 0x03, 0x01, 0x07, 0xd1, 0xff};
+    const uint8_t answer[] = {0xf4, 0x03, 0x01, 0x06, 0xf4, 0xff, 0xff};
+    const uint8_t failure[] = {0xf4, 0x03, 0x01, 0x07, 0xd1, 0xff};
     assert(xip_quic_envelope(answer, sizeof answer, &e) == 0 && e.response && xip_quic_envelope(failure, sizeof failure, &e) == 0 && e.response);
     assert(xip_quic_envelope(env, sizeof env, &e) == 0 && !e.response);
-    const uint8_t nomethod[] = {0xf4, 0x01, 0x14, 0xff}, notmap[] = {0xf1, 0x01, 0xff}, textid[] = {0xf4, 1, 0x14, 2, 5, 3, 0x81, 'x', 0xff}, zero[] = {0xf4, 1, 0, 2, 5, 0xff};
+    const uint8_t nomethod[] = {0xf4, 0x0d, 0x14, 0xff}, notmap[] = {0xf1, 0x01, 0xff}, textid[] = {0xf4, 2, 5, 3, 0x81, 'x', 0x0d, 0x14, 0xff}, zero[] = {0xf4, 2, 5, 0x0d, 0, 0xff};
     assert(xip_quic_envelope(nomethod, sizeof nomethod, &e) != 0 && xip_quic_envelope(notmap, sizeof notmap, &e) != 0);
     assert(xip_quic_envelope(textid, sizeof textid, &e) != 0 && xip_quic_envelope(zero, sizeof zero, &e) != 0);
     for (size_t k = 0; k < sizeof env; k++) (void)xip_quic_envelope(env, k, &e);     /* truncations: no read past the end (ASan) */

@@ -30,12 +30,8 @@ impl Reply {
     fn send(self, hw: Hw, result: Result<&[u8], i32>) -> i32 {
         let mut b = [0; 320];
         let mut w = cbor::Writer::new(&mut b);
-        let (method, id) = self.envelope;
+        let (_method, id) = self.envelope;
         w.begin_tagged()
-            .uint(1)
-            .uint(44)
-            .uint(2)
-            .uint(method)
             .uint(3)
             .uint(id);
         match result {
@@ -161,7 +157,7 @@ impl Network {
             return false;
         }
         let mut r = cbor::Reader::new(call.data);
-        if !r.skip() || !r.rest().is_empty() || cbor::get_int(call.data, 1) != Ok(Some(44)) {
+        if !r.skip() || !r.rest().is_empty() || cbor::get_int(call.data, 13) != Ok(Some(44)) {
             return false;
         }
         let Ok(Some(method @ (21 | 22))) = cbor::get_int(call.data, 2) else {

@@ -299,20 +299,53 @@ def manifest_with(base, autostart=None, name=None, tag=None, port=0, stream=0, v
     return with_version(manifest, version) if version else manifest
 
 
+def dmesh_proto_dir():
+    """Canonical device proto directory owned by the DMesh repository."""
+    for cand in (
+        os.environ.get("DMESH_PROTO_DIR"),
+        os.path.join(os.environ["DMESH_DIR"], "proto") if os.environ.get("DMESH_DIR") else None,
+        os.path.join(os.path.dirname(ROOT), "dmesh", "proto"),
+        "/ws/dmesh/proto",
+    ):
+        if cand and os.path.isdir(cand):
+            return cand
+    return os.path.join(ROOT, "proto")
+
+
+def proto_beside(cargo):
+    """The `<dmesh>/proto/<short>.proto` contract corresponding to `modules/mod_<short>/Cargo.toml`."""
+    first = cargo[0] if cargo else None
+    if not first:
+        return None
+    mod_dir = os.path.basename(os.path.dirname(os.path.abspath(first)))
+    if not mod_dir.startswith("mod_"):
+        return None
+    short = mod_dir[4:]
+    path = os.path.join(dmesh_proto_dir(), f"{short}.proto")
+    return path if os.path.exists(path) else None
+
+
+def proto_identity(proto_path):
+    """Read `(service_name.lower(), component_id)` from a module's FVal 1.0 `.proto` file."""
+    import re
+    with open(proto_path, encoding="utf-8") as f:
+        text = f.read()
+    m_svc = re.search(r"^\s*service\s+(\w+)\s*\{", text, re.M)
+    m_cid = re.search(r"option\s*\(mesh\.api\.component_id\)\s*=\s*(\d+)\s*;", text)
+    if not m_svc or not m_cid:
+        sys.exit(f"{proto_path}: expected a service and option (mesh.api.component_id)")
+    return m_svc.group(1).lower(), int(m_cid.group(1))
+
+
 def manifest_beside(api_path, autostart=None, port=0, stream=0, version=0, components=(), wire=(), name=None):
-    """The manifest of the module whose API.md is `api_path`: the checked-in file beside it, `API.manifest`, without its catalog."""
-    path = os.path.splitext(api_path)[0] + ".manifest"
-    if not os.path.exists(path):
-        sys.exit(f"{path} is missing: run scripts/gen.sh (it needs mesh-api-gen from ssh-mesh)")
-    with open(path, "rb") as f:
-        return manifest_with(catalog_free(f.read(), name), autostart, port=port, stream=stream, version=version, components=components, wire=wire)
+    """Legacy helper retained for compatibility; prefer proto_beside/proto_identity."""
+    p_name, p_tag = proto_identity(api_path)
+    return manifest_with(b"", autostart, name=name or p_name, tag=p_tag, port=port, stream=stream, version=version, components=components, wire=wire)
 
 
 def api_beside(sources, cargo):
-    """The API.md next to the module's Cargo.toml."""
-    first = cargo[0] if cargo else None
-    path = os.path.join(os.path.dirname(os.path.abspath(first)), "API.md") if first else None
-    return path if path and os.path.exists(path) else None
+    """The module's contract file (`proto/<short>.proto`)."""
+    return proto_beside(cargo)
 
 
 def run(cmd, **kw):
@@ -402,17 +435,15 @@ MAX_IMAGE = WINDOW_SLOT   # default capacity; modules/SLOTS may reserve a larger
 
 def module_manifest(cargo, name=None, tag=None, autostart=None, port=0, stream=0, version=0, components=(), wire=()):
     """The canonical image/native-artifact manifest and identity."""
-    api = api_beside(None, cargo)
-    if api:
-        api_name, api_tag = manifest_identity(open(os.path.splitext(api)[0] + ".manifest", "rb").read())
-        name, tag = name or api_name, tag or api_tag
-        if tag != api_tag:
-            sys.exit(f"--tag {tag} is not the component number {api_tag} of its API.md")
-        manifest = manifest_beside(api, autostart, port, stream, version, components, wire, name)
-    else:
-        manifest = manifest_with(b"", autostart, name, tag, port, stream, version, components, wire)
+    proto = proto_beside(cargo)
+    if proto:
+        proto_name, proto_tag = proto_identity(proto)
+        name, tag = name or proto_name, tag or proto_tag
+        if tag != proto_tag:
+            sys.exit(f"--tag {tag} is not the component number {proto_tag} of {proto}")
+    manifest = manifest_with(b"", autostart, name=name, tag=tag, port=port, stream=stream, version=version, components=components, wire=wire)
     if not tag or not name:
-        sys.exit("a module needs a name and a component number (its API.md, or --name and --tag)")
+        sys.exit("a module needs a name and a component number (its proto/*.proto, or --name and --tag)")
     return manifest, name, tag
 
 

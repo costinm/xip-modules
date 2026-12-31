@@ -784,8 +784,6 @@ fn query(endpoint: &str, method: u32, offset: Option<u32>) -> Result<serde_json:
     let mut stream = crate::tcp::FlashStream::connect(endpoint, Duration::from_secs(5))?;
     let mut e = fval::wire::Encoder::to_vec();
     e.begin_tagged().unwrap();
-    e.u64(1).unwrap();
-    e.u64(44).unwrap();
     e.u64(2).unwrap();
     e.u64(u64::from(method)).unwrap();
     e.u64(3).unwrap();
@@ -797,6 +795,8 @@ fn query(endpoint: &str, method: u32, offset: Option<u32>) -> Result<serde_json:
         e.u64(u64::from(offset)).unwrap();
     }
     e.end().unwrap();
+    e.u64(13).unwrap();
+    e.u64(44).unwrap();
     e.end().unwrap();
     stream
         .write_all(&e.finish_vec())

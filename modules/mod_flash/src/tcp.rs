@@ -119,10 +119,10 @@ impl Tcp {
             else {
                 continue;
             };
-            if envelope.component != 44 {
+            if envelope.cid != 44 {
                 return Err(ERR_ARG);
             }
-            let m = envelope.method;
+            let m = i32::try_from(envelope.method).map_err(|_| ERR_ARG)?;
             if !matches!(m, 2..=15 | 23) {
                 return Err(ERR_ARG);
             }

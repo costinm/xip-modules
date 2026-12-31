@@ -43,14 +43,14 @@ pub(super) fn request(
     let mut stream = crate::tcp::FlashStream::connect(endpoint, Duration::from_secs(5))?;
     let mut e = fval::wire::Encoder::to_vec();
     e.begin_tagged().unwrap();
-    e.u64(1).unwrap();
-    e.u64(44).unwrap();
     e.u64(2).unwrap();
     e.u64(u64::from(method)).unwrap();
     e.u64(3).unwrap();
     e.u64(1).unwrap();
     e.u64(5).unwrap();
     e.raw(fields).unwrap();
+    e.u64(13).unwrap();
+    e.u64(44).unwrap();
     e.end().unwrap();
     let envelope = e.finish_vec();
     stream.write_all(&envelope).map_err(|e| e.to_string())?;

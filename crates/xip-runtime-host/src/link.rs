@@ -337,8 +337,8 @@ pub(crate) fn send(sh: &Shared, me: &Rc<Inst>, pkt: u32, len: usize, dst: u32, c
         sh.pool.release(slot);
         return ERR_SIZE;
     }
-    // The answer to an envelope request is wrapped here: {1: component, 2: method, 3: id, 6: the module's map} or, for a bare negative
-    // integer, {.., 7: error}. The head goes in front of the payload at the same start (the payload moves up); BUSY takes it off again.
+    // The answer to an envelope request is wrapped here: {3: id, 6: the module's map} or, for a bare negative
+    // integer, {3: id, 7: error}. The head goes in front of the payload at the same start (the payload moves up); BUSY takes it off again.
     let olen = len;
     let more = method & SEND_MORE != 0; // another answer to an open envelope request (a subscription's events)
     let method = method & !SEND_MORE;
@@ -347,7 +347,7 @@ pub(crate) fn send(sh: &Shared, me: &Rc<Inst>, pkt: u32, len: usize, dst: u32, c
         Some(p) => {
             let at = unsafe { std::slice::from_raw_parts_mut(sh.pool.slot(slot).add(e.start as usize), len) };
             let failed = crate::envelope::is_error(at);
-            let head = crate::envelope::head(p.component, p.method, p.id, failed.unwrap_or(0));
+            let head = crate::envelope::head(p.id, failed.unwrap_or(0));
             let tail = usize::from(failed.is_none());
             if len + head.len() + tail > PKT_MAX as usize || e.start as usize + len + head.len() + tail > sh.pool.slot_size() as usize {
                 if !more {
@@ -648,7 +648,7 @@ fn quic_common_rx(sh: &Shared, addr: u32, slot: i32, start: u16, len: u16, sourc
             if let Some(id)=_id {
                 if let Some(mut reply)=quic::long_build(quic::VERSION_CBOR,&h.scid,&h.dcid){
                     let err = if error < 0 { error } else { ERR_NOTFOUND };
-                    reply.extend(crate::envelope::head(component,_method,id,err));
+                    reply.extend(crate::envelope::head(id,err));
                     if reply.len()<=PKT_MAX as usize {
                         unsafe{std::ptr::copy_nonoverlapping(reply.as_ptr(),sh.pool.slot(slot).add(start as usize),reply.len());}
                         if link_tx(sh,addr,slot,start,reply.len() as u16,source,0,0,0)==0{return true;}

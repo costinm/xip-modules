@@ -465,8 +465,7 @@ impl Context {
     fn remote_wake_peer(&mut self, hw: &Hw, path: discovery::ReturnPath, payload: &[u8], now: u64) {
         let Some(w)=self.remote_wake.as_ref() else {return};
         if path.peer!=w.target || path.now!=w.now {return;}
-        if frpc::envelope::decode(payload).is_some_and(|r|r.id==Some(w.id)&&(r.result.is_some()||r.error.is_some())
-            && r.component==Some(frpc::envelope::Name::Tag(1)) && r.method==Some(frpc::envelope::Name::Tag(4))) {
+        if frpc::envelope::decode_any(payload).is_some_and(|r| r.id == Some(w.id) && (r.result.is_some() || r.error.is_some())) {
             self.clear_remote_wake(hw);return;
         }
         if path.now {return;}
@@ -494,9 +493,9 @@ impl Context {
             if let Some(id) = frpc::envelope::decode(record).and_then(|r| r.id) {
                 let mut out = [0; 128];
                 let n = if result.is_ok() {
-                    frpc::envelope::encode_numeric_response(1, 4, id, &[0xf4, 0xff], &mut out)
+                    frpc::envelope::encode_numeric_response(id, &[0xf4, 0xff], &mut out)
                 } else {
-                    frpc::envelope::encode_numeric_error(1, 4, id, b"unsupported or invalid activation", &mut out)
+                    frpc::envelope::encode_numeric_error(id, b"unsupported or invalid activation", &mut out)
                 }.ok_or(ERR_SIZE)?;
                 self.enqueue(hw, path, &out[..n], now)?;
             }
@@ -506,7 +505,7 @@ impl Context {
         // to the consumer. Signed announcements are data, never handler calls.
         if publication::is_announcement(record) { return Ok(()); }
         // A reply is received transport data, never another handler request.
-        if frpc::envelope::decode(record)
+        if frpc::envelope::decode_any(record)
             .is_some_and(|r| r.result.is_some() || r.error.is_some())
         {
             return Ok(());
@@ -550,7 +549,7 @@ impl Context {
         // Type 2 cannot be used to smuggle an unrelated handler request.
         if wake_only && !matches!(self.wake_request(payload), Ok(Some(_))) { return; }
         self.discovery_datagram(hw,path,payload,now,rssi);
-        if self.solicitor.is_some() && frpc::envelope::decode(payload).is_none() {return;}
+        if self.solicitor.is_some() && frpc::envelope::decode_any(payload).is_none() {return;}
         if wrapped {directed_activity(hw,payload);}
         self.remote_wake_peer(hw,path,payload,now);
         self.observation(hw, path, payload, now, rssi);
@@ -2418,7 +2417,7 @@ mod packet_lifetime_tests {
     }
     #[test]
     fn transport_request_uses_common_connectionless_policy() {
-        let request=[0xf4,1,1,2,4,3,45,5,0xf4,1,1,0xff,0xff];
+        let request=[0xf4,2,4,3,45,5,0xf4,1,1,0xff,13,1,0xff];
         assert!(dmesh_discovery::connectionless::allowed(&request));
     }
     #[test]
@@ -2427,7 +2426,7 @@ mod packet_lifetime_tests {
         let h = host(&mut f);
         let hw = unsafe { Hw::new(&h) }.unwrap();
         let mut cx = context();
-        let error = [0xf4, 1, 1, 2, 4, 3, 44, 7, 0xd1, 0xff];
+        let error = [0xf4, 3, 44, 7, 0xd1, 0xff];
         assert!(cx
             .dispatch_record(
                 &hw,
@@ -2515,7 +2514,7 @@ mod packet_lifetime_tests {
         let tx=cx.tx[0].unwrap(); assert_eq!(tx.destination,mac_token([2;6]));
         let frame=&f.packets[&tx.pkt];
         let wrapper=dmesh_rawnan::parse_dmesh_nan_followup(dmesh_rawnan::followup_service_info(&frame[..tx.len],dmesh_rawnan::DMESH_SERVICE_ID).unwrap()).unwrap();
-        assert_eq!(frpc::envelope::decode(wrapper.payload).unwrap().id,Some(77));
+        assert_eq!(frpc::envelope::decode_any(wrapper.payload).unwrap().id,Some(77));
         assert_eq!(item(wrapper.payload,6),Some(&[0xf4, 0xff][..]));
         hw.pkt_free(tx.pkt);
     }

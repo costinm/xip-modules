@@ -177,7 +177,7 @@ mod tests {
         assert_eq!((f.allocations, f.next), (0, 0));
         for _ in 0..3 {
             observed.open(&hw, 77, 10, 42, Options::default()).unwrap();
-            let header=frpc::envelope::decode(&f.accepted.last().unwrap().1).unwrap();
+            let header=frpc::envelope::decode_any(&f.accepted.last().unwrap().1).unwrap();
             assert!(wire::is_header(header));assert_eq!(header.id,Some(42),"wire request ID is distinct from stream handle");
             assert_eq!(f.live_bytes, core::mem::size_of::<Session>());
             assert_eq!(observed.open(&hw, 78, 11, 42, Options::default()), Err(ERR_BUSY));

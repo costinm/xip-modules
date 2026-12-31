@@ -182,8 +182,8 @@ impl State {
         use dmesh_discovery::announce as a;
         let record = match frpc::envelope::decode(call.data) {
             Some(r)
-                if r.component == Some(frpc::envelope::Name::Tag(6))
-                    && r.method == Some(frpc::envelope::Name::Tag(2)) =>
+                if r.cid == Some(6)
+                    && r.method == Some(2) =>
             {
                 r
             }
@@ -656,8 +656,8 @@ mod tests {
         assert_eq!(*ip, [9u8; 16]);
         let decoded = frpc::envelope::decode(data).unwrap();
         assert_eq!(decoded.id, Some(42), "correlated to the request's id");
-        assert_eq!(decoded.component, Some(frpc::envelope::Name::Tag(6)));
-        assert_eq!(decoded.method, Some(frpc::envelope::Name::Tag(2)));
+        assert_eq!(decoded.cid, Some(6));
+        assert_eq!(decoded.method, Some(2));
         s.stop(&hw);
         assert!(f.packets.is_empty());
     }

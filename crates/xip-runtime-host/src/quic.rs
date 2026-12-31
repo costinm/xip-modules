@@ -66,18 +66,21 @@ pub(crate) fn from_relay_route(r: &quic_relay::xip::RelayRoute) -> xip_abi::Rela
 /// The fourth value says the map is an answer (field 6 or 7), never to be dispatched as a request.
 pub fn envelope(cbor: &[u8]) -> Option<(i32, i32, Option<u64>, bool)> {
     use fval::compat::{get, get_int};
-    let c = get_int(cbor, 1).ok()??;
-    let m = get_int(cbor, 2).ok()??;
-    if c <= 0 || c > i32::MAX as i64 || m <= 0 || m > i32::MAX as i64 {
-        return None;
-    }
+    let response = get(cbor, 6).ok()?.is_some() || get(cbor, 7).ok()?.is_some();
     let id = match get_int(cbor, 3) {
         Ok(None) => None,
         Ok(Some(i)) if i >= 0 => Some(i as u64),
         _ => return None,
     };
-    let response = get(cbor, 6).ok()?.is_some() || get(cbor, 7).ok()?.is_some();
-    Some((c as i32, m as i32, id, response))
+    if response {
+        return Some((0, 0, id, true));
+    }
+    let c = get_int(cbor, 13).ok()??;
+    let m = get_int(cbor, 2).ok()??;
+    if c <= 0 || c > i32::MAX as i64 || m <= 0 || m > i32::MAX as i64 {
+        return None;
+    }
+    Some((c as i32, m as i32, id, false))
 }
 
 /// Who sent the packet and where it came from, for the local callback.

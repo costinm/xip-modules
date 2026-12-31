@@ -30,16 +30,16 @@ fn non_empty_map(fields: &[u8]) -> bool {
 /// The discovery dispatcher uses this to distinguish supplier publications from requests.
 pub fn is_announcement(packet: &[u8]) -> bool {
     tagged::decode(packet).is_some_and(|r| {
-        r.component == Some(tagged::Name::Tag(announce::ANNOUNCE_COMPONENT))
+        r.cid == Some(announce::ANNOUNCE_COMPONENT as u32)
             && matches!(
-                r.method,
-                Some(tagged::Name::Tag(
+                r.method.map(u64::from),
+                Some(
                     announce::ANNOUNCE_DISCOVERY
                         | announce::ANNOUNCE_TRANSITION_BEGIN
                         | announce::ANNOUNCE_SLEEP_PENDING
                         | announce::ANNOUNCE_TRANSITION_COMPLETE
                         | announce::ANNOUNCE_WAKE
-                ))
+                )
             )
             && r.fields.is_some_and(non_empty_map)
     })
@@ -50,8 +50,8 @@ pub fn is_announcement(packet: &[u8]) -> bool {
 /// Discovery reply preparation uses this to correlate an opaque supplier envelope.
 pub fn response(packet: &[u8], id: u64, out: &mut [u8]) -> Option<usize> {
     let r = tagged::decode(packet)?;
-    if r.component != Some(tagged::Name::Tag(announce::ANNOUNCE_COMPONENT))
-        || r.method != Some(tagged::Name::Tag(announce::ANNOUNCE_DISCOVERY))
+    if r.cid != Some(announce::ANNOUNCE_COMPONENT as u32)
+        || r.method.map(u64::from) != Some(announce::ANNOUNCE_DISCOVERY)
         || r.to.is_some()
         || r.result.is_some()
         || r.error.is_some()
@@ -64,14 +64,14 @@ pub fn response(packet: &[u8], id: u64, out: &mut [u8]) -> Option<usize> {
     }
     let mut w = Writer::new(out);
     w.begin_tagged()
-        .uint(1)
-        .uint(announce::ANNOUNCE_COMPONENT)
         .uint(2)
         .uint(announce::ANNOUNCE_DISCOVERY)
         .uint(3)
         .uint(id)
         .uint(5)
         .raw(fields)
+        .uint(13)
+        .uint(announce::ANNOUNCE_COMPONENT)
         .end();
     w.finish().map(|b| b.len())
 }
@@ -118,7 +118,7 @@ mod tests {
         }
         // A future supplier schema is transported without Announce decoding.
         let unknown = [
-            0xf4, 1, 6, 2, 2, 5, 0xf4, 0x63, 0xf4, 1, 0x82, 0x7e, 0x7d, 0xff, 0xff, 0xff,
+            0xf4, 2, 2, 5, 0xf4, 0x63, 0xf4, 1, 0x82, 0x7e, 0x7d, 0xff, 0xff, 13, 6, 0xff,
         ];
         let mut out = [0; 80];
         let n = response(&unknown, 7, &mut out).unwrap();
@@ -135,11 +135,11 @@ mod tests {
         assert_eq!(start_record(&[0xf4, 2, 0x82, 1, 2, 0xff]), Ok(&[1, 2][..]));
         assert_eq!(start_record(&[0xf4, 2, 0x01, 0xff]), Err(ERR_ARG));
         let mut out = [0; 255];
-        for record in [&[][..], b"opaque", &[0xf4, 1, 6, 2, 2, 3, 1, 5, 0xf4, 0xff, 0xff]] {
+        for record in [&[][..], b"opaque", &[0xf4, 2, 2, 3, 1, 5, 0xf4, 0xff, 13, 6, 0xff]] {
             assert_eq!(response(record, 42, &mut out), None);
             assert!(!is_announcement(record));
         }
-        let announcement = [0xf4, 1, 6, 2, 2, 5, 0xf4, 1, 1, 0xff, 0xff];
+        let announcement = [0xf4, 2, 2, 5, 0xf4, 1, 1, 0xff, 13, 6, 0xff];
         assert!(is_announcement(&announcement));
         assert_eq!(response(&announcement, 1, &mut [0; 2]), None);
     }

@@ -232,10 +232,15 @@ class Manifest(unittest.TestCase):
         plain = dmod.unpack(dmod.pack(b"\x01\x02\x03\x04" * 2, 0x44, 7, static_addr=dmod.STATIC_BASES["esp32c6"]))
         self.assertEqual((plain["manifest_offset"], plain["manifest_size"]), (0, 0))
 
-    def test_every_module_api_has_its_checked_in_manifest(self):
+    def test_every_module_has_proto_manifest_identity(self):
         import glob
-        for api in glob.glob(os.path.join(ROOT, "modules", "*", "API.md")):
-            self.assertTrue(os.path.exists(os.path.splitext(api)[0] + ".manifest"), api)
+        for proto in sorted(glob.glob(os.path.join(mkmod.dmesh_proto_dir(), "*.proto"))):
+            short = Path(proto).stem
+            mod_dir = os.path.join(ROOT, "modules", f"mod_{short}")
+            if os.path.isdir(mod_dir):
+                name, tag = mkmod.proto_identity(proto)
+                self.assertTrue(name, proto)
+                self.assertGreater(tag, 0, proto)
 
     def test_a_built_module_carries_its_manifest(self):
         image_path = os.path.join(ROOT, "target", "out", "esp32c6", "modules", "mod_rtest.dmod")
@@ -265,73 +270,56 @@ class Manifest(unittest.TestCase):
         self.assertEqual(metadata["state_bytes"], dmod.unpack(image)["state_bytes"])
 
 
-class GenVtables(unittest.TestCase):
-    """fval-gen --out-xip-vtable/--out-xip-module: the table and the glue of a hosted component, from its API.md and the C types."""
+class GenProtoSchemas(unittest.TestCase):
+    """fval-gen --proto: FVal 1.0 schema, C header, and Rust service generation."""
 
     def _gen_bin(self):
-        gen = shutil.which("fval-gen") or shutil.which("mesh-api-gen")
-        if not gen:
-            self.fail("fval-gen not found on PATH")
-        return gen
+        for cand in (
+            os.environ.get("FVAL_GEN"),
+            "/ws/rust/ssh-mesh/target/release/fval-gen",
+            "/ws/rust/ssh-mesh/target/debug/fval-gen",
+            "/ws/fval/target/release/fval-gen",
+            "/ws/fval/target/debug/fval-gen",
+            shutil.which("fval-gen"),
+        ):
+            if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+                help_out = subprocess.run([cand, "--help"], capture_output=True, text=True).stdout
+                if "--out-schema-dir" in help_out:
+                    return cand
+        self.skipTest("FVal 1.0 fval-gen not available")
 
-    def run_tool(self, api, types, directory):
-        abi, mod = os.path.join(directory, "abi.rs"), os.path.join(directory, "mod.rs")
-        subprocess.run([self._gen_bin(), "--api", api, "--xip-types", types,
-                        "--out-xip-vtable", abi, "--out-xip-module", mod], check=True, capture_output=True, cwd=ROOT)
-        return Path(abi).read_text(), Path(mod).read_text()
-
-    def test_the_checked_in_files_are_what_the_tool_writes(self):
+    def test_ble_proto_generates_schema_header_and_service_rust(self):
+        gen = self._gen_bin()
+        proto_dir = mkmod.dmesh_proto_dir()
         with tempfile.TemporaryDirectory() as d:
-            abi, mod = self.run_tool("modules/mod_ble/API.md", "crates/xip-abi/src/ble.rs", d)
-        self.assertEqual(abi, read("crates", "xip-abi", "src", "ble_vtable.rs"))
-        self.assertEqual(mod, read("modules", "mod_ble", "src", "api_gen.rs"))
+            subprocess.run([
+                gen,
+                "--proto", os.path.join(proto_dir, "ble.proto"),
+                "--out-schema-dir", d,
+                "--out-schema-stem", "ble",
+                "--out-c-header", os.path.join(d, "ble.h"),
+                "--out-service-rust", os.path.join(d, "ble_svc.rs"),
+            ], check=True, capture_output=True, cwd=ROOT)
+            self.assertTrue(Path(d, "ble.schema.fval").is_file())
+            self.assertTrue(Path(d, "ble.min.fval").is_file())
+            self.assertTrue(Path(d, "ble.h").is_file())
+            self.assertTrue(Path(d, "ble_svc.rs").is_file())
 
-    def test_power_dispatch_preserves_native_abi_and_excludes_trace_tables(self):
+    def test_nan_proto_generates_schema_and_tools(self):
+        gen = self._gen_bin()
+        proto_dir = mkmod.dmesh_proto_dir()
         with tempfile.TemporaryDirectory() as d:
-            mod = os.path.join(d, "power.rs")
-            subprocess.run([self._gen_bin(),
-                            "--api", "modules/mod_nan/API.md", "--xip-types", "crates/xip-abi/src/power.rs",
-                            "--xip-dispatch-only", "--xip-methods", "powerinfo,powersleep,dump_locks", "--out-xip-module", mod], check=True, capture_output=True, cwd=ROOT)
-            glue = Path(mod).read_text()
-        self.assertEqual(glue, read("modules", "mod_nan", "src", "power_gen.rs"))
-        self.assertIn("w.begin_tagged();", glue)
-        self.assertIn("w.uint(27).", glue)
-        self.assertNotIn("r.phase", glue)
-        self.assertNotIn("pub struct Hosted", glue)
-        self.assertNotIn("pub struct Power {", glue)
-        self.assertIn("M_DUMP_LOCKS", glue)
-        self.assertNotIn("M_DUMP_TASKS", glue)
-
-    def test_one_function_per_method_in_catalog_order(self):
-        abi = read("crates", "xip-abi", "src", "ble_vtable.rs")
-        names = re.findall(r"^    pub (\w+): Option<", abi, re.M)
-        self.assertEqual(names, ["start", "stop", "scan", "status", "scan_stop", "connect", "listen", "bonds_clear", "mode", "scan_results", "suspend", "resume"])
-        api = read("modules", "mod_ble", "API.md")
-        self.assertEqual([int(n) for n in re.findall(r"^## (\d+)\. `", api, re.M)], [80, 81, 82, 83, 84, 85, 87, 88, 89, 90, 91, 92])
-        glue = read("modules", "mod_ble", "src", "api_gen.rs")
-        for number, name in zip([80, 81, 82, 83, 84, 85, 87, 88, 89, 90, 91, 92], names):
-            self.assertIn(f"pub const M_{name.upper()}: i32 = {number};", glue)
-
-    def test_local_only_methods_are_in_the_table_but_not_reachable_by_envelope(self):
-        with tempfile.TemporaryDirectory() as d:
-            api = os.path.join(d, "API.md")
-            shutil.copy(os.path.join(ROOT, "modules/mod_ble/API.md"), api)
-            Path(d, "API.local.md").write_text("## `peek` \u2014 Read a word\n\nLocal use only.\n\n**C function:** `(addr: u32, out: *mut u8)`\n")
-            abi, mod = self.run_tool(api, os.path.join(ROOT, "crates/xip-abi/src/ble.rs"), d)
-        self.assertIn("pub peek: Option<unsafe extern \"C\" fn(ctx: *mut c_void, addr: u32, out: *mut u8) -> c_int>,", abi)
-        self.assertLess(abi.index("pub resume:"), abi.index("pub peek:"), "local methods follow the remote ones")
-        self.assertIn("fn peek(&mut self, hw: &Hw, addr: u32, out: *mut u8) -> Result<(), i32>;", mod)
-        self.assertNotIn("M_PEEK", mod)
-        self.assertIn("M_RESUME", mod)
-
-    def test_a_field_without_a_matching_struct_field_is_refused(self):
-        with tempfile.TemporaryDirectory() as d:
-            types = os.path.join(d, "ble.rs")
-            Path(types).write_text(read("crates", "xip-abi", "src", "ble.rs").replace("pub paired: u8,", "pub renamed: u8,"))
-            r = subprocess.run([self._gen_bin(), "--api", os.path.join(ROOT, "modules/mod_ble/API.md"),
-                                "--xip-types", types, "--out-xip-vtable", os.path.join(d, "a.rs"), "--out-xip-module", os.path.join(d, "m.rs")], capture_output=True, text=True)
-            self.assertNotEqual(r.returncode, 0)
-            self.assertIn("paired", r.stderr)
+            tools_path = os.path.join(d, "tools.json")
+            subprocess.run([
+                gen,
+                "--proto", os.path.join(proto_dir, "nan.proto"),
+                "--out-schema-dir", d,
+                "--out-schema-stem", "nan",
+                "--out-tools", tools_path,
+            ], check=True, capture_output=True, cwd=ROOT)
+            self.assertTrue(Path(d, "nan.schema.fval").is_file())
+            self.assertTrue(Path(d, "nan.min.fval").is_file())
+            self.assertTrue(Path(tools_path).is_file())
 
 
 if __name__ == "__main__":

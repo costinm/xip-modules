@@ -63,16 +63,17 @@ size_t xip_quic_long_build(uint8_t *out, size_t cap, uint32_t version, const uin
 
 int xip_quic_envelope(const uint8_t *cbor, size_t len, xip_quic_env *e)
 {
-    int64_t c, m, id = 0;
+    int64_t c = 0, m = 0, id = 0;
     memset(e, 0, sizeof(*e));
-    if (xip_cbor_get_int(cbor, len, 1, &c) != 0 || xip_cbor_get_int(cbor, len, 2, &m) != 0) return -1;
-    if (c <= 0 || c > INT32_MAX || m <= 0 || m > INT32_MAX) return -1;
-    const int rc = xip_cbor_get_int(cbor, len, 3, &id);
-    if (rc < 0 || (rc == 0 && id < 0)) return -1;
-    e->component = (int32_t)c; e->method = (int32_t)m;
-    e->has_id = rc == 0; e->id = rc == 0 ? (uint64_t)id : 0;
     xip_cbor_r v;
     e->response = xip_cbor_get(cbor, len, 6, &v) == 0 || xip_cbor_get(cbor, len, 7, &v) == 0;
+    const int rc = xip_cbor_get_int(cbor, len, 3, &id);
+    if (rc < 0 || (rc == 0 && id < 0)) return -1;
+    e->has_id = rc == 0; e->id = rc == 0 ? (uint64_t)id : 0;
+    if (e->response) return 0;
+    if (xip_cbor_get_int(cbor, len, 13, &c) != 0 || xip_cbor_get_int(cbor, len, 2, &m) != 0) return -1;
+    if (c <= 0 || c > INT32_MAX || m <= 0 || m > INT32_MAX) return -1;
+    e->component = (int32_t)c; e->method = (int32_t)m;
     return 0;
 }
 

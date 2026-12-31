@@ -1,125 +1,108 @@
 #!/usr/bin/env bash
-# Generate everything that is generated in this project, in one place:  . ~/opt/esp-dev/bin/activate && scripts/gen.sh
-# Whether to commit what it changes (the C header, the manifests inside module images) is the decision to update the runtime or not;
-# scripts/test-host.sh is the cross-version test. The tools (cbindgen, cargo, python3) come from the activated devenv;
-# fval-gen comes from fval (/ws/fval, put in front with XIP_DEV_BIN or PATH).
+# Generate FVal 1.0 schemas, tool catalogs, and C ABI header from canonical
+# device protos in DMESH_PROTO_DIR (default ../dmesh/proto) and xip-abi.
+#   scripts/gen.sh [--schemas-only]
 #
-# From the Rust declarations of crates/xip-abi (the source of truth of the C ABI):
-#   include/xip.h                         the C header (cbindgen)
-# From api/*.API.md, modules/*/API.md and crates/*/API.md (fval-gen) and the layout of the types (rustdoc's JSON of xip-abi):
-#   api/generated/<name>.api.json         the full-fidelity form of each API (docs, enums, the C layout of types and functions)
-#   target/schemas/xip-<name>/<VERSION>/tools.json   the service catalogs for mesh clients (build artifact, not checked in)
-#   modules/<name>/API.manifest           the module's name, component and API catalog (tools/mkmod.py packs only keys 1 and 2 into an image)
-#   crates/<name>/API.md                  a component crate (sys, hw): its API, no manifest (a module packs its own)
-#   crates/sys/src/tables.rs              the sys component's native component layouts and functions
-# From modules/*/API.md and the C types in xip-abi (fval-gen), before the header: the vtable of a hosted component and its glue
-#   crates/xip-abi/src/ble_vtable.rs      modules/mod_ble/src/api_gen.rs
+# Outputs:
+#   include/xip.h                                    C ABI header (cbindgen; skipped with --schemas-only)
+#   crates/dmesh-cli/schemas/host/host.schema.fval   embedded host diagnostic schema
+#   target/schemas/xip-<name>/<VERSION>/{schema.fval,schema.min.fval,tools.json,openapi.json}
+#   target/schemas/lmesh/<VERSION>/{schema.fval,tools.json}
+#
+# Note: XIP vtable/shim/console Rust files (crates/xip-abi/src/*_vtable.rs, schema_data.rs,
+# vt_shims.rs, modules/mod_*/src/{api,power}_gen.rs, crates/sys/src/{api_gen,tables}.rs) are
+# maintained directly as Rust source; legacy API.md and API.manifest files are retired.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 
-# fval-gen comes from fval (/ws/fval, e.g. PATH="/ws/fval/target/release:$PATH").
-gen=$(command -v fval-gen || command -v mesh-api-gen || true)
-[ -n "$gen" ] || { echo "fval-gen not found: build /ws/fval with 'cargo build --release -p fval-gen' or set XIP_DEV_BIN" >&2; exit 1; }
-gen_help=$("$gen" --help 2>&1 || true)
-for flag in --out-xip-vtable --out-api-cbor --out-proto; do
-    grep -q -- "$flag" <<<"$gen_help" || {
-        echo "$gen is too old (missing $flag): build /ws/fval's crates/fval-gen or set XIP_DEV_BIN" >&2
-        exit 1
-    }
-done
+resolve_proto_dir() {
+    if [ -n "${DMESH_PROTO_DIR:-}" ] && [ -d "$DMESH_PROTO_DIR" ]; then
+        printf '%s\n' "$DMESH_PROTO_DIR"
+        return 0
+    fi
+    for cand in "${DMESH_DIR:-}/proto" "../dmesh/proto" "/ws/dmesh/proto"; do
+        if [ -n "$cand" ] && [ -d "$cand" ]; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    done
+    echo "dmesh proto directory not found: set DMESH_PROTO_DIR or place dmesh beside esp-xip-modules" >&2
+    exit 1
+}
 
-layout=$PWD/target/rustdoc/doc/xip_abi.json
-gen_rustdoc() {
-    (cd crates/xip-abi && RUSTC_BOOTSTRAP=1 CARGO_TARGET_DIR="$PWD/../../target/rustdoc" \
-        cargo rustdoc --quiet --lib -- -Z unstable-options --output-format json >/dev/null 2>"$tmp/rustdoc.log") \
-        || { cat "$tmp/rustdoc.log" >&2; exit 1; }
+resolve_gen() {
+    if [ -n "${FVAL_GEN:-}" ] && [ -x "$FVAL_GEN" ]; then
+        printf '%s\n' "$FVAL_GEN"
+        return 0
+    fi
+    for cand in \
+        /ws/rust/ssh-mesh/target/release/fval-gen \
+        /ws/rust/ssh-mesh/target/debug/fval-gen \
+        /ws/fval/target/release/fval-gen \
+        /ws/fval/target/debug/fval-gen; do
+        if [ -x "$cand" ]; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    done
+    local on_path
+    on_path=$(command -v fval-gen || true)
+    if [ -n "$on_path" ] && "$on_path" --help 2>&1 | grep -q -- --out-schema-dir; then
+        printf '%s\n' "$on_path"
+        return 0
+    fi
+    echo "fval-gen (FVal 1.0) not found: build fval-gen or set FVAL_GEN" >&2
+    exit 1
+}
+
+proto_dir=$(resolve_proto_dir)
+gen=$(resolve_gen)
+"$gen" --help 2>&1 | grep -q -- --out-schema-dir || {
+    echo "$gen is too old (missing --out-schema-dir): build /ws/fval's crates/fval-gen" >&2
+    exit 1
 }
 
 if [[ ${1:-} != --schemas-only ]]; then
-# the table of each component a module hosts, and the module's glue for it, from the module's API.md and the C types it names
-"$gen" --api modules/mod_ble/API.md --xip-types crates/xip-abi/src/ble.rs \
-    --out-xip-vtable crates/xip-abi/src/ble_vtable.rs --out-xip-module modules/mod_ble/src/api_gen.rs
-
-"$gen" --api modules/mod_nan/API.md --xip-types crates/xip-abi/src/nan.rs --xip-local-only \
-    --out-xip-vtable crates/xip-abi/src/nan_vtable.rs --out-xip-module modules/mod_nan/src/api_gen.rs
-
-"$gen" --api modules/mod_lora/API.md --xip-types crates/xip-abi/src/lib.rs --xip-local-only \
-    --out-xip-vtable crates/xip-abi/src/lora_vtable.rs --out-xip-module modules/mod_lora/src/api_gen.rs
-
-# (the device-control methods 5-8, 10-11 are CBOR-only: the table and its adapter have the diagnostics 1-3 alone)
-"$gen" --api crates/sys/API.md --xip-types crates/xip-abi/src/sys.rs --xip-table-methods heap,heap_dump,dump_tasks \
-    --out-xip-vtable crates/xip-abi/src/sys_vtable.rs --out-xip-module crates/sys/src/api_gen.rs
-
-# Power keeps its native runtime table; NAN owns its selected generated wire methods.
-"$gen" --api modules/mod_nan/API.md --xip-types crates/xip-abi/src/power.rs \
-    --xip-dispatch-only --xip-methods powerinfo,powersleep,dump_locks --out-xip-module modules/mod_nan/src/power_gen.rs
-
-# the C header
-if (cd crates/xip-abi && cbindgen --config cbindgen.toml --crate xip-abi 2>"$tmp/cbindgen.log") \
-    | sed 's/\bxip_\([A-Z]\)/XIP_\1/g' > "$tmp/xip.h"; then
-    mv "$tmp/xip.h" include/xip.h
-else
-    cat "$tmp/cbindgen.log" >&2
-    exit 1
+    if (cd crates/xip-abi && cbindgen --config cbindgen.toml --crate xip-abi 2>"$tmp/cbindgen.log") \
+        | sed 's/\bxip_\([A-Z]\)/XIP_\1/g' > "$tmp/xip.h"; then
+        mv "$tmp/xip.h" include/xip.h
+    else
+        cat "$tmp/cbindgen.log" >&2
+        exit 1
+    fi
 fi
 
-# the layout of the xip-abi types (RUSTC_BOOTSTRAP lets the stable compiler write rustdoc's JSON)
-gen_rustdoc
+# Embedded host diagnostic schema used by dmesh-cli.
+mkdir -p crates/dmesh-cli/schemas/host
+"$gen" --proto "$proto_dir/host.proto" \
+    --out-schema-dir "$tmp/host" \
+    --out-schema-stem host
+cp "$tmp/host/host.schema.fval" crates/dmesh-cli/schemas/host/host.schema.fval
 
-# the schema of the component tables and the wasm32 stubs, from the table structs in that layout (api/vtables.conf lists the tables)
-#   crates/xip-abi/src/schema_data.rs, crates/xip-abi/src/vt_shims.rs
-mkdir -p api/generated
-"$gen" --vtable-conf api/vtables.conf --rustdoc "$layout" --pointer-width 4 --out-tables-json api/generated/tables.api.json
-"$gen" --tables-json api/generated/tables.api.json --out-vtable-schema crates/xip-abi/src/schema_data.rs --out-vtable-shims crates/xip-abi/src/vt_shims.rs
-
-for src in api/*.API.md; do
-    "$gen" --api "$src" --rustdoc "$layout" --pointer-width 4 --out-api-json "api/generated/$(basename "$src" .API.md).api.json"
-done
-
-# The sys component's native dispatch needs native component layouts, not a text/name catalog.
-"$gen" --api api/wifi.API.md --rustdoc "$layout" --pointer-width 4 --out-console-native-rs crates/sys/src/tables.rs
-
-# A module's own API.md is modules/<name>/API.md. The components a module composes are crates (crates/<name>/API.md, the title
-# `# \`name\` API (id)`): they get no manifest, the module packs its own.
-for api in modules/*/API.md; do
-    head -1 "$api" | grep -qE '^# `[a-z0-9_-]+` API \([0-9]+\)$' || continue
-    "$gen" --api "$api" --out-manifest "${api%.md}.manifest"
-done
-
-rm -rf api/generated/schemas
-fi
-[ -f "$layout" ] || gen_rustdoc
-for api in crates/*/API.md; do
-    [ -f "$api" ] || continue
-    head -1 "$api" | grep -qE '^# `[a-z0-9_-]+` API \([0-9]+\)$' || { echo "$api: the title must be # \`name\` API (id)" >&2; exit 1; }
-done
-
-# Unified service schema cache layout for mesh, dmesh-cli, and mesh-schema:
-# `target/schemas/<service>/<VERSION>/{api.cbor,tools.json,schema.json,API.md}`.
+# Unified service schema cache layout for mesh and dmesh-cli:
+# `target/schemas/xip-<name>/<VERSION>/{schema.fval,schema.min.fval,tools.json,openapi.json}`.
 version=${XIP_RUNTIME_VERSION:-$(( $(date +%s) - 1735689600 ))}
 [[ $version =~ ^[0-9]+$ ]] || { echo "XIP_RUNTIME_VERSION must be a number (got $version)" >&2; exit 2; }
-for api in api/*.API.md modules/*/API.md crates/*/API.md; do
-    [ -f "$api" ] || continue
-    head -1 "$api" | grep -qE '^# `[a-z0-9_-]+` API \([0-9]+\)$' || continue
-    case "$api" in
-        api/*) name=$(basename "$api" .API.md) ;;
-        crates/*) name=$(basename "$(dirname "$api")") ;;
-        *) name=$(basename "$(dirname "$api")"); name=${name#mod_} ;;
-    esac
+XIP_PROTOS=(berry ble disc files flash host hw lora mux nan qlink quic2 rtest sys transport wasm3 wifi)
+for name in "${XIP_PROTOS[@]}"; do
+    proto="$proto_dir/$name.proto"
+    [ -f "$proto" ] || { echo "missing canonical device proto: $proto" >&2; exit 1; }
     dest="target/schemas/xip-$name/$version"
     mkdir -p "$dest"
-    # Note: proto/*.proto are now hand-authored FVal 1.0 contracts (do not overwrite
-    # them from legacy API.md; scripts/gen.sh is scheduled for Phase 3 replacement).
-    "$gen" --api "$api" --rustdoc "$layout" --pointer-width 4 \
-        --out-api-cbor "$dest/api.cbor" \
+    "$gen" --proto "$proto" \
+        --out-schema-dir "$tmp/out-$name" \
+        --out-schema-stem schema \
         --out-tools "$dest/tools.json" \
-        --out-schema "$dest/schema.json"
-    cp "$api" "$dest/API.md"
+        --out-openapi "$dest/openapi.json"
+    cp "$tmp/out-$name/schema.schema.fval" "$dest/schema.fval"
+    cp "$tmp/out-$name/schema.min.fval" "$dest/schema.min.fval"
 done
+
 mkdir -p "target/schemas/lmesh/$version"
-cp crates/dmesh-cli/schemas/lmesh/tools.json "target/schemas/lmesh/$version/tools.json"
-if command -v mesh-schema >/dev/null; then
-    mesh-schema import --force --component lmesh --version "$version" \
-        --dir "target/schemas" "target/schemas/lmesh/$version/tools.json" >/dev/null
+if [ -f crates/dmesh-cli/schemas/lmesh/schema.fval ]; then
+    cp crates/dmesh-cli/schemas/lmesh/schema.fval "target/schemas/lmesh/$version/schema.fval"
+fi
+if [ -f crates/dmesh-cli/schemas/lmesh/tools.json ]; then
+    cp crates/dmesh-cli/schemas/lmesh/tools.json "target/schemas/lmesh/$version/tools.json"
 fi

@@ -137,7 +137,7 @@ impl Inventory {
         let mut rtc_panic=None;
         let mut flash_panic=None;
         let mut d=Diagnostics{collected_at:now(),..Default::default()};
-        d.schemas.insert("xip-host".into(),"embedded api/generated/host.api.json".into());
+        d.schemas.insert("xip-host".into(),"embedded host.schema.fval".into());
         for image in status.images.iter().filter(|i|i.kind=="module") {
             let name=format!("xip-{}",image.name);
             match mesh::catalog::service_catalog_resolver().resolve(&name) {

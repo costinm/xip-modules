@@ -161,7 +161,7 @@ fn binary_device_operations_preserve_envelopes_and_return_structured_fields() {
     assert_eq!(cbor::get_int(&bad_start, 7).unwrap(), Some(ERR_ARG as i64));
     assert!(cbor::get(&bad_start, 6).unwrap().is_none());
     // fields that are not a map make the datagram a raw frame (the NOW bench's pattern field): the sys component does not take it and nothing answers
-    assert!(k.q.send(&enc(|w| { w.begin_tagged().uint(1).uint(10).uint(2).uint(2).uint(3).uint(1).uint(5).null().end(); })).is_empty());
+    assert!(k.q.send(&enc(|w| { w.begin_tagged().uint(2).uint(2).uint(3).uint(1).uint(5).null().uint(13).uint(10).end(); })).is_empty());
     assert_eq!(k.rt.wifi_intent().1, 0, "malformed native fields must not change intent");
     let recursive = k.binary(49, 4, &[0xf4, 0xff]);
     assert_eq!(cbor::get_int(&recursive, 7).unwrap(), Some(ERR_UNSUPPORTED as i64));

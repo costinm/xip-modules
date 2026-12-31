@@ -135,11 +135,11 @@ fn recovery() -> (Runtime, xip_runtime_host::Instance) {
 fn wifi_control(rt: &Runtime, method: u64, id: u64, ssid: Option<&str>, psk: Option<&str>) {
     let mut b = [0; 256];
     let mut w = fval::compat::Writer::new(&mut b);
-    w.begin_tagged().uint(1).uint(44).uint(2).uint(method).uint(3).uint(id)
+    w.begin_tagged().uint(2).uint(method).uint(3).uint(id)
         .uint(5).begin_tagged();
     if let Some(ssid) = ssid { w.uint(1).text(ssid); }
     if let Some(psk) = psk { w.uint(2).text(psk); }
-    w.end().end();
+    w.end().uint(13).uint(44).end();
     assert_eq!(rt.inject_frame("serial", 1, 0, w.finish().unwrap()), 0);
     rt.run(0);
 }

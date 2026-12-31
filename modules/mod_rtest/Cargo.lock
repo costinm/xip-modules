@@ -22,7 +22,6 @@ dependencies = [
 [[package]]
 name = "frpc"
 version = "0.1.0"
-source = "git+https://github.com/costinm/fval#126c85e0b6d823553e45b6bed307ea04f92e413a"
 dependencies = [
  "fval",
 ]
@@ -30,7 +29,6 @@ dependencies = [
 [[package]]
 name = "fval"
 version = "0.1.0"
-source = "git+https://github.com/costinm/fval#126c85e0b6d823553e45b6bed307ea04f92e413a"
 
 [[package]]
 name = "libc"
@@ -67,7 +65,6 @@ dependencies = [
 [[package]]
 name = "quic-base"
 version = "0.1.0"
-source = "git+https://github.com/costinm/ssh-mesh#f09045a88cd57829749f68628fb3287bb23e8905"
 dependencies = [
  "frpc",
 ]
@@ -75,7 +72,6 @@ dependencies = [
 [[package]]
 name = "quic-mux"
 version = "0.1.0"
-source = "git+https://github.com/costinm/ssh-mesh#f09045a88cd57829749f68628fb3287bb23e8905"
 dependencies = [
  "quic-base",
  "tokio",
@@ -84,7 +80,6 @@ dependencies = [
 [[package]]
 name = "quic-tools"
 version = "0.1.0"
-source = "git+https://github.com/costinm/ssh-mesh#f09045a88cd57829749f68628fb3287bb23e8905"
 dependencies = [
  "frpc",
  "fval",
@@ -182,3 +177,35 @@ dependencies = [
  "frpc",
  "fval",
 ]
+
+[[patch.unused]]
+name = "dmesh-discovery"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "dmesh-rawnan"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "mesh-uart"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "uart-codec"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "mesh"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "quic-link"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "quic-relay"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "fval-convert"
+version = "0.1.0"

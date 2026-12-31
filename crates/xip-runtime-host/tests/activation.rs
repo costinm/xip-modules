@@ -42,8 +42,6 @@ fn packet(component: u64) -> Vec<u8> {
     let mut b = [0; 64];
     let mut w = cbor::Writer::new(&mut b);
     w.begin_tagged()
-        .uint(1)
-        .uint(component)
         .uint(2)
         .uint(1)
         .uint(3)
@@ -51,6 +49,8 @@ fn packet(component: u64) -> Vec<u8> {
         .uint(5)
         .begin_tagged()
         .end()
+        .uint(13)
+        .uint(component)
         .end();
     let mut p = quic::long_build(quic::VERSION_CBOR, &[1], &[2]).unwrap();
     p.extend(w.finish().unwrap());
@@ -85,8 +85,8 @@ fn first_command_activates_initializes_and_delivers_to_primary_and_alias() {
         assert_eq!(rt.inject_frame("udp", 7, -30, &packet(component)), 0);
         rt.run(0);
         let bytes = response(&rt);
-        assert_eq!(cbor::get_int(&bytes, 1).unwrap(), Some(component as i64));
         assert_eq!(cbor::get_int(&bytes, 3).unwrap(), Some(9));
+        assert!(cbor::get(&bytes, 1).unwrap().is_none() && cbor::get(&bytes, 2).unwrap().is_none() && cbor::get(&bytes, 13).unwrap().is_none());
         let fields = cbor::get(&bytes, 6).unwrap().unwrap().rest();
         assert_eq!(cbor::get_int(fields, 1).unwrap(), Some(i as i64 + 1));
     }

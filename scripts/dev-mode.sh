@@ -14,7 +14,7 @@ cd "$REPO"
 
 cfg="$REPO/.cargo/config.toml"
 hook_src="$REPO/scripts/pre-commit.sh"
-UPSTREAM_CRATES='^(ssh-mesh|mesh|mesh-api|mesh-cel|fval|frpc|fval-schema|fval-convert|fval-gen|micro-cel|quic-base|quic-link|quic-mux|quic-relay|quic-tools|dmesh-discovery|dmesh-rawnan|uart-codec|mesh-uart|lmesh)$'
+UPSTREAM_CRATES='^(ssh-mesh|mesh|mesh-api|mesh-cel|fval|frpc|fval-convert|fval-gen|micro-cel|quic-base|quic-link|quic-mux|quic-relay|quic-tools|dmesh-discovery|dmesh-rawnan|uart-codec|mesh-uart|lmesh)$'
 
 resolve_dmesh() {
     local dir="${DMESH_DIR:-}"
@@ -193,7 +193,6 @@ on)
             for pair in \
                 fval:fval \
                 frpc:frpc \
-                fval-schema:fval-schema \
                 fval-convert:fval-convert; do
                 pkg="${pair%%:*}"
                 sub="${pair#*:}"

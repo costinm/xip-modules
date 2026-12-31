@@ -14,14 +14,14 @@ xip_envelope_kind xip_envelope_parse(const uint8_t *cbor, size_t len, xip_envelo
     xip_cbor_r v;
     xip_cbor_item it;
     const bool answer = xip_cbor_get(cbor, len, 6, &v) == 0 || xip_cbor_get(cbor, len, 7, &v) == 0;
-    int64_t c, m, id = 0;
-    if (xip_cbor_get_int(cbor, len, 1, &c) != 0 || xip_cbor_get_int(cbor, len, 2, &m) != 0) return answer ? XIP_ENV_ANSWER : XIP_ENV_INVALID;
-    if (c <= 0 || c > INT32_MAX || m <= 0 || m > INT32_MAX) return XIP_ENV_INVALID;
-    e->component = (int32_t)c; e->method = (int32_t)m;
-    if (answer) return XIP_ENV_ANSWER;
+    int64_t c = 0, m = 0, id = 0;
     const int rc = xip_cbor_get_int(cbor, len, 3, &id);
     if (rc < 0 || (rc == 0 && id < 0)) return XIP_ENV_INVALID;
     e->has_id = rc == 0; e->id = rc == 0 ? (uint64_t)id : 0;
+    if (answer) return XIP_ENV_ANSWER;
+    if (xip_cbor_get_int(cbor, len, 13, &c) != 0 || xip_cbor_get_int(cbor, len, 2, &m) != 0) return XIP_ENV_INVALID;
+    if (c <= 0 || c > INT32_MAX || m <= 0 || m > INT32_MAX) return XIP_ENV_INVALID;
+    e->component = (int32_t)c; e->method = (int32_t)m;
     const int f = xip_cbor_get(cbor, len, 5, &v);
     if (f < 0) return XIP_ENV_INVALID;
     if (f == 0) {
@@ -37,17 +37,15 @@ bool xip_envelope_activity(const uint8_t *data, size_t len, bool directed)
     if (!directed) return false;
     xip_envelope env;
     const xip_envelope_kind kind=xip_envelope_parse(data,len,&env);
-    if (kind!=XIP_ENV_REQUEST && kind!=XIP_ENV_ANSWER) return false;
-    return env.component>0 && env.method>0;
+    if (kind==XIP_ENV_ANSWER) return true;
+    return kind==XIP_ENV_REQUEST && env.component>0 && env.method>0;
 }
 
-size_t xip_envelope_head(uint8_t *out, size_t cap, int32_t component, int32_t method, uint64_t id, int32_t error)
+size_t xip_envelope_head(uint8_t *out, size_t cap, uint64_t id, int32_t error)
 {
     xip_cbor_w w;
     xip_cbor_init(&w, out, cap);
     xip_cbor_open_tagged_raw(&w);
-    xip_cbor_uint(&w, 1); xip_cbor_int(&w, component);
-    xip_cbor_uint(&w, 2); xip_cbor_int(&w, method);
     xip_cbor_uint(&w, 3); xip_cbor_uint(&w, id);
     if (error < 0) {
         xip_cbor_uint(&w, 7); xip_cbor_int(&w, error);

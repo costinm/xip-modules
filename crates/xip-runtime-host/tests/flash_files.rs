@@ -77,12 +77,12 @@ impl Device {
         let mut b = [0; 128];
         let mut w = cbor::Writer::new(&mut b);
         w.begin_tagged()
-            .uint(1)
-            .uint(44)
             .uint(2)
             .int(method as i64)
             .uint(5)
             .raw(fields)
+            .uint(13)
+            .uint(44)
             .end();
         let b = w.finish().unwrap();
         let id = unsafe { t.open.unwrap()(hw.ctx(), b.as_ptr(), b.len()) };
@@ -107,14 +107,14 @@ impl Device {
         let mut e = [0; 256];
         let mut w = cbor::Writer::new(&mut e);
         w.begin_tagged()
-            .uint(1)
-            .uint(44)
             .uint(2)
             .int(method as i64)
             .uint(3)
             .uint(9)
             .uint(5)
             .raw(fields)
+            .uint(13)
+            .uint(44)
             .end();
         let e = w.finish().unwrap();
         let id = unsafe { t.open.unwrap()(hw.ctx(), e.as_ptr(), e.len()) };
@@ -206,12 +206,12 @@ fn streamed_files_survive_fresh_runtime_replace_remove_and_unaligned_chunks() {
         let mut e = [0; 128];
         let mut w = cbor::Writer::new(&mut e);
         w.begin_tagged()
-            .uint(1)
-            .uint(44)
             .uint(2)
             .uint(2)
             .uint(5)
             .raw(&fields(b"example", None))
+            .uint(13)
+            .uint(44)
             .end();
         let e = w.finish().unwrap();
         assert_eq!(
@@ -265,12 +265,12 @@ fn interrupted_module_is_reclaimed_after_reset_and_completed_retry_uses_identity
         let mut e = [0; 256];
         let mut w = cbor::Writer::new(&mut e);
         w.begin_tagged()
-            .uint(1)
-            .uint(44)
             .uint(2)
             .uint(13)
             .uint(5)
             .raw(&fields)
+            .uint(13)
+            .uint(44)
             .end();
         let e = w.finish().unwrap();
         let id = unsafe { t.open.unwrap()(hw.ctx(), e.as_ptr(), e.len()) };
@@ -465,8 +465,6 @@ fn usb_front_cleanup_crossing_page_boundary_is_repeatable_and_keeps_back_data() 
         let mut request = [0; 64];
         let mut w = cbor::Writer::new(&mut request);
         w.begin_tagged()
-            .uint(1)
-            .uint(44)
             .uint(2)
             .uint(15)
             .uint(5)
@@ -474,6 +472,8 @@ fn usb_front_cleanup_crossing_page_boundary_is_repeatable_and_keeps_back_data() 
             .uint(6)
             .uint(0)
             .end()
+            .uint(13)
+            .uint(44)
             .end();
         let request = w.finish().unwrap();
         assert_eq!(
@@ -539,12 +539,12 @@ fn interrupted_file_replacement_keeps_previous_version_after_runtime_restart() {
         let mut b = [0; 128];
         let mut w = cbor::Writer::new(&mut b);
         w.begin_tagged()
-            .uint(1)
-            .uint(44)
             .uint(2)
             .uint(4)
             .uint(5)
             .raw(&request)
+            .uint(13)
+            .uint(44)
             .end();
         let b = w.finish().unwrap();
         let id = unsafe { t.open.unwrap()(hw.ctx(), b.as_ptr(), b.len()) };
@@ -593,12 +593,12 @@ fn file_commit_power_cut_sweep_returns_only_complete_old_or_new_content() {
             let mut b = [0; 128];
             let mut w = cbor::Writer::new(&mut b);
             w.begin_tagged()
-                .uint(1)
-                .uint(44)
                 .uint(2)
                 .uint(4)
                 .uint(5)
                 .raw(&request)
+                .uint(13)
+                .uint(44)
                 .end();
             let b = w.finish().unwrap();
             let id = unsafe { t.open.unwrap()(hw.ctx(), b.as_ptr(), b.len()) };
@@ -708,12 +708,12 @@ fn startup_reclaims_abandoned_image_without_erasing_named_data() {
         let mut b = [0; 128];
         let mut w = cbor::Writer::new(&mut b);
         w.begin_tagged()
-            .uint(1)
-            .uint(44)
             .uint(2)
             .uint(13)
             .uint(5)
             .raw(&fields)
+            .uint(13)
+            .uint(44)
             .end();
         let b = w.finish().unwrap();
         let id = unsafe { t.open.unwrap()(hw.ctx(), b.as_ptr(), b.len()) };
@@ -811,12 +811,12 @@ fn exhausted_allocator_reads_scale_linearly_through_sixteen_megabytes() {
             let mut b = [0; 128];
             let mut w = cbor::Writer::new(&mut b);
             w.begin_tagged()
-                .uint(1)
-                .uint(44)
                 .uint(2)
                 .uint(4)
                 .uint(5)
                 .raw(&request)
+                .uint(13)
+                .uint(44)
                 .end();
             let b = w.finish().unwrap();
             let before = d.rt.flash_read_count().unwrap();
@@ -846,12 +846,12 @@ fn collection_is_busy_until_the_writer_releases_its_stream() {
         let mut b = [0; 128];
         let mut w = cbor::Writer::new(&mut b);
         w.begin_tagged()
-            .uint(1)
-            .uint(44)
             .uint(2)
             .uint(4)
             .uint(5)
             .raw(&request)
+            .uint(13)
+            .uint(44)
             .end();
         let b = w.finish().unwrap();
         let id = unsafe { t.open.unwrap()(hw.ctx(), b.as_ptr(), b.len()) };
@@ -862,7 +862,7 @@ fn collection_is_busy_until_the_writer_releases_its_stream() {
         assert!(n > 0);
         d.rt.run(100);
         let before = std::fs::read(&path).unwrap();
-        let gc = [0xf4, 1, 44, 2, 9, 5, 0xf4, 0xff, 0xff];
+        let gc = [0xf4, 2, 9, 5, 0xf4, 0xff, 13, 44, 0xff];
         assert_eq!(
             unsafe { t.open.unwrap()(hw.ctx(), gc.as_ptr(), gc.len()) },
             ERR_BUSY
@@ -1220,7 +1220,7 @@ async fn tcp_collection_reclaims_deleted_large_file_page() {
         let ports = d.m.listen_network(IpAddr::V4(Ipv4Addr::LOCALHOST), 0).await.unwrap();
         let client = async {
             let mut socket = TcpStream::connect(ports.stream.unwrap()).await.unwrap();
-            socket.write_all(&[0xf4, 1, 44, 2, 9, 3, 1, 5, 0xf4, 0xff, 0xff]).await.unwrap();
+            socket.write_all(&[0xf4, 2, 9, 3, 1, 5, 0xf4, 0xff, 13, 44, 0xff]).await.unwrap();
             // dmesh-cli uses the declared zero body length, without a half-close.
             let mut response = Vec::new();
             socket.read_to_end(&mut response).await.unwrap();
@@ -1393,7 +1393,7 @@ fn file_supplied_versions_and_automatic_increments_are_monotonic() {
         let out=d.call(4,&versioned(b"epoch",3,900),b"new",3);assert_eq!(cbor::get_int(&out[0],1).unwrap(),Some(900));
         let rejected=|fields:&[u8]| {
             let hw=unsafe{Hw::new(d.p.host())}.unwrap();let stream=hw.stream().unwrap();
-            let mut b=[0;128];let mut w=cbor::Writer::new(&mut b);w.begin_tagged().uint(1).uint(44).uint(2).uint(4).uint(5).raw(fields).end();let b=w.finish().unwrap();
+            let mut b=[0;128];let mut w=cbor::Writer::new(&mut b);w.begin_tagged().uint(2).uint(4).uint(5).raw(fields).uint(13).uint(44).end();let b=w.finish().unwrap();
             unsafe{stream.open.unwrap()(hw.ctx(),b.as_ptr(),b.len())}
         };
         let snapshot=std::fs::read(&path).unwrap();

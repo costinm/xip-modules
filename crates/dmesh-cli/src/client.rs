@@ -10,7 +10,7 @@ use crate::{
     device::{DeviceProfile, load_device, resolve_catalog_target, resolve_udp_peer},
     schema::{
         encode_stream_argv_with_id, encode_stream_command_with_id, is_stream_command_name,
-        load_tagged_schema, render_device_record,
+        load_tagged_schema,
     },
 };
 use dmesh_discovery::announce;
@@ -535,7 +535,7 @@ fn run_serial_direct_discovery(path: &str, baud: Option<u32>) -> Result<(), Stri
             Duration::from_secs(3),
         ))?
         .bytes;
-    let record = frpc::envelope::decode(&response).ok_or("invalid check response")?;
+    let record = frpc::envelope::decode_any(&response).ok_or("invalid check response")?;
     if record.id != Some(id) {
         return Err("check response ID mismatch".into());
     }
@@ -779,8 +779,7 @@ fn split_uart_bearer_arguments(
 
 pub(crate) fn render_stream_response(request: &[u8], response: &[u8]) -> String {
     let discovery = frpc::envelope::decode(request).is_some_and(|r|
-        r.component == Some(frpc::envelope::Name::Tag(6))
-            && r.method == Some(frpc::envelope::Name::Tag(9)));
+        r.cid == Some(6) && r.method == Some(9));
     if discovery {
         return match observed_nodes(response) {
             Some(nodes) if nodes.is_empty() => "observations=0".into(),
@@ -788,13 +787,12 @@ pub(crate) fn render_stream_response(request: &[u8], response: &[u8]) -> String 
             None => "result=invalid_discovery_nodes".into(),
         };
     }
-    render_device_record(&load_tagged_schema(), response)
+    crate::schema::render_device_record_for(&load_tagged_schema(), Some(request), response)
 }
 
 fn stream_request_timeout(request: &[u8]) -> Result<Duration, String> {
     let record = frpc::envelope::decode(request).ok_or("invalid tagged request")?;
-    if record.component == Some(frpc::envelope::Name::Tag(6))
-        && record.method == Some(frpc::envelope::Name::Tag(9)) {
+    if record.cid == Some(6) && record.method == Some(9) {
         let options=dmesh_discovery::discovery_nodes::Options::decode(record.fields).ok_or("invalid discovery.nodes options")?;
         return Ok(Duration::from_millis(options.duration_ms as u64+3000));
     }
@@ -1336,7 +1334,7 @@ fn link_local_matches_mac(address: Ipv6Addr, mac: [u8; 6]) -> bool {
 }
 
 pub(crate) fn ensure_stream_success(response: Vec<u8>, action: &str) -> Result<(), String> {
-    let record = frpc::envelope::decode(&response)
+    let record = frpc::envelope::decode_any(&response)
         .ok_or_else(|| format!("{action} response is not tagged CBOR"))?;
     if record.error.is_some() || record.result.is_none() {
         return Err(format!("{action} rejected by peer"));
@@ -1475,7 +1473,7 @@ struct ObservedNode {
 fn observed_nodes(response: &[u8]) -> Option<Vec<ObservedNode>> {
     let mut first = fval::wire::Decoder::new(response);
     if first.skip().is_ok()
-        && frpc::envelope::decode(&response[..first.position()])
+        && frpc::envelope::decode_any(&response[..first.position()])
             .is_some_and(dmesh_discovery::discovery_nodes::is_header)
     {
         return discover::decode_nodes("?", response).ok();
@@ -1876,7 +1874,7 @@ mod live_observation_tests {
         let nodes = observed_nodes(&sequence(b"opaque subscription")).unwrap();
         assert!(nodes[0].node.is_empty());
         assert_eq!(nodes[0].peer_mac, Some([2;6]));
-        let request = [0xf4,1,6,2,9,3,1,5,0xf4,0xff,0xff];
+        let request = [0xf4,2,9,3,1,5,0xf4,0xff,13,6,0xff];
         assert_eq!(stream_request_timeout(&request).unwrap(), Duration::from_secs(8));
     }
 

@@ -123,7 +123,7 @@ pub(super) fn decode_nodes(reporter: &str, data: &[u8]) -> Result<Vec<ObservedNo
     use dmesh_discovery::discovery_nodes as wire;
     let mut d = fval::wire::Decoder::new(data);
     let header = take_item(data, &mut d)?;
-    let header = frpc::envelope::decode(header).ok_or("missing discovery response header")?;
+    let header = frpc::envelope::decode_any(header).ok_or("missing discovery response header")?;
     if !wire::is_header(header) {
         return Err("unsupported discovery.nodes format".into());
     }

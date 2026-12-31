@@ -63,7 +63,10 @@ extern crate std;
 
 pub mod abi;
 pub use abi::*;
-pub use frpc::{envelope, fields};
+/// cbindgen:ignore
+pub mod envelope;
+/// cbindgen:ignore
+pub mod fields;
 pub mod heap;
 #[cfg(feature = "alloc")]
 pub mod task;

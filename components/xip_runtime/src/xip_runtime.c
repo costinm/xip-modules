@@ -1133,8 +1133,8 @@ static int h_send(void *user, uint32_t pkt, size_t len, uint32_t dst, int compon
         /* The answer to a 0x444d0002 datagram goes back as one: the long header (the request's CIDs swapped) is written into the empty
          * headroom in front of the payload, and the packet is sent from there. A retry after BUSY writes the same prefix again. */
         xip_packet_ref *he = xip_packet_get(pool,pkt);
-        /* The answer to an envelope request (CALL_ENVELOPE) is wrapped here: {1: component, 2: method, 3: id, 6: the module's map} or, for a bare
-         * negative integer, {.., 7: error}. The head goes in front of the payload at the same start (the payload moves up), as the datagram header
+        /* The answer to an envelope request (CALL_ENVELOPE) is wrapped here: {3: id, 6: the module's map} or, for a bare
+         * negative integer, {3: id, 7: error}. The head goes in front of the payload at the same start (the payload moves up), as the datagram header
          * below does; BUSY takes both off again. */
         const bool more = (method & XIP_SEND_MORE) != 0;           /* another answer to an open envelope request (a subscription's events) */
         method &= ~XIP_SEND_MORE;
@@ -1147,7 +1147,7 @@ static int h_send(void *user, uint32_t pkt, size_t len, uint32_t dst, int compon
             int32_t error = 0;
             const bool failed = xip_envelope_is_error(at, len, &error);
             const size_t tail = failed ? 0u : 1u;
-            env_head = xip_envelope_head(head, sizeof head, env.component, env.method, env.id, failed ? error : 0);
+            env_head = xip_envelope_head(head, sizeof head, env.id, failed ? error : 0);
             if (!env_head || len + env_head + tail > XIP_PKT_MAX || (size_t)he->start + len + env_head + tail > xip_pool_slot_size(pool)) {
                 const int slot = he->slot;
                 if (!more) env_done(in, &env);
@@ -1244,7 +1244,7 @@ static int h_send(void *user, uint32_t pkt, size_t len, uint32_t dst, int compon
             int32_t error = 0;
             const bool failed = xip_envelope_is_error(at, len, &error);
             const size_t tail = failed ? 0u : 1u;
-            const size_t hl = xip_envelope_head(head, sizeof head, es.component, es.method, es.id, failed ? error : 0);
+            const size_t hl = xip_envelope_head(head, sizeof head, es.id, failed ? error : 0);
             if (hl && len + hl + tail <= XIP_PKT_MAX && (size_t)e.start + len + hl + tail <= xip_pool_slot_size(pool)) {
                 memmove(at + hl, at, len);
                 memcpy(at, head, hl);
@@ -2371,7 +2371,7 @@ static void handle_unbound_packet(const packet_delivery *packet)
                 const size_t avail=packet->start<xip_pool_slot_size(pool)?xip_pool_slot_size(pool)-packet->start:0;
                 const size_t cap=avail<XIP_PKT_MAX?avail:XIP_PKT_MAX;
                 const int32_t err=error<0?error:XIP_ERR_NOTFOUND;
-                size_t n=xip_envelope_head(data,cap,env.component,env.method,env.id,err);
+                size_t n=xip_envelope_head(data,cap,env.id,err);
                 uint16_t start=packet->start,len=(uint16_t)n;
                 if(n && quic_reply_prefix(packet->from,packet->id,env.id,packet->slot,&start,&len)>=0){
                     int rc=link_tx(packet->from,packet->slot,start,len,packet->id,0,0,0);

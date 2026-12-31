@@ -255,7 +255,7 @@ unsafe extern "C" fn feed(u: *mut c_void, id: u32, p: *const u8, n: usize, fin: 
                     } => {
                         consumed += body_offset;
                         Some((
-                            envelope.component,
+                            envelope.cid,
                             envelope.method,
                             envelope.id,
                             envelope.fields.to_vec(),
@@ -289,7 +289,7 @@ unsafe extern "C" fn feed(u: *mut c_void, id: u32, p: *const u8, n: usize, fin: 
                 consumed += 1;
                 match xip_abi::envelope::decode_device_request_prefix(&e.header, 512) {
                     xip_abi::envelope::DevicePrefix::Complete { envelope, .. } => Some((
-                        envelope.component,
+                        envelope.cid,
                         envelope.method,
                         envelope.id,
                         envelope.fields.to_vec(),
@@ -300,6 +300,12 @@ unsafe extern "C" fn feed(u: *mut c_void, id: u32, p: *const u8, n: usize, fin: 
             }
         };
         if let Some((component, method, req_id, fields)) = env_ready {
+            let Ok(component) = i32::try_from(component) else {
+                return ERR_ARG;
+            };
+            let Ok(method) = i32::try_from(method) else {
+                return ERR_ARG;
+            };
             let rc = bind_decoded(sh, id, component, method, req_id, &fields);
             if rc < 0 {
                 return rc;
